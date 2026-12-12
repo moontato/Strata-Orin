@@ -8698,7 +8698,7 @@ int main(int argc, char** argv) {
         const char* adm_env = std::getenv("STRATA_MEM_ADMIT");
         const strata::core::admission::Mode adm = strata::core::admission::mode_from_env(adm_env, &adm_typo);
         if (adm_typo)
-            std::fprintf(stderr, "strata generate: STRATA_MEM_ADMIT="%s" is neither "strict" nor "advisory": no memory admission runs\n", adm_env);
+            std::fprintf(stderr, "strata generate: STRATA_MEM_ADMIT='%s' is neither 'strict' nor 'advisory': no memory admission runs\n", adm_env);
         // What the engine takes after the sessions: the experts' host arena (every expert's bytes, page cache until
         // it is registered) and an explicit --conversation-cache-mib budget (the conversation cache fills it as
         // conversations park).  Counted where the box holds them at all (a box too small for the arena reads it

@@ -79,6 +79,12 @@ struct Facts {
     std::string source_unified;       ///< "one pool (STRATA_MEM_UNIFIED=1)" when the answer was given, not read
 };
 
+/// The part that talks to the runtime and the OS: defined in src/core/mem_admission.cpp, which
+/// cmake/strata_gpu_engine.cmake compiles into strata_engine and engine/sycl/CMakeLists.txt compiles into the SYCL
+/// port's engine.  Declared here because a start prices itself with this call; the header keeps CUDA out of sight, so
+/// the decision above compiles and runs on a host with no CUDA anywhere.
+Facts read_facts(int device_ordinal);
+
 /// One line of what this start will commit.  `device` and `host` are bytes the driver / the kernel will hand over
 /// (committed backing); `virtual_bytes` is address space reserved and is reported, never charged.  A line may fill
 /// both when a session genuinely holds two copies (a streamed session's VRAM window and its pinned host copy) - on

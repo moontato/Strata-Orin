@@ -215,6 +215,16 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(kv_backing_parity_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     add_test(NAME mem_admission_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_mem_admission_block_compile.py)
     set_tests_properties(mem_admission_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    # The engine's host sources compiled, on a machine with no CUDA toolkit: stand-in CUDA headers (declarations only)
+    # and g++ -fsyntax-only over src/program/generate.cpp, src/core/layer.cpp, src/core/session.cpp, src/core/mtp.cpp,
+    # src/core/expert_cache.cpp and src/core/mem_admission.cpp, in the flash_next and the q4_lite configurations.
+    # This is the check that a start path is valid C++ at all - the STRATA_MEM_ADMIT diagnostic's quotes and the missing
+    # declaration of read_facts were both invisible to every pure test.  tools/check_cuda_source_syntax_negative.py
+    # mutates the start path and requires each mutation to be reported.  It is not a CUDA build: no kernel, no device.
+    add_test(NAME cuda_source_syntax_screen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_source_syntax.py)
+    set_tests_properties(cuda_source_syntax_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME cuda_source_syntax_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_source_syntax_negative.py)
+    set_tests_properties(cuda_source_syntax_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
   else()
     add_test(NAME uma_cap_wiring_guard COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: uma_cap_wiring_guard needs python3, which this configure did not find")
     set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")
