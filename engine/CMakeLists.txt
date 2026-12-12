@@ -227,6 +227,14 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(cuda_source_syntax_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME cuda_source_syntax_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_source_syntax_negative.py)
     set_tests_properties(cuda_source_syntax_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    # The board probe's own rules, checked without a board: tools/orin_device_probe.cu compiled as C++ against stand-in
+    # CUDA declarations, plus the host/device boundary, the return-code discipline, the bounded waits, the production
+    # doorbell primitives and the inconclusive verdict's exit code.  tools/check_orin_probe_rules_negative.py mutates
+    # the probe and requires every mutation named.  Neither builds a kernel: the probe itself is built per board.
+    add_test(NAME orin_probe_rules COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_orin_probe_rules.py)
+    set_tests_properties(orin_probe_rules PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME orin_probe_rules_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_orin_probe_rules_negative.py)
+    set_tests_properties(orin_probe_rules_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
   else()
     add_test(NAME uma_cap_wiring_guard COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: uma_cap_wiring_guard needs python3, which this configure did not find")
     set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")

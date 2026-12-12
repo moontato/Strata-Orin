@@ -27,6 +27,8 @@ KNOWN = [
     "tools/check_cuda_source_syntax.py",
     "tools/check_cuda_source_syntax_negative.py",
     "tools/check_mem_admission_block_compile.py",
+    "tools/check_orin_probe_rules.py",
+    "tools/check_orin_probe_rules_negative.py",
 ]
 
 
