@@ -9965,6 +9965,38 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+        {   // STRATA_UMA_CAP_FREE=1 (opt-in): the counting of the block above, on a CUDA integrated device - a Jetson Orin,
+            // a DGX Spark - whose "free VRAM" IS the system RAM.  device_free_bytes() (src/core/expert_cache.cpp) reads
+            // cudaDevAttrIntegrated on Linux and RAISES CUDA's figure to MemAvailable - headroom; nothing lowered it, so a
+            // plan here could be priced against bytes the board does not have: the driver does not subtract what other
+            // processes hold or what this process has already pinned.  Measured on an AGX Orin (61 GiB RAM, CUDA 13.2.86,
+            // aarch64, the operator's report of 2026-12-12): RSS 53.4 GiB, 41.2 GiB mapped through NvMap, 5.4 GiB left.
+            // The AUTO size only, as in the HIP block: --expert-cache N is kept as asked.  Unset or 0: the last release's sizing.
+            const char* cap_on = std::getenv("STRATA_UMA_CAP_FREE");
+            if (cap_on != nullptr && cap_on[0] == '1') {
+                int cd = 0, integrated = 0;
+                strata::core::detail::HostMemory ch{};
+                if (cudaGetDevice(&cd) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, cd) == cudaSuccess && integrated &&
+                    strata::core::detail::host_available_memory(ch)) {
+                    const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
+                    if (reserve > 0 && strata::core::uma_cap_binds((uint64_t) free_b, (uint64_t) ch.available, reserve)) {
+                        const uint64_t capped = strata::core::uma_cap_free_bytes((uint64_t) free_b, (uint64_t) ch.available, reserve);
+                        std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: this GPU shares the system's "
+                                             "memory: %.2f GiB free on the GPU, but the OS has %.2f GiB available and %.2f GiB stay "
+                                             "for the system, so the cache is sized from %.2f GiB (STRATA_UMA_RESERVE_GIB changes the "
+                                             "reserve, 0 keeps the uncapped figure, --expert-cache N sets the cache)\n",
+                                     (double) free_b / 1073741824.0, (double) ch.available / 1073741824.0,
+                                     (double) reserve / 1073741824.0, (double) capped / 1073741824.0);
+                        free_b = (size_t) capped;
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+#endif
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is

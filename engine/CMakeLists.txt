@@ -169,6 +169,27 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/core AND EXISTS ${CMAKE_CURRENT_SOUR
   set(_strata_tests_default ON)
 endif()
 option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
+# The shared-RAM cap of a CUDA integrated device (a Jetson Orin, a DGX Spark; include/strata/core/uma_cache.hpp,
+# the STRATA_UMA_CAP_FREE block of src/program/generate.cpp): two guards that read the sources, so they run on any
+# machine that has python3 - no GPU, no CUDA toolkit, no CPU kernels, and they are registered even on arm64, where
+# the rest of the CPU suite is off by default.  tools/check_uma_cap_wiring_negative.py is the guard's own teeth:
+# it mutates a copy of the tree in a temporary directory and requires every mutation to be named.
+if(STRATA_BUILD_TESTS)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME uma_cap_wiring_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_cap_wiring.py)
+    set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME uma_cap_wiring_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_cap_wiring_negative.py)
+    set_tests_properties(uma_cap_wiring_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    # The block's own behaviour, compiled: its text is sliced out of src/program/generate.cpp and built against the
+    # declarations it makes of the runtime (generate.cpp itself needs CUDA; this check needs only a C++ compiler).
+    add_test(NAME uma_cap_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_cap_block_compile.py)
+    set_tests_properties(uma_cap_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+  else()
+    add_test(NAME uma_cap_wiring_guard COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: uma_cap_wiring_guard needs python3, which this configure did not find")
+    set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")
+  endif()
+endif()
 # A test that needs a model file (a real expert blob from a pack, which is not in the source tree): registered as the real test
 # when the file is there, and otherwise as a stated skip that ctest lists as "Skipped" with this reason, never as a pass of nothing
 # and not as a failure on a machine that has no pack.
