@@ -78,6 +78,8 @@
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
+#include "strata/core/kv_backing.hpp"      // what a session's K/V costs, in admission units
+#include "strata/core/mem_admission.hpp"    // STRATA_MEM_ADMIT=strict|advisory: price a start before allocating
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -8687,6 +8689,39 @@ int main(int argc, char** argv) {
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
+        // Memory admission (STRATA_MEM_ADMIT=strict|advisory).  The slot recommendation below is upstream's and
+        // stays: it counts a slot's pinned host K/V and recommends fewer slots.  What admission adds is the rest of
+        // the ledger - the device arenas, the elastic K/V's growth, the arena, the drafter - read from the raw
+        // driver and host figures with ONE reserve, and, in strict mode, a refusal instead of a cut.  Unset: neither
+        // runs and this is the last release's start.
+        bool adm_typo = false;
+        const char* adm_env = std::getenv("STRATA_MEM_ADMIT");
+        const strata::core::admission::Mode adm = strata::core::admission::mode_from_env(adm_env, &adm_typo);
+        if (adm_typo)
+            std::fprintf(stderr, "strata generate: STRATA_MEM_ADMIT="%s" is neither "strict" nor "advisory": no memory admission runs\n", adm_env);
+        // What the engine takes after the sessions: the experts' host arena (every expert's bytes, page cache until
+        // it is registered) and an explicit --conversation-cache-mib budget (the conversation cache fills it as
+        // conversations park).  Counted where the box holds them at all (a box too small for the arena reads it
+        // through the file cache and never pins it).  A cache --serve sizes itself (no --conversation-cache-mib) is
+        // sized later from the RAM the slots leave, so it is not counted here.  The slot recommendation and the
+        // admission ledger both price against this, so it is worked out once.
+        auto experts_and_cache = [&]() -> uint64_t {
+            const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
+            uint64_t later = 0;
+#if defined(STRATA_HAVE_Q4S)
+            if (xl.sk) {
+                later = xl.total;
+            } else {
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+            }
+#else
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+#endif
+            if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
+            return later;
+        };
         // The slots' host side.  With KV streaming every session keeps its whole K/V in pinned RAM (11 GiB a
         // conversation over both stages at a 1M context), and nothing checked that the slots' copies fit: --batch 4 at
         // 1M on a 156 GB box with the n-gram table locked started, and the kernel killed the engine in its first
@@ -8710,21 +8745,7 @@ int main(int argc, char** argv) {
             const uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();
             strata::core::detail::HostMemory hm;
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
-                // (the arena holds every expert once: each layer's blobs at that layer's size)
-                const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
-                uint64_t later = 0;
-#if defined(STRATA_HAVE_Q4S)
-                if (xl.sk) {
-                    later = xl.total;
-                } else {
-                    for (int64_t l = 0; l < g.n_layers; ++l)
-                        later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
-                }
-#else
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
-#endif
-                if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
+                const uint64_t later = experts_and_cache();   // the arena holds every expert once, at that layer's size
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
                 const uint64_t avail = (uint64_t) hm.available;
                 const uint64_t reserve = avail >= later + base ? later + base : base;
@@ -8732,7 +8753,9 @@ int main(int argc, char** argv) {
                 if (ram_fit < o.batch && !stages.empty() && ram_fit > (int) stages.size() + 1)
                     ram_fit -= ram_fit % ((int) stages.size() + 1);
                 const double later_gib = (double) (reserve - base) / 1073741824.0;
-                if (ram_fit < fit && reserve_asked) {
+                // strict admission refuses rather than cutting: it never changes --batch on the engine's behalf
+                const bool may_cut = reserve_asked && adm != strata::core::admission::Mode::Strict;
+                if (ram_fit < fit && may_cut) {
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: a slot's K/V takes %.2f GiB of pinned RAM, %.1f "
                                          "GiB are available and the engine still loads %.1f GiB (the experts' arena, the "
                                          "conversation cache's --conversation-cache-mib): %d slot%s keep%s %.0f GiB free "
@@ -8756,6 +8779,82 @@ int main(int argc, char** argv) {
                                          "GiB are available, of which the engine still loads %.1f GiB\n", o.batch,
                                  (double) slot_host / 1073741824.0, (double) avail / 1073741824.0, later_gib);
                 }
+            }
+        }
+        // The admission ledger.  Every figure here is what this start still has to commit: what the engine has
+        // already taken (the model's weights, the solo path's session and its pinned K/V copy) is inside the read
+        // figures and is not in the ledger, because cudaMemGetInfo and MemAvailable already exclude it.  The sizes
+        // come from the functions that do the allocating - session_bytes is the arena the cudaMalloc a few lines
+        // below asks for, qsa_kv_host_bytes is what one conversation's pinned copies took, qsa_state_bytes is the
+        // drafter's state, and kv_backing.hpp is the elastic pools' address space, mapped chunks and growth (the
+        // same arithmetic src/core/layer.cpp builds the pools from, since it calls kv_elastic_arrays).
+        if (adm != strata::core::admission::Mode::Off) {
+            using namespace strata::core::admission;
+            int adm_dev = 0;
+            if (cudaGetDevice(&adm_dev) != cudaSuccess) (void) cudaGetLastError();
+            const Facts facts = read_facts(adm_dev);
+            const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
+            const int kvfmt = strata::core::qsa_kv_hybrid()   ? (int) strata::kernels::kKvHybrid
+                            : strata::core::qsa_kv_q4()       ? (int) strata::kernels::kKvQ4
+                            : strata::core::qsa_kv_int8()     ? (int) strata::kernels::kKvInt8
+                                                              : (int) strata::kernels::kKvF16;
+            const int64_t pages = strata::core::kv_pages_for(o.max_context, sh.page_size);
+            const int64_t n_qsa = g.n_qsa_layers();
+            const int convs = 1 + fit;   // the solo path's conversation plus the slots this start carves
+            std::vector<Line> lines;
+            auto add = [&](const char* name, uint64_t dev, uint64_t host, uint64_t virt, bool growth) {
+                if (!dev && !host && !virt) return;
+                Line l; l.name = name; l.device = dev; l.host = host; l.virtual_bytes = virt; l.growth = growth;
+                lines.push_back(l);
+            };
+            uint64_t conv_arena = 0;
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+                const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+                conv_arena = sat_add(conv_arena, strata::core::session_bytes(g, o.max_context, K, lo, hi));
+            }
+            add("batch slots: session arenas", sat_mul(conv_arena, (uint64_t) fit), 0, 0, false);
+            const uint64_t conv_host = (uint64_t) strata::core::qsa_kv_host_bytes();
+            if (conv_host) add("batch slots: pinned host K/V copies", 0, sat_mul(conv_host, (uint64_t) fit), 0, false);
+            uint64_t conv_elastic = 0;
+            if (strata::core::qsa_kv_elastic() && n_qsa > 0) {
+                const uint64_t G = strata::core::vmm_granularity();
+                const int64_t init_cells = strata::core::qsa_kv_elastic_cells();
+                const uint64_t one_reserve = strata::core::kv_elastic_reserve_bytes(sh, pages, kvfmt, G);
+                const uint64_t one_mapped = strata::core::kv_elastic_mapped_bytes(sh, init_cells, pages, kvfmt, G);
+                const uint64_t one_growth = strata::core::kv_elastic_growth_bytes(sh, init_cells, o.max_context, pages, kvfmt, G);
+                add("elastic K/V: address space", 0, 0, sat_mul(one_reserve, (uint64_t) convs), false);
+                add("elastic K/V: mapped now (batch slots)", sat_mul(one_mapped, (uint64_t) fit), 0, 0, false);
+                add("elastic K/V: growth to --max_context", sat_mul(one_growth, (uint64_t) convs), 0, 0, true);
+                conv_elastic = sat_add(one_mapped, one_growth);
+            }
+            const uint64_t later = experts_and_cache();
+            if (later) add("experts' arena + conversation cache", 0, later, 0, false);
+            if (o.spec > 0) {
+                // The drafter's state at the window the main layers stream with; with streaming off, at its fully
+                // resident size.  qsa_state_bytes is the function mtp.cpp allocates with; the engine's own ring may
+                // be smaller than this, so the line is an upper bound and is named as one.
+                const int64_t ring = strata::core::qsa_kv_resident();
+                const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring > 0 ? ring : -1);
+                add("drafter (MTP) K/V state, upper bound", sat_mul(draft, (uint64_t) convs), 0, 0, false);
+                conv_arena = sat_add(conv_arena, draft);
+            }
+            Plan plan = evaluate(facts, lines, adm, sat_add(conv_arena, sat_add(conv_host, conv_elastic)), "batch slot");
+            // Appended, never replacing: when the decision could not be made, its reason is the first thing the
+            // ledger has to say.
+            const std::string what = "the ledger is what this start still has to commit; what is already allocated "
+                                     "(the model, the solo session, its pinned K/V copy) is in the read figures, not "
+                                     "in the ledger.  Not in the ledger: the n-gram table if --ple-lock pins it, "
+                                     "checkpoint and cache files (disk, not RAM), the server process itself.";
+            plan.note = plan.note.empty() ? what : plan.note + "  " + what;
+            std::fprintf(stderr, "%s", render(plan, facts, "start").c_str());
+            if (adm == Mode::Strict && !plan.admit) {
+                std::fprintf(stderr, "strata generate: refusing to start with --batch %d at --max-context %lld: the "
+                                     "memory this machine reports does not cover it, and nothing was allocated.  "
+                                     "Change --batch or --max-context, or the reserve (STRATA_MEM_RESERVE_GIB=<GiB>, "
+                                     "0 prices against everything available), or run with STRATA_MEM_ADMIT=advisory to "
+                                     "start with this ledger printed instead\n", fit, (long long) o.max_context);
+                return 1;
             }
         }
         uint64_t bytes0 = 0;

@@ -10,6 +10,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/core/kv_backing.hpp"   // the K/V sizes a start is priced with are the sizes the pools below are built from
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/fuse_decode.hpp"
@@ -870,13 +871,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_elastic = -1;
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
-        const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
-        const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
-        std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
-        else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
-        else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
-        else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
+        // bytes per page slot of each array, in the order they are assigned below - and the same table a start is
+        // priced with before anything is allocated (include/strata/core/kv_backing.hpp), so the layout built here and
+        // the estimate an admission decision makes cannot drift apart.
+        const strata::core::KvArrayBytes ka = strata::core::kv_elastic_arrays(s, qsa_kv_format(st));
+        std::vector<uint64_t> per(ka.per, ka.per + ka.n);
         auto pool = std::make_unique<ElasticPool>();
         const uint64_t G = strata::core::vmm_granularity();
         uint64_t at = 0;
