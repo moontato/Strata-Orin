@@ -108,19 +108,100 @@ write to a host-mapped page visible to a CPU load, and in which order, is a hard
 handshake/stress run on the board (write a payload, publish the flag, read it from the other side, thousands of
 rounds, with and without the barriers) before this is called qualified. That run has not been done.
 
+## 3. Whether a start fits: `STRATA_MEM_ADMIT` (opt-in, unset by default)
+
+**What was missing.** `generate.cpp` had one host-side check before it carved batch slots (`STRATA_SLOT_RAM_RESERVE_GIB`):
+it counted a slot's pinned host K/V against `MemAvailable` and recommended fewer slots. Nothing priced the other half
+of a start - the device arenas, the elastic K/V's growth, the experts' arena, the drafter - and nothing said that on a
+board whose graphics memory *is* its RAM those two figures are the same memory. A start could be approved twice: once
+against "free VRAM", once against "available RAM", for bytes that come out of one pool.
+
+**The four units, kept apart** (`include/strata/core/kv_backing.hpp`, `include/strata/core/mem_admission.hpp`):
+
+| | what it is | how it is charged |
+|---|---|---|
+| logical capacity | the cells `--max-context` allows | never charged; it prices what growth will need |
+| virtual reservation | the address space `VmmRange::reserve` took (`qsa_state_init`'s `at`) | reported, never charged |
+| committed backing | mapped VMM chunks, `cudaMalloc`'d arenas, pinned host pages | charged |
+| the two copies | a streamed session's VRAM window *and* its pinned host copy | on an integrated board their **sum** against one pool |
+
+The sizing is shared, not re-derived: `src/core/layer.cpp` now builds its elastic pools' per-array sizes with
+`kv_elastic_arrays`, the same function a start is priced with, and the ledger prices with the functions that do the
+allocating - `session_bytes` is the arena the `cudaMalloc` a few lines later asks for, `qsa_kv_host_bytes` is what one
+conversation's pinned copies took, `qsa_state_bytes` is the drafter's state, `kv_block_bytes` stays the host copy's
+width. `kv_backing_test` pins the numbers: for the shapes this build compiles (`n_head_kv` 2, `head_dim` 256,
+`page_size` 4) a K/V block is 4,224 B in INT8 (1,056 B a cell — the width `kv_stream.hpp` quotes), 2,304 B in Q4_0,
+3,264 B in K8V4 and 8,192 B in F16; one elastic pool of a 262,144-cell INT8 layer reserves 264 MiB and maps 20 MiB at
+`--kv-grow`'s first 16,384 cells; ten such layers (the q4_lite geometry) are 2.64 GiB at the whole context.
+
+**One reserve, one reading.** The decision reads the raw `cudaMemGetInfo` figure and `MemAvailable` (cgroup-bounded,
+`src/core/expert_source.cpp`), and takes the reserve once, from `uma_desktop_reserve_bytes` - the same function and
+the same variable (`STRATA_UMA_RESERVE_GIB`) the expert-cache cap uses; `STRATA_MEM_RESERVE_GIB=<GiB>` overrides it for
+the decision alone, `0` prices against everything available. It deliberately does **not** use `device_free_bytes()`:
+that already raises CUDA's figure to `MemAvailable - STRATA_UMA_HEADROOM_GIB` (default 6), and pricing against that
+*and* against `MemAvailable` would take the system's share out twice. The audit of the cap against that raising is
+this: with `STRATA_UMA_CAP_FREE=1` the auto cache figure becomes
+`min(raw_cuda_free, MemAvailable - headroom, MemAvailable - reserve) = min(raw_cuda_free, MemAvailable - max(headroom, reserve))`
+— one reserve, the larger of the two, not their sum. That is what the two blocks compose to; it was worked out from
+the two functions' text, not measured on a board.
+
+**Strict or advisory.** `STRATA_MEM_ADMIT=advisory` prints the ledger and starts. `=strict` refuses, before anything
+is allocated, when the committed demand does not fit - and also when a figure it would have priced against could not be
+read: `cudaMemGetInfo` silent on a shared pool, or no `MemAvailable`, is a refusal, not a pass. Strict mode never
+cuts `--batch` or `--max-context` on the engine's behalf: the old recommendation's cut is gated off
+(`may_cut = reserve_asked && adm != Strict`) and the shortfall is printed with the numbers that made it. A misspelled
+value runs nothing and says so. Unset: none of this runs and the start is the last release's.
+`STRATA_MEM_UNIFIED=1|0` states the answer for a runtime that does not answer (the SYCL shim has no
+integrated-device attribute; `src/core/mem_admission.cpp` asks only where the attribute exists).
+
+**What was checked.** `kv_backing_test` and `mem_admission_test` (pure arithmetic, `-std=c++17` and `c++20`,
+`-Wall -Wextra -Wpedantic`, GCC 13): the widths above, parity with the engine's own `kv_q8_bytes_per_cell` /
+`kv_q4_bytes_per_cell` for four formats and 64 shapes, the reserve-and-map arithmetic with growth from 16,384 cells to
+262,144, the wrapping guards, a shared pool charging a device line and a host line as one sum, a budget that is
+`min(aperture, available - reserve)` and *not* `available - reserve - reserve`, a missing figure refusing, a discrete
+card's two budgets, saturation instead of wrap, and the ledger text naming the figures. `mem_admission_block_compile`
+slices the block out of `generate.cpp` and runs it against stub declarations in five cases (unset; advisory over
+budget; strict over budget, exit 1 before the slots are carved; strict admitted; strict with an unreadable figure),
+which is how `strata::kernels::qsa_shapes` in the block became `strata::core::qsa_shapes` instead of an Orin build
+error. `tools/check_kv_backing_parity.py` holds the wiring to those promises and
+`tools/check_kv_backing_parity_negative.py` catches 11 mutations of it (the layout back to its own inline arithmetic;
+a width changed; mapped chunks reporting the reservation; the overflow guard removed; pricing against
+`device_free_bytes()`; the reserve taken from the device figure as well; a missing `MemAvailable` treated as a pass;
+strict mode cutting `--batch`; the refusal removed; the arena figure computed in two places again; the ledger moved
+after the allocation). All four are registered under `STRATA_BUILD_TESTS`, and the two test executables need no CUDA,
+so they build and run on the Orin itself.
+
+**What the ledger does not know.** It prices what the start still has to commit *at that point* - after the model was
+loaded and the solo session carved, so those are in the read figures, not in the ledger. The elastic K/V's growth line
+covers a context getting longer; it does not predict what a longer conversation will do to the experts' arena or to
+the conversation cache. The n-gram table under `--ple-lock`, checkpoint and cache files (disk, not RAM) and the server
+process are named in the ledger as not priced. The operator's 5.4 GiB `MemAvailable` on the Orin was measured
+**after** the model load and batch-session init, so it is what such a start leaves, not what it may spend.
+
 ## What was not measured, stated plainly
 
 - Nothing here was compiled for aarch64: this host has no aarch64 cross compiler and no clang, so the `ldar` /
   `stlr` / `dmb` sequences the Orin will get were read in the source, not emitted. The Orin build itself is the
   check for that.
-- `generate.cpp` was not compiled here at all (no CUDA toolkit): its cap block was compiled as a slice, against
-  stub declarations, which is not the same as the CUDA build.
+- `generate.cpp` was not compiled here at all (no CUDA toolkit). Its cap block and its admission ledger were each
+  compiled and run as slices, against stub declarations (`check_uma_cap_block_compile.py`,
+  `check_mem_admission_block_compile.py`), which found and fixed one wrong namespace in the ledger - but a slice is
+  not the CUDA build, and the real allocation path (`session_init`, `cudaMalloc`, the pinned copies) was not run.
 - `engine/CMakeLists.txt` was not configured here (no cmake on this host); its edit was checked for balanced
   nesting and quoting only.
 - No model was loaded, no token was generated, no memory was measured, no throughput was compared, and no running
   service was touched. The cap's effect on speed on an Orin is unmeasured.
 
 ## What this branch has not done yet
+
+The admission prices the K/V's growth; it does not yet *reserve* anything. `uma_slot_budget`
+(`include/strata/core/uma_cache.hpp`) and `kv_elastic_*` now give the same arithmetic in both directions - how many
+sessions a pool holds, and what a session will still have to map - and the ledger reads it, but no start commits
+physical memory up front for a 262,144-token context. Whether it should is the open question this file's numbers
+are the input to: upstream's `--kv-grow` maps 20 MiB per QSA layer at start and grows by 244 MiB more per layer as a
+context reaches 262,144 cells, each step asking the expert cache to give up chunks first; a preallocated pool would
+know the total at the cost of RAM that may never be used. On a 61 GiB Orin running production, which of the two
+survives a second 262,144-token session is a measurement, and the Orin runs below decide it.
 
 `--kv-resident` / `--kv-grow` and the elastic VMM ranges (`src/q4lite/q4_kv_elastic.cu`, `src/core/vmm.cpp`) are
 upstream's and stay upstream's: no engine-owned KV pool, no physical preallocation of a whole 262,144-token
