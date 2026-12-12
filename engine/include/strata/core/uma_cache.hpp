@@ -6,10 +6,16 @@
 // more bytes than the OS has left - the OOM killer then takes the engine, or the desktop.  The auto cache is therefore sized from
 // min(what the GPU says is free, the RAM the OS says is available - a reserve for the desktop).  Only the AUTO size: --expert-cache N is
 // kept as asked (the engine warns).  STRATA_UMA_RESERVE_GIB=N sets the reserve (0 = no reserve: the old sizing).
+//
+// The same arithmetic is written out below as uma_cap_free_bytes so it can be applied to a CUDA integrated device (a Jetson Orin, a
+// DGX Spark) as well as to the HIP APU path that reads it today, and so that what a start needs - uma_slot_budget - can be checked
+// before anything is allocated.
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace strata::core {
 
@@ -29,6 +35,88 @@ inline uint64_t uma_desktop_reserve_bytes(uint64_t total_ram, const char* env_gi
 /// The bytes the auto cache may use: the RAM available now, less the reserve (0 when that is already gone).
 inline uint64_t uma_cache_room_bytes(uint64_t available, uint64_t reserve) {
     return available > reserve ? available - reserve : 0;
+}
+
+/// THE CUDA-LINUX INTEGRATED CASE (a Jetson Orin, a DGX Spark): the same arithmetic as above, applied to the figure
+/// the engine sizes from.  `device_free_bytes()` (src/core/expert_cache.cpp) reads a unified-memory device with
+/// `cudaDevAttrIntegrated` and then RAISES CUDA's free figure to `MemAvailable - headroom` when the OS has more
+/// than the driver reports.  It never lowers it.  On a board whose graphics memory IS the system RAM the driver's
+/// figure is the aperture, not a second pool: what other processes hold, and what this process has already pinned,
+/// is RAM the driver does not subtract.  So the raise-only rule can leave a plan priced against bytes nobody has.
+/// Measured on an AGX Orin (61 GiB RAM, CUDA 13.2.86, aarch64, 2026-12-12 operator report): the engine's process
+/// RSS 53.4 GiB with 41.2 GiB mapped through NvMap, and 5.4 GiB of MemAvailable left - a device-side figure of
+/// "free" on such a board says nothing about those 5.4 GiB.  The cap prices the plan against the smaller of the two.
+/// Only the AUTO sizing: `--expert-cache N` is kept as asked, as above.
+inline uint64_t uma_cap_free_bytes(uint64_t gpu_free, uint64_t host_available, uint64_t reserve) {
+    const uint64_t room = uma_cache_room_bytes(host_available, reserve);
+    return gpu_free < room ? gpu_free : room;
+}
+
+/// Whether the cap is the binding number (it lowers what the GPU reported): the condition for saying so in the log.
+/// With no reserve and more RAM available than the driver reports it does not bind, which is the old sizing.
+inline bool uma_cap_binds(uint64_t gpu_free, uint64_t host_available, uint64_t reserve) {
+    return uma_cap_free_bytes(gpu_free, host_available, reserve) < gpu_free;
+}
+
+/// WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board, and whether the shared pool has it.
+/// `bytes_per_token` is the KV cost of one session's token (the caller's own figure: for the Q4 GGUF engine's INT8 KV
+/// it is 2 * n_head_kv * head_dim bytes plus one fp16 scale per 64 elements, in the QSA layers only - 10,560 B/token
+/// for q4_lite: 10 of its 40 layers, n_head_kv 2, head_dim 256; the indexer's pooled keys and the GDN state are not
+/// in that number and are added by the caller when it has them).  Saturating: a product that would wrap reports the
+/// wrap as "no session fits", never as a small number.
+struct UmaSlotBudget {
+    uint64_t bytes_per_session = 0;   ///< bytes_per_token * max_context, saturated
+    uint64_t total = 0;               ///< that many sessions, saturated
+    uint64_t budget = 0;              ///< what the shared pool can give
+    uint64_t sessions_fit = 0;        ///< how many sessions the budget holds
+    bool wrapped = false;             ///< the estimate could not be formed without wrapping
+    bool fits = false;                ///< all `sessions` fit in `budget`
+};
+
+inline UmaSlotBudget uma_slot_budget(uint64_t budget, uint64_t bytes_per_token, uint64_t max_context, uint64_t sessions) {
+    UmaSlotBudget b;
+    b.budget = budget;
+    constexpr uint64_t kMax = ~uint64_t{0};
+    if (bytes_per_token == 0 || max_context == 0 || sessions == 0) return b;   // nothing asked: nothing to fit
+    if (bytes_per_token > kMax / max_context) { b.wrapped = true; return b; }
+    b.bytes_per_session = bytes_per_token * max_context;
+    if (b.bytes_per_session > kMax / sessions) { b.wrapped = true; b.total = kMax; return b; }
+    b.total = b.bytes_per_session * sessions;
+    b.sessions_fit = b.bytes_per_session ? budget / b.bytes_per_session : 0;
+    b.fits = b.total <= budget;
+    return b;
+}
+
+/// The admission line: the pool, the demand, and what it says about this start.  Names the arithmetic it used.
+inline std::string uma_slot_budget_line(const UmaSlotBudget& b, const char* what, uint64_t bytes_per_token,
+                                        uint64_t max_context, uint64_t sessions) {
+    constexpr double GiB = 1073741824.0;
+    char buf[512];
+    if (b.wrapped) {
+        std::snprintf(buf, sizeof buf,
+                      "strata: %s: the shared-pool estimate for %llu session(s) of %llu tokens at %llu B/token "
+                      "overflows 64 bits; refusing to plan against it",
+                      what, (unsigned long long) sessions, (unsigned long long) max_context,
+                      (unsigned long long) bytes_per_token);
+        return buf;
+    }
+    if (b.fits) {
+        std::snprintf(buf, sizeof buf,
+                      "strata: %s: %llu session(s) x %llu tokens at %llu B/token = %.2f GiB of the %.2f GiB this "
+                      "shared pool can give (%.2f GiB left); the board's RAM and its graphics memory are one pool",
+                      what, (unsigned long long) sessions, (unsigned long long) max_context,
+                      (unsigned long long) bytes_per_token, b.total / GiB, b.budget / GiB,
+                      (b.budget > b.total ? (b.budget - b.total) / GiB : 0.0));
+        return buf;
+    }
+    std::snprintf(buf, sizeof buf,
+                  "strata: %s: %llu session(s) x %llu tokens at %llu B/token = %.2f GiB, the shared pool has "
+                  "%.2f GiB: room for %llu session(s) of this context. A smaller --max-context, fewer --batch slots, "
+                  "a smaller expert cache or a denser --kv fits",
+                  what, (unsigned long long) sessions, (unsigned long long) max_context,
+                  (unsigned long long) bytes_per_token, b.total / GiB, b.budget / GiB,
+                  (unsigned long long) b.sessions_fit);
+    return buf;
 }
 
 /// G16 (Q4-P8, 2026-11-08): the reserve the auto cache keeps free on Windows HIP when none was given.  A DISCRETE card of 15 GiB or more gets the floor (#1376: a

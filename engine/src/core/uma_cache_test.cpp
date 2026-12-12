@@ -1,7 +1,9 @@
-// src/core/uma_cache_test.cpp - the RAM reserve of an integrated GPU's auto expert cache (no GPU needed).
+// src/core/uma_cache_test.cpp - the RAM reserve of an integrated GPU's auto expert cache, the cap on the free figure,
+// and what several long sessions cost on a board whose graphics memory is the system RAM (no GPU needed).
 #include "strata/core/uma_cache.hpp"
 
 #include <cstdio>
+#include <string>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -68,6 +70,65 @@ int main() {
     CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));    // experts do not fit with 16 GiB headroom
     CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));  // prefill borrows cache slots
     CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));  // non-gfx1151 / Linux
+    // THE CAP ON A CUDA INTEGRATED DEVICE (a Jetson Orin, a DGX Spark): the GPU's free figure priced against the RAM the OS has left.
+    // The AGX Orin report of 2026-12-12 (61 GiB RAM, CUDA 13.2.86, aarch64, Qwen4-35B-A3B UD-Q4_K_XL resident): process RSS 53.4 GiB,
+    // 41.2 GiB mapped through NvMap, ~5.4 GiB MemAvailable.  The GPU-side figure is not in that report: 20 GiB below stands in for a
+    // card-sized "free" so the rule is exercised, not the measurement.
+    {
+        const uint64_t avail = GiB * 54 / 10;        // 5.4 GiB, as reported
+        const uint64_t gpu = 20 * GiB;               // a device-side figure of the kind a unified board reports
+        CHECK(uma_desktop_reserve_bytes(61 * GiB, nullptr) == 8 * GiB);                              // a 61 GiB board: the 8 GiB floor
+        CHECK(uma_cap_free_bytes(gpu, avail, 8 * GiB) == 0);                                         // the RAM is already gone: nothing to size from
+        CHECK(uma_cap_binds(gpu, avail, 8 * GiB));
+        CHECK(uma_cap_free_bytes(gpu, avail, 4 * GiB) == GiB * 14 / 10);                             // 5.4 - 4 = 1.4 GiB
+        CHECK(uma_cap_free_bytes(gpu, 12 * GiB, 8 * GiB) == 4 * GiB);                                // the cap binds, partially
+        CHECK(uma_cap_free_bytes(3 * GiB, 12 * GiB, 8 * GiB) == 3 * GiB);                            // the GPU figure is the smaller: unchanged
+        CHECK(!uma_cap_binds(3 * GiB, 12 * GiB, 8 * GiB));
+        CHECK(uma_cap_free_bytes(gpu, 40 * GiB, 0) == gpu);                                          // STRATA_UMA_RESERVE_GIB=0: the old sizing
+        CHECK(!uma_cap_binds(gpu, 40 * GiB, 0));
+        CHECK(uma_cap_free_bytes(gpu, 0, 8 * GiB) == 0);                                             // nothing readable: none free, never negative
+        CHECK(uma_cap_free_bytes(0, 40 * GiB, 8 * GiB) == 0);
+        CHECK(uma_cap_free_bytes(~0ull, ~0ull, 0) == ~0ull);                                         // the largest inputs do not wrap
+    }
+    // WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board (the requirement of two independent 262,144-token
+    // sessions).  INT8 KV on q4_lite: 10 of its 40 layers are attention (ModelGeometry::n_qsa_layers = n_layers / qsa_interval),
+    // n_head_kv 2, head_dim 256.  The layout is src/core/layer.cpp's own (the kv_int8 line: K and V one byte an element, plus one
+    // fp16 scale per KV_Q8_GROUP=64 elements for each of them), so per token = 10 layers x 2 heads x (256 + 256 + 8 + 8) = 10,560 B.
+    // The indexer's pooled keys and the GDN state are extra and belong to the caller's figure; the arithmetic here is the same
+    // whatever is added.
+    {
+        const uint64_t kvt = 10560;
+        const uint64_t ctx = 262144;
+        const UmaSlotBudget two = uma_slot_budget(GiB * 54 / 10, kvt, ctx, 2);
+        CHECK(two.bytes_per_session == kvt * ctx);                        // 2,768,238,336 B = 2.58 GiB a session
+        CHECK(two.total == 2ull * kvt * ctx);                             // 5.16 GiB for two
+        CHECK(two.sessions_fit == 2);
+        CHECK(two.fits);
+        CHECK(!uma_slot_budget(5 * GiB, kvt, ctx, 2).fits);               // 5.00 GiB of pool: one session and no more
+        CHECK(uma_slot_budget(5 * GiB, kvt, ctx, 2).sessions_fit == 1);
+        CHECK(uma_slot_budget(0, kvt, ctx, 2).sessions_fit == 0);         // no pool: nothing fits, no wrap, no error
+        CHECK(uma_slot_budget(8 * GiB, kvt, ctx, 3).fits);                // three sessions: 7.73 GiB
+        CHECK(!uma_slot_budget(8 * GiB, kvt, ctx, 4).fits);
+        CHECK(!uma_slot_budget(8 * GiB, kvt, ctx, 0).fits);               // nothing asked
+        CHECK(uma_slot_budget(8 * GiB, 0, ctx, 2).total == 0);
+        // a per-token figure large enough to wrap is reported as a wrap, and the plan is refused rather than priced against a small number
+        const UmaSlotBudget w = uma_slot_budget(8 * GiB, ~0ull, ctx, 2);
+        CHECK(w.wrapped && !w.fits);
+        const UmaSlotBudget w2 = uma_slot_budget(8 * GiB, kvt, ~0ull, 2);
+        CHECK(w2.wrapped && !w2.fits);
+        const UmaSlotBudget w3 = uma_slot_budget(8 * GiB, kvt, ctx, 1ull << 40);
+        CHECK(w3.wrapped && !w3.fits && w3.total == ~0ull);
+        // the lines say the numbers they were computed from (a refusal must be readable, not just a nonzero exit)
+        const std::string ref = uma_slot_budget_line(uma_slot_budget(5 * GiB, kvt, ctx, 2), "two contexts", kvt, ctx, 2);
+        CHECK(ref.find("5.16 GiB") != std::string::npos);
+        CHECK(ref.find("5.00 GiB") != std::string::npos);
+        CHECK(ref.find("room for 1 session") != std::string::npos);
+        const std::string ok = uma_slot_budget_line(two, "two contexts", kvt, ctx, 2);
+        CHECK(ok.find("2.58 GiB a session") == std::string::npos);   // the line names the total, not a per-session figure
+        CHECK(ok.find("left") != std::string::npos);
+        CHECK(ok.find("one pool") != std::string::npos);
+        CHECK(uma_slot_budget_line(w, "two contexts", ~0ull, ctx, 2).find("overflows") != std::string::npos);
+    }
     if (fails == 0) std::printf("uma_cache_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }
