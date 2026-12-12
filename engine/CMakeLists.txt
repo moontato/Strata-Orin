@@ -185,6 +185,13 @@ if(STRATA_BUILD_TESTS)
     # declarations it makes of the runtime (generate.cpp itself needs CUDA; this check needs only a C++ compiler).
     add_test(NAME uma_cap_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_cap_block_compile.py)
     set_tests_properties(uma_cap_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    # The Hy4-Flash GGUF doorbells on an integrated board (include/strata/hy4flash_gguf/own.hpp): the aarch64 barriers
+    # are in the right branches, they come from platform/cpu_relax.hpp, and the x86 instruction streams are compared
+    # before and after.  tools/check_hy4_doorbell_order_negative.py mutates a copy and requires each mutation named.
+    add_test(NAME hy4_doorbell_order_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_hy4_doorbell_order.py)
+    set_tests_properties(hy4_doorbell_order_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME hy4_doorbell_order_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_hy4_doorbell_order_negative.py)
+    set_tests_properties(hy4_doorbell_order_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
   else()
     add_test(NAME uma_cap_wiring_guard COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: uma_cap_wiring_guard needs python3, which this configure did not find")
     set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")

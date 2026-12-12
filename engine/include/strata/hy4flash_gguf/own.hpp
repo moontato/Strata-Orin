@@ -14,16 +14,35 @@
 
 #include <atomic>
 
+#include "strata/platform/cpu_relax.hpp"   // strata_store_fence / strata_load_fence (aarch64; a no-op added on x86: nothing)
+
 namespace strata::hy4_flash::own {
 
 /// Acquire load / release store of a flag word shared with another thread or a device (host code; MSVC has no
 /// __atomic_* builtins, and its volatile accesses are ordered by the fences here).
+///
+/// THE ARM SITES (a Jetson Orin, a DGX Spark, GB10): these flags live in host-mapped memory that the GPU writes and
+/// reads (`__threadfence_system()` on the device side: hy4flash_gguf/device_loop.inc, window_kernels.inc), and an
+/// acquire/release pair compiled for aarch64 is `ldar` / `stlr` - the INNER shareable domain.  A device's write and
+/// a host store that a kernel must see reach further than that, which is why include/strata/platform/cpu_relax.hpp
+/// spells the host-side barriers out for aarch64 (`dmb oshst` before a store a coherent device will read, `dmb
+/// ishld` after a spin saw a flag the device raised) and why src/core/session.cpp, src/core/verify.cpp and
+/// src/core/mtp.cpp use them.  These doorbells are the same protocol on a different engine's path, so they get the
+/// same barriers - on aarch64 only, leaving the x86 code the same instructions it emitted before.
+/// A barrier is not a coherency proof: what the driver makes visible is a hardware question (see the gate in
+/// docs/VERIFY.md of the Orin port: a handshake/stress run on the board, not a source review).
 template <class T> inline T load_acquire(const volatile T* p) {
 #if defined(_MSC_VER)
     const T v = *p;
     std::atomic_thread_fence(std::memory_order_acquire);
     return v;
+#elif defined(__aarch64__)
+    const T v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    strata_load_fence();   // dmb ishld: what the device wrote before the flag is read after it
+    return v;
 #else
+    // the expression the compiler saw before this header existed, spelled the same way, so the x86 objects are the
+    // same instructions at every -O level (a local variable for the value alone would add stores at -O0)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 #endif
 }
@@ -31,6 +50,9 @@ template <class T> inline void store_release(volatile T* p, T x) {
 #if defined(_MSC_VER)
     std::atomic_thread_fence(std::memory_order_release);
     *p = x;
+#elif defined(__aarch64__)
+    strata_store_fence();  // dmb oshst: the payload stores in the same mapped page reach the device before the flag
+    __atomic_store_n(p, x, __ATOMIC_RELEASE);
 #else
     __atomic_store_n(p, x, __ATOMIC_RELEASE);
 #endif
