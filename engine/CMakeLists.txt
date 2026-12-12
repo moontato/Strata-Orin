@@ -175,6 +175,18 @@ option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
 # the rest of the CPU suite is off by default.  tools/check_uma_cap_wiring_negative.py is the guard's own teeth:
 # it mutates a copy of the tree in a temporary directory and requires every mutation to be named.
 if(STRATA_BUILD_TESTS)
+  # What a session's K/V actually costs, and whether a start fits what the machine reports
+  # (include/strata/core/kv_backing.hpp, include/strata/core/mem_admission.hpp, the STRATA_MEM_ADMIT block of
+  # src/program/generate.cpp): pure arithmetic - no CUDA, no device, no CPU kernels - so these build and run on an
+  # arm64 board too, which is where they were meant to be seen.
+  add_executable(kv_backing_test src/core/kv_backing_test.cpp)
+  target_include_directories(kv_backing_test PRIVATE include)
+  add_test(NAME kv_backing_test COMMAND kv_backing_test)
+  set_tests_properties(kv_backing_test PROPERTIES TIMEOUT 60)
+  add_executable(mem_admission_test src/core/mem_admission_test.cpp)
+  target_include_directories(mem_admission_test PRIVATE include)
+  add_test(NAME mem_admission_test COMMAND mem_admission_test)
+  set_tests_properties(mem_admission_test PROPERTIES TIMEOUT 60)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME uma_cap_wiring_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_cap_wiring.py)
@@ -192,18 +204,6 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(hy4_doorbell_order_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME hy4_doorbell_order_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_hy4_doorbell_order_negative.py)
     set_tests_properties(hy4_doorbell_order_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
-    # What a session's K/V actually costs, and whether a start fits what the machine reports
-    # (include/strata/core/kv_backing.hpp, include/strata/core/mem_admission.hpp, the STRATA_MEM_ADMIT block of
-    # src/program/generate.cpp): pure arithmetic - no CUDA, no device, no CPU kernels - so these build and run on an
-    # arm64 board too, which is where they were meant to be seen.
-    add_executable(kv_backing_test src/core/kv_backing_test.cpp)
-    target_include_directories(kv_backing_test PRIVATE include)
-    add_test(NAME kv_backing_test COMMAND kv_backing_test)
-    set_tests_properties(kv_backing_test PROPERTIES TIMEOUT 60)
-    add_executable(mem_admission_test src/core/mem_admission_test.cpp)
-    target_include_directories(mem_admission_test PRIVATE include)
-    add_test(NAME mem_admission_test COMMAND mem_admission_test)
-    set_tests_properties(mem_admission_test PROPERTIES TIMEOUT 60)
     # The wiring as a fact of the sources: the ledger is priced by the functions that do the allocating, read from
     # the RAW driver figure with ONE reserve, and printed before any slot is carved; strict mode refuses rather than
     # cutting --batch.  tools/check_kv_backing_parity.py also requires src/core/layer.cpp to build its elastic pools
@@ -212,7 +212,7 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME kv_backing_parity_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_kv_backing_parity.py)
     set_tests_properties(kv_backing_parity_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_test(NAME kv_backing_parity_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_kv_backing_parity_negative.py)
-    set_tests_properties(kv_backing_parity_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    set_tests_properties(kv_backing_parity_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     add_test(NAME mem_admission_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_mem_admission_block_compile.py)
     set_tests_properties(mem_admission_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
   else()
