@@ -117,7 +117,7 @@ check("--expert-cache N sets the cache" in gate_block,
 # ---- 6. device_free_bytes() is unchanged: the raise stays a raise, no cap smuggled into it ----
 check("if (avail > head && avail - head > free_b) free_b = (size_t) (avail - head);" in ec,
       "device_free_bytes()'s raise changed - every other caller of it reads this figure")
-check("uma_cap_free_bytes" not in ec, "the cap moved into device_free_bytes(): it would apply to all 40+ callers at once")
+check("uma_cap_free_bytes" not in ec, "the cap moved into device_free_bytes(): it would apply to all 21 call sites (4 files) at once")
 check(ec.count("cudaDevAttrIntegrated") >= 1, "device_free_bytes() no longer detects the integrated device")
 
 # ---- 7. the header's arithmetic: the cap is a min, the slot estimate saturates ----
