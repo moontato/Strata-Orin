@@ -209,6 +209,8 @@ if(STRATA_BUILD_TESTS)
     # cutting --batch.  tools/check_kv_backing_parity.py also requires src/core/layer.cpp to build its elastic pools
     # through kv_elastic_arrays, which is what makes the estimate and the layout the same code.
     # tools/check_kv_backing_parity_negative.py mutates a copy of the tree and requires every mutation named.
+    add_test(NAME guard_tools_parse COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_guard_tools_parse.py)
+    set_tests_properties(guard_tools_parse PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME kv_backing_parity_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_kv_backing_parity.py)
     set_tests_properties(kv_backing_parity_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_test(NAME kv_backing_parity_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_kv_backing_parity_negative.py)

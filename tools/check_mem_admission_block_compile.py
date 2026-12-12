@@ -1,20 +1,41 @@
 #!/usr/bin/env python3
-"""check_mem_admission_block_compile.py - the STRATA_MEM_ADMIT block of src/program/generate.cpp, compiled and run.
+"""check_mem_admission_block_compile.py - the STRATA_MEM_ADMIT code of src/program/generate.cpp, compiled and run.
 
-generate.cpp itself needs a CUDA toolkit, a model and a GPU; this needs a C++ compiler.  The block's text is sliced
-out of generate.cpp and built against the declarations it makes of the engine (session_bytes, qsa_kv_host_bytes,
-qsa_state_bytes, qsa_kv_elastic_cells, the experts' arena figure, cudaGetDevice, read_facts), while the arithmetic it
-prices with is the real thing: include/strata/core/kv_backing.hpp and include/strata/core/mem_admission.hpp are
-compiled as they are, not stubbed.  If the block in the file does not compile, or does not behave, this says so.
+generate.cpp as a whole needs a CUDA toolkit, a model and a GPU; this needs a C++ compiler.  What is sliced out is the
+production admission code, in the four pieces it lives in, each piece taken verbatim:
 
-Five cases:
-  1  STRATA_MEM_ADMIT unset        nothing runs, the start continues
-  2  advisory, over budget        the ledger is printed, the start continues, and the shortfall is named
-  3  strict, over budget          the ledger is printed and the start returns 1 before the slots are carved
-  4  strict, it fits             the ledger is printed, the start continues, no refusal
-  5  strict, a figure unreadable  the ledger says what could not be read and the start returns 1: unknown is not a pass
+  S1  the machinery: the mode read and its typo diagnostic, strict_keeps_what_was_asked, experts_and_cache,
+      ask_admission - the ledger builder, at the engine's own figures.
+  S2  the --batch normalization: the point where upstream turns --batch off or cuts it to what a window holds.
+  S3  the second ask and the slot carve loop: where a slot that does not fit is met.
+  S4  "not two slot sessions fit".
 
-Exit 0 when all five behave as stated.  No GPU, no CUDA, no model, no download.
+The engine functions they call (session_bytes, session_init, qsa_kv_host_bytes, qsa_state_bytes, the experts' layout,
+cudaMalloc, cudaMemGetInfo) are declared as stubs the case controls; the arithmetic they price WITH
+(include/strata/core/kv_backing.hpp, include/strata/core/mem_admission.hpp) is compiled as it is, not stubbed.  If a
+piece in the file does not compile, or does not behave, this says so.
+
+The cases use configurations the engine accepts, not fixtures it would reject: the priced-elastic case runs with
+--batch 0, which is the only configuration that has elastic pools at all (the gate in generate.cpp keeps --kv-grow out
+of batch mode), and the cases that exercise the batch path run with the elastic pools off.  A fixture with elastic pools
+AND batch slots would test a state the engine cannot be in.
+
+  1   unset                        nothing runs, the start continues
+  2   advisory, over budget        both ledgers print, the shortfall is named, the start continues
+  3   strict, over budget at the FIRST ask    it refuses before any arena is cudaMalloc'd, and the second ask never runs
+  4   strict, --batch 0 with elastic K/V      the elastic lines print - the branch a batch-only ledger could never reach
+  5   strict, --batch 4 that a window would cut to 3   it refuses instead of cutting
+  6   advisory, the same            upstream's cut happens and the start continues
+  7   strict, a slot whose cudaMalloc fails   it refuses instead of running with fewer slots
+  8   advisory, the same            upstream's degradation happens and the start continues
+  9   strict, only one slot was left   it refuses instead of turning --batch off
+  10  advisory, the same               upstream turns --batch off and the start continues
+  14  strict, cudaMemGetInfo silent    the ledger says what could not be read and the start returns 1
+  11  strict, integrated status unknown       it refuses: the pool question is unanswered, not answered
+  12  advisory, integrated status unknown     it prices as two pools, says so, and the start continues
+  13  a typo in STRATA_MEM_ADMIT    one diagnostic, no ledger
+
+Exit 0 when every case behaves as stated.  No GPU, no CUDA, no model, no download.
 """
 import os
 import subprocess
@@ -23,86 +44,142 @@ import tempfile
 
 ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine")
 GEN = os.path.join(ENGINE, "src", "program", "generate.cpp")
-START = "        // The admission ledger."
-END = "        uint64_t bytes0 = 0;"
+
+GiB = 1 << 30
+MiB = 1 << 20
+
+SLICES = [
+    ("S1 machinery",
+     "    // ---- Memory admission (STRATA_MEM_ADMIT=strict|advisory)",
+     "    {\n        const strata::core::OnDevice on0(primary_device);"),
+    ("S2 batch normalization",
+     "    if (o.batch != 0) {\n        const int cap = strata::kernels::kVerifyMaxT;",
+     "        }\n    }\n"),
+    ("S3 the second ask and the carve loop",
+     "        // The second ask: the batch slots about to be carved.",
+     "        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage"),
+    ("S4 not two slots fit",
+     "        if (fit < 2) {",
+     "        } else {\n            const int n = slots_in_windows(fit);"),
+]
 
 PREAMBLE = r"""
-// ---- the declarations the block makes of the engine, and the numbers a test wants to hand it -------------
+// ---- what the sliced pieces call, and the numbers a case hands them ----------------------------------------
 #include "strata/core/geometry.hpp"      // the real ModelGeometry, not a look-alike
 #include "strata/core/kv_backing.hpp"
 #include "strata/core/mem_admission.hpp"
-#include "strata/kernels/kv_stream.hpp"
-#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_stream.hpp"  // the real KV format enums the pricing switches on
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
-// cudaGetDevice / cudaGetLastError: generate.cpp gets them from <cuda_runtime.h>; here they answer "device 0".
 #define CUDA_STUB_OK 0
+#define cudaSuccess CUDA_STUB_OK
 static int cudaGetDevice(int* d) { *d = 0; return CUDA_STUB_OK; }
 static int cudaGetLastError() { return CUDA_STUB_OK; }
-#define cudaSuccess CUDA_STUB_OK
+static int cudaDeviceSynchronize() { return CUDA_STUB_OK; }
+static size_t g_alloc_calls = 0, g_alloc_fail_at = CASE_MALLOC_FAILS;   // CASE_MALLOC_FAILS: which slot's cudaMalloc answers no
+static uint64_t g_alloc_bytes = 0;
+static int cudaMalloc(void** p, size_t n) {
+    g_alloc_bytes += n;
+    if (g_alloc_calls == g_alloc_fail_at) return 1;
+    ++g_alloc_calls;
+    *p = (void*) 0x1;                       // a token the sliced code only compares against nullptr
+    return CUDA_STUB_OK;
+}
+static int cudaFree(void*) { return CUDA_STUB_OK; }
+static int cudaMemGetInfo(size_t* free_b, size_t* total_b) { *free_b = CASE_DEVICE_FREE; *total_b = CASE_DEVICE_TOTAL; return CUDA_STUB_OK; }
 
 namespace strata::core {
-strata::kernels::QsaShapes qsa_shapes(const ModelGeometry&) {   // layout.hpp's function, at the shapes of a q4_lite build
+struct SessionState { void* buf = nullptr; };
+struct OnDevice { explicit OnDevice(int) {} };
+strata::kernels::QsaShapes qsa_shapes(const ModelGeometry&) {   // layout.hpp's function, at a q4_lite model's shapes
     strata::kernels::QsaShapes s{};
     s.n_head = 16; s.n_head_kv = 2; s.head_dim = 256; s.idx_dim = 128; s.idx_block = 4; s.page_size = 4; s.n_rot = 64;
     return s;
 }
-uint64_t session_bytes(const ModelGeometry&, int64_t, int64_t, int64_t, int64_t) { return CASE_SESSION; }
-uint64_t qsa_kv_host_bytes() { return CASE_HOST; }
-bool qsa_kv_elastic() { return true; }
-int64_t qsa_kv_elastic_cells() { return 16384; }
-uint64_t qsa_state_bytes(const ModelGeometry&, int64_t, bool, int64_t) { return CASE_DRAFT; }
+uint64_t session_bytes(const ModelGeometry&, int64_t, int64_t, int64_t, int64_t) { return CASE_ARENA; }
+int session_init(const ModelGeometry&, int64_t, int64_t, void*, SessionState&, int64_t, int64_t) { return CASE_INIT_OK; }
+void session_zero(SessionState&, const ModelGeometry&, void*, void*) {}
+uint64_t qsa_kv_host_bytes() { return CASE_HOST_MEASURED; }
+uint64_t qsa_state_bytes(const ModelGeometry&, int64_t, bool, int64_t) { return CASE_DRAFTER; }
 uint64_t vmm_granularity() { return 2ull << 20; }
+bool qsa_kv_elastic() { return CASE_ELASTIC; }              // --kv-grow's pools: only with --batch 0
+int64_t qsa_kv_elastic_cells() { return CASE_ELASTIC_CELLS; }
 bool qsa_kv_hybrid() { return false; }
 bool qsa_kv_q4() { return false; }
-bool qsa_kv_int8() { return true; }
-int64_t qsa_kv_resident() { return 4096; }
+bool qsa_kv_int8() { return true; }                          // --kv int8, the configuration the board runs
+int64_t qsa_kv_resident() { return CASE_RESIDENT; }         // 0 = KV streaming (pinned host copies)
 }  // namespace strata::core
 
-namespace strata::core::detail {
-struct HostMemory { long long available = 0; unsigned long long cgroup_limit = ~0ull; };
-}
+namespace strata::kernels {
+static const int kVerifyMaxT = 3;                            // a batch window's rows - the cap --batch is cut to
+namespace cpu {
+struct ExpertLayout {
+    int native = 0; int sk = 1; uint64_t total = CASE_EXPERTS, max_blob = 0; std::vector<uint64_t> bytes;
+    uint64_t blob_bytes(int64_t) const { return 0; }
+};
+inline const ExpertLayout& expert_layout() { static ExpertLayout x; return x; }
+}  // namespace cpu
+}  // namespace strata::kernels
+
+namespace strata::core::detail { struct HostMemory { long long available = 0; unsigned long long cgroup_limit = ~0ull; }; }
 
 namespace strata::core::admission {
-// read_facts is src/core/mem_admission.cpp's half (it needs the runtime); here the case decides what it answers.
+// read_facts is src/core/mem_admission.cpp's half (it needs the runtime); here the case answers for the board.
 Facts read_facts(int) {
     Facts f;
-    f.ram_total = 61ull << 30;
-    f.reserve = 8ull << 30;
-    f.source = "stubbed figures (the block's own arithmetic, the case's own numbers)";
-#if ADM_CASE == 5
+    f.ram_total = CASE_RAM_TOTAL;
+    f.reserve = CASE_RESERVE;
+    f.integrated_seen = CASE_INTEGRATED;                     // 1 shared, 0 separate, -1 nobody answered
+    f.unified = CASE_INTEGRATED == 1;
+    f.source = "stubbed board (the admission code's own arithmetic, the case's own figures)";
+    if (CASE_INTEGRATED == 1) f.source_unified = "one pool (stubbed integrated device)";
+    else if (CASE_INTEGRATED == 0) f.source_unified = "two pools (stubbed discrete device)";
+    else f.source_unified = "integrated status unknown (stubbed: the attribute did not answer)";
+#if ADM_CASE_FIGURES_MISSING
     f.device_known = false;
-    f.unified = true;
     f.host_known = true;
-    f.ram_available = 20ull << 30;
+    f.ram_available = CASE_RAM_AVAILABLE;
     f.why = "cudaMemGetInfo did not answer (the aperture is unknown and the pool is shared)";
     return f;
 #endif
-    f.ok = true;
-    f.device_known = true;
-    f.host_known = true;
-    f.unified = true;
-    f.device_total = 30ull << 30;
-#if ADM_CASE == 4
-    f.device_free = 44ull << 30;
-    f.ram_available = 48ull << 30;   // a bigger board: the same start fits
-#else
-    f.device_free = 24ull << 30;
-    f.ram_available = 20ull << 30;   // the Orin's figure before the engine allocated anything
-#endif
+    f.ok = true; f.device_known = true; f.host_known = true;
+    f.device_total = CASE_DEVICE_TOTAL;
+    f.device_free = CASE_DEVICE_FREE;
+    f.ram_available = CASE_RAM_AVAILABLE;
     return f;
 }
 }  // namespace strata::core::admission
 
-static const uint64_t GiB = 1ull << 30;
+static const uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
 """
 
-MAIN_TAIL = r"""
-    std::fprintf(stderr, "AFTER-BLOCK: the start continued\n");
+# The variables the sliced pieces read, in the same shapes generate.cpp holds them in.
+DRIVER = r"""
+    strata::core::ModelGeometry g{};
+    g.n_layers = 40; g.qsa_interval = 4;          // n_qsa_layers() is derived from these: 10 attention layers
+    struct Opts { int64_t max_context = 262144; int spec = 2; int batch = CASE_BATCH; int serve = 1;
+                  int64_t prompt_cache = 1; int64_t conversation_cache_mib = CASE_CONVO_CACHE_MIB; } o{};
+    const int64_t K = 8;
+    struct Stage { int dev; int64_t lb, le; };
+    std::vector<std::unique_ptr<Stage>> stages{};
+    bool multi_gpu = false; bool split_same = false; bool batch_mtp = false;
+    std::vector<int64_t> split_at{};
+    std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    bslot_ss.resize(1);
+    int fit = 0;   // generate.cpp's own fit, handed here as CASE_FIT
+    auto slots_in_windows = [&](int n) { return n > strata::kernels::kVerifyMaxT ? strata::kernels::kVerifyMaxT : n; };
+    const uint64_t later_gib = 0, avail = 0, slot_host = 0; (void) later_gib; (void) avail; (void) slot_host;
+"""
+
+TAIL = r"""
+    std::fprintf(stderr, "AFTER-ADMISSION: the start continued (--batch now %d, %zu stage vectors, %d slot%s carved)\n",
+                 o.batch, bslot_ss.size(), fit, fit == 1 ? "" : "s");
     return 0;
 }
 """
@@ -115,87 +192,143 @@ def main():
         return 77
     with open(GEN, "r", encoding="utf-8") as f:
         gen = f.read()
-    i = gen.find(START)
-    j = gen.find(END, i)
-    if i < 0 or j < 0:
-        print("SKIPPED: the STRATA_MEM_ADMIT block is not in src/program/generate.cpp (its markers moved)")
-        return 77
-    block = gen[i:j]
-    if "read_facts" not in block or "plan.admit" not in block:
-        print("SKIPPED: the sliced text is not the ledger")
-        return 77
-    print(f"sliced {len(block.splitlines())} lines of the ledger out of src/program/generate.cpp")
+    pieces = []
+    for name, start, end in SLICES:
+        i = gen.find(start)
+        if i < 0:
+            print(f"SKIPPED: {name} is not in src/program/generate.cpp (its marker moved)")
+            return 77
+        j = gen.find(end, i)
+        if j < 0:
+            print(f"SKIPPED: {name} has no end marker")
+            return 77
+        if name == "S4 not two slots fit":
+            j = gen.find("        } else {", i)   # keep the if's own closing brace, drop its else branch
+            pieces.append((name, gen[i:j + 9]))
+        elif name == "S2 batch normalization":
+            pieces.append((name, gen[i:j + len(end)]))   # its own closing braces belong to the slice
+        else:
+            pieces.append((name, gen[i:j]))
+    print("sliced " + "; ".join(f"{n} ({len(t.splitlines())} lines)" for n, t in pieces))
 
-    # the surrounding names the block reads
-    env = r"""
-    int adm_dev_unused = 0; (void) adm_dev_unused;
-    strata::core::ModelGeometry g{};
-    g.n_layers = 40; g.qsa_interval = 4;   // n_qsa_layers() is derived: 10 attention layers of 40
-    struct Opts { int64_t max_context = 262144; int spec = 2; int batch = 2; } o{};
-    const int64_t K = 8;
-    struct Stage { int dev; int64_t lb, le; };
-    std::vector<Stage*> stages{};
-    bool multi_gpu = false;
-    std::vector<int64_t> split_at{};
-    std::vector<int> bslot_ss(1);            // one stage: the solo path's stage-sessions
-    int fit = o.batch;                       // the slots as asked (strict admission may not cut this)
-    const bool adm_off = false; (void) adm_off;
-    auto experts_and_cache = [&]() -> uint64_t { return CASE_LATER; };   // generate.cpp's own lambda, at the figure the case hands it
-"""
+    # Each piece must be the code the decision is made with, not a look-alike.
+    for name, text in pieces:
+        for needle in {"S1 machinery": ["STRATA_MEM_ADMIT", "mode_from_env", "ask_admission", "strict_keeps_what_was_asked",
+                                        "experts_and_cache", "read_facts", "kv_elastic_reserve_bytes", "plan.admit"],
+                       "S2 batch normalization": ["strict_keeps_what_was_asked", "o.batch = 0", "slots_in_windows"],
+                       "S3 the second ask and the carve loop": ["ask_admission(fit", "strict_keeps_what_was_asked", "fit = b"],
+                       "S4 not two slots fit": ["strict_keeps_what_was_asked", "bslot_ss.clear()"]}[name]:
+            if needle not in text:
+                print(f"FAIL: {name} no longer contains {needle!r}")
+                return 1
+    if "ask_admission(0, 0" not in gen:
+        print("FAIL: the first ask (before any session arena is allocated) is not in src/program/generate.cpp")
+        return 1
 
     cases = [
-        (1, "STRATA_MEM_ADMIT unset", dict(CASE_SESSION=4300 * 1024 * 1024, CASE_HOST=2600 * 1024 * 1024,
-                                           CASE_DRAFT=300 * 1024 * 1024, CASE_LATER=8 * 1024 * 1024 * 1024,
-                                           ADMISSION="strata::core::admission::Mode::Off"),
-         dict(exit=0, must=["AFTER-BLOCK"], must_not=["charged", "refusing"])),
-        (2, "advisory, over budget", dict(CASE_SESSION=4300 * 1024 * 1024, CASE_HOST=2600 * 1024 * 1024,
-                                          CASE_DRAFT=300 * 1024 * 1024, CASE_LATER=8 * 1024 * 1024 * 1024,
-                                          ADMISSION="strata::core::admission::Mode::Advisory"),
-         dict(exit=0, must=["memory admission (advisory, one shared pool)", "advisory: the start goes ahead anyway",
-                            "short by", "AFTER-BLOCK"], must_not=["refusing to start"])),
-        (3, "strict, over budget", dict(CASE_SESSION=4300 * 1024 * 1024, CASE_HOST=2600 * 1024 * 1024,
-                                        CASE_DRAFT=300 * 1024 * 1024, CASE_LATER=8 * 1024 * 1024 * 1024,
-                                        ADMISSION="strata::core::admission::Mode::Strict"),
-         dict(exit=1, must=["memory admission (strict, one shared pool)", "batch slots: session arenas",
-                            "elastic K/V: growth to --max_context", "experts' arena + conversation cache",
-                            "short by", "refusing to start"], must_not=["AFTER-BLOCK"])),
-        (4, "strict, it fits", dict(CASE_SESSION=4300 * 1024 * 1024, CASE_HOST=2600 * 1024 * 1024,
-                                    CASE_DRAFT=300 * 1024 * 1024, CASE_LATER=8 * 1024 * 1024 * 1024,
-                                    ADMISSION="strata::core::admission::Mode::Strict"),
-         dict(exit=0, must=["memory admission (strict, one shared pool)", "charged", "AFTER-BLOCK"],
-              must_not=["refusing to start", "short by"])),
-        (5, "strict, a figure unreadable", dict(CASE_SESSION=4300 * 1024 * 1024, CASE_HOST=2600 * 1024 * 1024,
-                                                CASE_DRAFT=300 * 1024 * 1024, CASE_LATER=8 * 1024 * 1024 * 1024,
-                                                ADMISSION="strata::core::admission::Mode::Strict"),
-         dict(exit=1, must=["cannot price", "cudaMemGetInfo did not answer", "refusing to start"],
-              must_not=["AFTER-BLOCK"])),
+        (1, "unset", dict(),
+         dict(exit=0, must=["AFTER-ADMISSION"], must_not=["charged", "refusing", "memory admission"])),
+        (2, "advisory, over budget", dict(),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"}, must=["memory admission (advisory, one shared pool) before the sessions' arenas",
+                            "memory admission (advisory, one shared pool) before the batch slots",
+                            "short by", "AFTER-ADMISSION"], must_not=["refusing to start"])),
+        (3, "strict, over budget at the first ask", dict(),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["memory admission (strict, one shared pool) before the sessions' arenas",
+                            "refusing to start at before the sessions' arenas"],
+              must_not=["before the batch slots", "AFTER-ADMISSION"])),
+        (4, "strict, --batch 0 with elastic K/V (the configuration --kv-grow needs)",
+         dict(CASE_BATCH=0, CASE_ELASTIC="true",
+              CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"}, must=["before the sessions' arenas", "elastic K/V: mapped now (the sessions)",
+                            "elastic K/V: growth to --max_context", "elastic K/V: address space",
+                            "AFTER-ADMISSION"], must_not=["before the batch slots", "refusing"])),
+        (5, "strict, --batch 4 a window would cut to 3", dict(CASE_BATCH=4, CASE_ELASTIC="false",
+                                                               CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["would be cut to 3", "refusing to start"], must_not=["AFTER-ADMISSION", "--batch 4 is off"])),
+        (6, "advisory, --batch 4 a window cuts to 3", dict(
+                                                            CASE_BATCH=4, CASE_ELASTIC="false",
+                                                            CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"}, must=["a batch window holds at most 3 rows, so 3 slots", "AFTER-ADMISSION"],
+              must_not=["refusing to start"])),
+        (7, "strict, slot 1's cudaMalloc answers no", dict(
+                                                            CASE_MALLOC_FAILS=1, CASE_ELASTIC="false",
+                                                            CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["does not fit on CUDA0", "refusing to start"], must_not=["AFTER-ADMISSION"])),
+        (8, "advisory, slot 1's cudaMalloc answers no", dict(
+                                                              CASE_MALLOC_FAILS=1, CASE_ELASTIC="false",
+                                                              CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"}, must=["slot 1's session does not fit on CUDA0", "AFTER-ADMISSION"],
+              must_not=["refusing to start"])),
+        (9, "strict, the recommendation left one slot", dict(CASE_FIT=1,
+                                             CASE_ELASTIC="false", CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["not two slot sessions fit", "refusing to start"], must_not=["AFTER-ADMISSION"])),
+        (10, "advisory, the recommendation left one slot", dict(CASE_FIT=1,
+                                                 CASE_ELASTIC="false", CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"}, must=["--batch is off: not two slot sessions fit", "AFTER-ADMISSION"],
+              must_not=["refusing to start"])),
+        (11, "strict, integrated status unknown", dict(
+                                                        CASE_INTEGRATED=-1, CASE_DEVICE_FREE=40 * GiB,
+                                                        CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["card and system pools", "integrated status is unknown", "STRATA_MEM_UNIFIED",
+                            "refusing to start"], must_not=["AFTER-ADMISSION"])),
+        (12, "advisory, integrated status unknown", dict(
+                                                          CASE_INTEGRATED=-1, CASE_DEVICE_FREE=40 * GiB,
+                                                          CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"}, must=["card and system pools", "integrated status is unknown", "AFTER-ADMISSION"],
+              must_not=["refusing to start"])),
+        (14, "strict, cudaMemGetInfo did not answer", dict(CASE_FIGURES_MISSING=1),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["are not available", "cudaMemGetInfo did not answer",
+                                                                "refusing to start"], must_not=["AFTER-ADMISSION"])),
+        (13, "a typo in STRATA_MEM_ADMIT", dict(),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "stricty"}, must=["STRATA_MEM_ADMIT='stricty' is neither",
+                                                                 "AFTER-ADMISSION"],
+              must_not=["charged", "memory admission ("])),
     ]
+
+    defaults = dict(CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
+                    CASE_ARENA=4300 * MiB, CASE_HOST_MEASURED=2600 * MiB, CASE_DRAFTER=300 * MiB,
+                    CASE_EXPERTS=8 * GiB, CASE_CONVO_CACHE_MIB=0, CASE_RAM_TOTAL=61 * GiB,
+                    CASE_RAM_AVAILABLE=45 * GiB, CASE_RESERVE=8 * GiB, CASE_DEVICE_TOTAL=61 * GiB,
+                    CASE_DEVICE_FREE=13 * GiB,            # tight on purpose: the batch cases must not fit
+                    CASE_INTEGRATED=1, CASE_MALLOC_FAILS="~0ull", CASE_INIT_OK=1, CASE_FIT="o.batch",
+                    CASE_FIGURES_MISSING=0)
 
     problems = 0
     with tempfile.TemporaryDirectory() as td:
         inc = os.path.join(ENGINE, "include")
-        for num, name, defs, expect in cases:
-            src = PREAMBLE + "\n//ENV\n" + env
-            for k, v in defs.items():
-                src = src.replace(k, str(v))
-            env_src = src.split("\n//ENV\n")[1]
-            src = src.split("\n//ENV\n")[0]
-            head = f"#define ADM_CASE {num}\n" + src
-            body = MAIN_TAIL
-            full = head + "\nint main() {\n" + env_src + "    const strata::core::admission::Mode adm = " + \
-                   defs["ADMISSION"] + ";\n" + block + body
+        for num, name, over, expect in cases:
+            defs = dict(defaults)
+            defs.update(over)
+            head = f"#define ADM_CASE {num}\n#define ADM_CASE_FIGURES_MISSING CASE_FIGURES_MISSING\n" + PREAMBLE
+            drv = DRIVER
+            body = (head + "\nint main() {\n" + drv +
+                    "    (void) GiB; (void) MiB;\n" +
+                    pieces[0][1] + "\n" +
+                    "    if (!ask_admission(0, 0, \"before the sessions' arenas\", \"conversation\")) return 1;\n"
+                    + pieces[1][1] + "\n"
+                    + "    fit = CASE_FIT;\n"
+                    + "    if (o.batch != 0) {\n" + pieces[2][1] + "\n" + pieces[3][1] + "\n" + "    }\n" + TAIL)
+            for k in sorted(defs, key=len, reverse=True):   # CASE_ELASTIC_CELLS before CASE_ELASTIC
+                body = body.replace(k, str(defs[k]))
+            names = list(defaults) + ["CASE_MODE"]
+            bad = [ln for ln in body.splitlines() if any(n in ln for n in names)]
+            if bad:
+                print(f"FAIL: case {num} left a placeholder in: {bad[:3]}")
+                return 1
             path = os.path.join(td, f"adm_case_{num}.cpp")
             with open(path, "w", encoding="utf-8") as f:
-                f.write(full)
+                f.write(body)
             exe = os.path.join(td, f"adm_case_{num}")
-            # experts_and_cache is defined above the block in generate.cpp; the slice needs it too
-            compile_cmd = [cxx, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-I" + inc, "-o", exe, path]
-            r = subprocess.run(compile_cmd, capture_output=True, text=True)
+            r = subprocess.run([cxx, "-std=c++17", "-DSTRATA_HAVE_Q4S=1", "-Wall", "-Wextra", "-Wpedantic", "-I" + inc, "-o", exe, path],
+                               capture_output=True, text=True)
             if r.returncode != 0:
-                print(f"FAIL [{name}] case {num}: the sliced block does not compile:\n{r.stderr[:3000]}")
+                print(f"FAIL [{name}] case {num}: the sliced code does not compile:\n{r.stderr[:3000]}")
                 problems += 1
                 continue
-            run = subprocess.run([exe], capture_output=True, text=True)
+            env = dict(os.environ)
+            env.pop("STRATA_MEM_ADMIT", None)
+            env.update(expect.get("env", {}))
+            run = subprocess.run([exe], capture_output=True, text=True, env=env)
             out = run.stdout + run.stderr
             ok = run.returncode == expect["exit"]
             for m in expect["must"]:
@@ -208,15 +341,15 @@ def main():
                     print(f"FAIL [{name}] case {num}: {m!r} appeared when it must not")
             if not ok:
                 problems += 1
-                print(f"---- case {num} ({name}) output ----\n{out[:2500]}")
+                print(f"---- case {num} ({name}) output ----\n{out[:3000]}")
             else:
                 first = next((ln for ln in out.splitlines() if "memory admission" in ln), "(no ledger printed)")
-                print(f"ok  case {num}: {name}: exit {run.returncode}, {first}")
+                print(f"ok  case {num}: {name}: exit {run.returncode}; {first[:120]}")
 
     if problems:
         print(f"\ncheck_mem_admission_block_compile: {problems} problem(s)")
         return 1
-    print("check_mem_admission_block_compile: the block in generate.cpp compiles, prices, prints and refuses as stated")
+    print("check_mem_admission_block_compile: the admission code in generate.cpp compiles, prices, prints and refuses as stated")
     return 0
 
 

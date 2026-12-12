@@ -139,42 +139,71 @@ def main():
         fail("src/core/mem_admission.cpp: the integrated-device query is no longer guarded for the shims that have no such attribute")
     need("src/core/mem_admission.cpp", "STRATA_MEM_UNIFIED", "the explicit one-pool / two-pool override")
 
+    # an unanswered integrated question must refuse in strict mode and be named in either mode
+    for want in ("if (f.integrated_seen < 0) {", "if (mode == Mode::Strict) p.admit = false;", "integrated_seen = -1"):
+        if want not in admh and want not in rd("src/core/mem_admission.cpp"):
+            fail(f"the 'nobody answered the pool question' state is no longer carried: {want!r}")
     # ---- 4. the wiring in the start path --------------------------------------
     gen = rd("src/program/generate.cpp")
     need("src/program/generate.cpp", 'mode_from_env(adm_env, &adm_typo)', "STRATA_MEM_ADMIT is read once, with a named typo")
     need("src/program/generate.cpp", '#include "strata/core/kv_backing.hpp"', "the ledger's header is included")
     need("src/program/generate.cpp", '#include "strata/core/mem_admission.hpp"', "the decision's header is included")
-    i_led0 = gen.find("// The admission ledger.")
-    end0 = gen.find("uint64_t bytes0 = 0;", i_led0) if i_led0 >= 0 else -1
-    ledger = block(gen, "// The admission ledger.", "uint64_t bytes0 = 0;")
+    i_mach = gen.find("auto ask_admission = [&]")
+    i_ask1 = gen.find("if (!ask_admission(0, 0, \"before the sessions' arenas\", \"conversation\")) return 1;")
+    i_ask2 = gen.find("if (!ask_admission(fit,")
+    i_solo = gen.find("if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0))")
+    i_slot_cut = gen.find("uint64_t bytes0 = 0;")
+    i_carve = gen.find("if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init")
+    ledger = block(gen, "auto ask_admission = [&]", "const strata::core::OnDevice on0(primary_device);")
     if ledger is None:
-        # The end marker is the first thing the slot carving does: a ledger that no longer precedes it has been moved
-        # after the allocation, which is the failure this section exists to catch.
-        fail("src/program/generate.cpp: the ledger no longer runs before the batch slots are allocated "
-             "(its end marker, the slot carving, is not after it)")
+        fail("src/program/generate.cpp: the ledger builder (ask_admission) is no longer between the mode read and the sessions")
     else:
-        for call, why in (("strata::core::session_bytes(g, o.max_context, K, lo, hi)", "the arena the cudaMalloc below asks for"),
-                          ("strata::core::qsa_kv_host_bytes()", "what one conversation's pinned K/V copies took"),
+        for call, why in (("strata::core::session_bytes(g, o.max_context, K", "the arena the cudaMalloc asks for"),
+                          ("strata::core::kv_host_copy_bytes(sh, pages, kvfmt)", "a conversation's pinned K/V copy"),
                           ("strata::core::qsa_state_bytes(g, o.max_context, false,", "the drafter's state"),
                           ("strata::core::kv_elastic_reserve_bytes(", "the elastic pools' address space"),
                           ("strata::core::kv_elastic_mapped_bytes(", "the elastic pools' mapped chunks"),
                           ("strata::core::kv_elastic_growth_bytes(", "the growth to --max-context"),
                           ("experts_and_cache()", "the experts' arena and the conversation cache budget"),
-                          ("sat_mul(conv_arena, (uint64_t) fit)", "the batch slots' arenas, saturating")):
+                          ("sat_mul(arena_each,", "the arenas, saturating"),
+                          ("sat_mul(one_growth,", "the growth, saturating")):
             if call not in ledger:
                 fail(f"the ledger no longer prices {why}: {call!r}")
-        if "if (adm == Mode::Strict && !plan.admit) {" not in ledger or "return 1;" not in ledger:
+        if "if (adm == Mode::Strict && !plan.admit) {" not in ledger or "return false;" not in ledger:
+            # the ledger answers no; the CALLERS turn that into the start's exit 1 (checked below)
             # the exact condition, not just its words: `if (false && adm == Mode::Strict ...)` keeps the sentence and
             # drops the refusal
             fail("the ledger no longer refuses in strict mode")
         if "plan.note = " not in ledger:
             fail("the ledger no longer says what it priced and what it left out")
-    # the ledger runs before the slots are carved, not after
-    i_ledger = gen.find("// The admission ledger.")
-    i_malloc = gen.find("if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init", i_ledger if i_ledger >= 0 else 0)
-    if i_ledger < 0 or i_malloc < 0 or i_malloc < i_ledger:
-        fail("src/program/generate.cpp: the ledger no longer runs before the batch slots are allocated")
-    # strict mode: no silent cut of --batch
+        if "qsa_kv_elastic()" not in ledger:
+            fail("the ledger no longer gates its elastic lines on the engine actually having elastic pools")
+    # The order the decision is made in: the machinery, then an ask BEFORE any session arena exists, then the batch
+    # normalization, then an ask before any slot is carved.  A ledger that runs only after the allocations can refuse a
+    # start it already committed, and a ledger that never reaches the elastic lines cannot price --kv-grow at all.
+    if not (0 <= i_mach < i_ask1 < i_solo):
+        fail("src/program/generate.cpp: the first ask is no longer between the ledger builder and the first session arena "
+             f"(found at {i_mach}, {i_ask1}, {i_solo})")
+    if not (0 <= i_ask2 < i_slot_cut < i_carve):
+        fail("src/program/generate.cpp: the second ask is no longer before the batch slots are carved "
+             f"(found at {i_ask2}, {i_slot_cut}, {i_carve})")
+    for want, what in ((1, "auto ask_admission = [&]"), (2, "if (!ask_admission(")):   # both asks' `return 1` is pinned by the ordered searches above
+        if gen.count(what) != want:
+            fail(f"src/program/generate.cpp: {what!r} appears {gen.count(what)} times, expected {want} "
+                 "(one ledger builder, two asks, each refused with exit 1)")
+    # strict mode: no silent degradation of what was asked.  Four places degrade it in the engine, and each one asks
+    # first; the recommendation's cut is a fifth, gated on may_cut.
+    if gen.count("auto strict_keeps_what_was_asked = [&]") != 1:
+        fail("src/program/generate.cpp: the strict 'do not degrade what was asked' helper is no longer defined once")
+    if gen.count("if (!strict_keeps_what_was_asked(") < 4:
+        fail(f"src/program/generate.cpp: strict_keeps_what_was_asked guards {gen.count('if (!strict_keeps_what_was_asked(')} "
+             "degradation points, expected at least 4")
+    for marker, where in (('" would be turned off: "', "--batch turned off by the capability gate"),
+                          ('" would be cut to "', "--batch cut to what a batch window holds"),
+                          ('" does not fit on CUDA"', "a slot whose session does not fit"),
+                          ('"not two slot sessions fit, so --batch would be turned off"', "fewer than two slots fitted")):
+        if marker not in gen:
+            fail(f"src/program/generate.cpp: strict admission no longer refuses at {where}")
     need("src/program/generate.cpp",
          "const bool may_cut = reserve_asked && adm != strata::core::admission::Mode::Strict;",
          "the recommendation may not cut --batch when strict admission is on")

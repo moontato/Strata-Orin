@@ -30,21 +30,32 @@ Facts read_facts(int device_ordinal) {
     }
 
     // Is the device's memory the system RAM?  STRATA_MEM_UNIFIED=1|0 says so outright (a board the runtime does not
-    // answer for, or a person who wants the decision made the other way); otherwise the device is asked.  The SYCL
-    // shim has no integrated attribute (include/strata/sycl_compat/cuda_runtime.h), and the gfx906 HIP compat layer
-    // has none either - both are discrete parts, so the answer there is "separate pools".
+    // answer for, or a person who wants the decision made the other way); otherwise the device is asked.  The SYCL shim
+    // has no integrated attribute (include/strata/sycl_compat/cuda_runtime.h) and the gfx906 HIP compat layer has none
+    // either: there the answer is not assumed, it is recorded as unknown, and strict admission refuses rather than
+    // pricing a shared board as a discrete one (see evaluate in include/strata/core/mem_admission.hpp).
     const char* force = std::getenv("STRATA_MEM_UNIFIED");
     if (force != nullptr && (force[0] == '0' || force[0] == '1')) {
-        f.unified = force[0] == '1';
-        f.source_unified = force[0] == '1' ? "one pool (STRATA_MEM_UNIFIED=1)" : "two pools (STRATA_MEM_UNIFIED=0)";
+        f.integrated_seen = force[0] == '1' ? 1 : 0;
+        f.unified = f.integrated_seen == 1;
+        f.source_unified = f.integrated_seen == 1 ? "one pool (STRATA_MEM_UNIFIED=1)" : "two pools (STRATA_MEM_UNIFIED=0)";
     }
 #if defined(__linux__) && !defined(STRATA_USE_SYCL) && !defined(STRATA_HIP_GFX906)
     else {
         int integrated = 0;
-        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_ordinal) == cudaSuccess)
-            f.unified = integrated != 0;
-        else
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_ordinal) == cudaSuccess) {
+            f.integrated_seen = integrated != 0 ? 1 : 0;
+            f.unified = f.integrated_seen == 1;
+        } else {
             (void) cudaGetLastError();   // not this decision's error to report later
+            f.integrated_seen = -1;
+            f.source_unified = "integrated status unknown (cudaDeviceGetAttribute did not answer): priced as two pools";
+        }
+    }
+#else
+    else {
+        f.integrated_seen = -1;
+        f.source_unified = "integrated status unknown (this build has no integrated attribute): priced as two pools";
     }
 #endif
 
@@ -60,7 +71,8 @@ Facts read_facts(int device_ordinal) {
     src += f.device_known ? "cudaMemGetInfo (raw)" : "cudaMemGetInfo: none";
     src += f.host_known ? " + /proc/meminfo (cgroup-bounded)" : " + host RAM: none";
     src += !f.source_unified.empty() ? " [" + f.source_unified + "]"
-         : f.unified ? " [integrated device: one pool]" : " [discrete device]";
+         : f.integrated_seen == 1 ? " [integrated device: one pool]"
+         : f.integrated_seen == 0 ? " [discrete device: two pools]" : " [integrated status unknown]";
     f.source = src;
 
     // What the decision needs.  On an integrated board both figures are required: the aperture and the RAM are the
@@ -68,8 +80,8 @@ Facts read_facts(int device_ordinal) {
     // CUDA answers per process.  STRATA_VRAM_FREE=device (the NVML builds of expert_cache.cpp) reads the whole card
     // for the expert cache; this decision uses CUDA's figure, which on a shared card is the smaller, safer one.
     if (!f.device_known) {
-        f.why = f.unified ? "cudaMemGetInfo did not answer (the aperture is unknown and the pool is shared)"
-                          : "cudaMemGetInfo did not answer (the card's free memory is unknown)";
+        f.why = f.integrated_seen == 1 ? "cudaMemGetInfo did not answer (the aperture is unknown and the pool is shared)"
+                                       : "cudaMemGetInfo did not answer (the card's free memory is unknown)";
         return f;
     }
     if (f.unified && !f.host_known) {

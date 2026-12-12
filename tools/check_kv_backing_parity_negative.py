@@ -65,6 +65,17 @@ MUTATIONS = [
      "const bool may_cut = reserve_asked;", "may not cut --batch", "quick"),
     ("the strict refusal removed", "src/program/generate.cpp", "if (adm == Mode::Strict && !plan.admit) {",
      "if (false && adm == Mode::Strict && !plan.admit) {", "no longer refuses in strict mode", "quick"),
+    ("the second ask dropped, so the batch slots are carved with no ledger", "src/program/generate.cpp",
+     "if (!ask_admission(fit,", "if (true || ask_admission(fit,", "if (!ask_admission(", "quick"),
+    ("the slot that does not fit stops refusing in strict mode", "src/program/generate.cpp",
+     '" does not fit on CUDA" + std::to_string(dev)', '" would not fit on CUDA" + std::to_string(dev)',
+     "strict admission no longer refuses at a slot", "quick"),
+    ("the elastic lines printed whether or not the engine has elastic pools", "src/program/generate.cpp",
+     "if (strata::core::qsa_kv_elastic() && n_qsa > 0) {", "if (n_qsa > 0) {",
+     "gates its elastic lines", "quick"),
+    ("an unanswered integrated question answering itself as 'two pools'", "include/strata/core/mem_admission.hpp",
+     "if (mode == Mode::Strict) p.admit = false;", "if (false) p.admit = false;",
+     "the 'nobody answered the pool question' state", "quick"),
     ("the arena and cache figure computed in two places again", "src/program/generate.cpp",
      "const uint64_t later = experts_and_cache();   // the arena holds every expert once, at that layer's size",
      """const uint64_t later = [&]() -> uint64_t {
@@ -76,9 +87,9 @@ MUTATIONS = [
             }();""", "computed in more than one place", "quick"),
 ]
 
-# A mutation that is a move, not a text swap: the ledger printed after the slots were already carved.
-MOVE = ("the ledger printed after the batch slots were allocated", "src/program/generate.cpp", "move-after-alloc",
-        "no longer runs before", "quick")
+# A mutation that is a move: the first ask made after the arena it was meant to protect is already cudaMalloc'd.
+MOVE = ("the first ask made after the session arena it was meant to protect", "src/program/generate.cpp", "move-after-alloc",
+        "the first ask is no longer between", "quick")
 
 
 def copy_tree(root):
@@ -140,23 +151,22 @@ def main():
                 print(f"caught: {name}")
             path.write_text(src, encoding="utf-8")
 
-        # the move
+        # the move: the first ask made after the session arena it was meant to protect is already cudaMalloc'd
         name, rel, _kind, expect, mode = MOVE
         path = root / "engine" / rel
         src = path.read_text(encoding="utf-8")
-        i, j = src.find(LEDGER_START), src.find(LEDGER_END)
-        malloc = src.find("if (cudaMalloc(&buf, bytes) != cudaSuccess", i)
-        if i < 0 or j < 0 or malloc < 0:
-            print("FAIL: the move mutation could not be applied (the ledger or the allocation moved)")
+        ask = '        if (!ask_admission(0, 0, "before the sessions\' arenas", "conversation")) return 1;\n'
+        arena = ('        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {\n'
+                 '            std::fprintf(stderr, "strata generate: session state allocation failed\\n");\n'
+                 '            return 1;\n'
+                 '        }\n')
+        i2 = src.find(ask)
+        j2 = src.find(arena, i2) if i2 >= 0 else -1
+        if i2 < 0 or j2 < 0:
+            print("FAIL: the move mutation could not be applied (the first ask or the solo arena allocation moved)")
             problems += 1
         else:
-            ledger = src[i:j]
-            rest = src[:i] + src[j:]
-            k = rest.find("uint64_t bytes0 = 0;") + len("uint64_t bytes0 = 0;")
-            tail = rest.find("        }\n", k)          # the end of the slot loop's opening lines
-            cut = rest.find("for (int b = 0; b < fit; ++b) {")
-            moved = rest[:cut] + ledger + rest[cut:]
-            path.write_text(moved, encoding="utf-8")
+            path.write_text(src[:i2] + arena + ask + src[j2 + len(arena):], encoding="utf-8")
             r = run_guard(root, full=False)
             out = r.stdout + r.stderr
             if r.returncode == 0:

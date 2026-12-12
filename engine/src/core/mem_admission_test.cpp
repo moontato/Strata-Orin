@@ -149,6 +149,29 @@ int main() {
     CHECK(!pd3.admit && pd3.short_by == 4 * GiB);        // the card's shortfall, not the host's
     CHECK(pd3.fit_units == 0);
 
+    // ---- an unknown pool question is not a strict pass ----  cudaDevAttrIntegrated not answering, a SYCL build with no
+    // such attribute, a gfx906 HIP build with none either: the figures exist, but whether they are ONE pool or two is
+    // not known, and the two-pool arithmetic would call a shared board's over-commitment a fit.
+    Facts u = f;
+    u.unified = false;
+    u.integrated_seen = -1;                       // nobody answered
+    std::vector<Line> ul;
+    ul.push_back(Line{"device arenas + pinned K/V", 20 * GiB, 12 * GiB, 0, false});
+    Plan pu = evaluate(u, ul, Mode::Strict, 0, "conversation");
+    CHECK(pu.device_budget == 26 * GiB && pu.host_budget == 22 * GiB);   // the arithmetic was computed and is printed
+    CHECK(pu.device_demand == 20 * GiB && pu.host_demand == 12 * GiB);   // and it would fit, line by line
+    CHECK(!pu.admit);                                                     // refused anyway: the question is unanswered
+    CHECK(pu.note.find("integrated status is unknown") != std::string::npos);
+    CHECK(pu.note.find("STRATA_MEM_UNIFIED") != std::string::npos);
+    Plan pu_adv = evaluate(u, ul, Mode::Advisory, 0, "conversation");
+    // Advisory computes the two-pool arithmetic and does NOT refuse - that is what advisory means - but the note names
+    // the assumption, so nobody reads "it fits" as an answer to a question that was never answered.
+    CHECK(pu_adv.admit && pu_adv.note.find("integrated status is unknown") != std::string::npos);
+    Facts u0 = u;
+    u0.integrated_seen = 0;                        // the same numbers, with the question answered outright
+    Plan pu0 = evaluate(u0, ul, Mode::Strict, 0, "conversation");
+    CHECK(pu0.admit && pu0.note.find("integrated status is unknown") == std::string::npos);   // so this refusal is arithmetic, not caution
+
     // ---- advisory never refuses, and never changes a number on the engine's behalf ----
     Plan pa = evaluate(small, tight, Mode::Advisory, 0, "session");
     // Advisory computes the same verdict and reports it; the CALLER starts anyway.  `admit` is what strict acts on.
@@ -171,6 +194,13 @@ int main() {
     CHECK(text.find("available 30720 MiB") != std::string::npos);
     std::string text2 = render(pb, big, "start");
     CHECK(text2.find("short by") == std::string::npos);   // admitted: no shortfall line
+    // Which point of the start a ledger prices is part of the line, because two asks price different commitments and
+    // the second one's budget is what the first one's allocations left.
+    std::string text3 = render(ps, small, "before the batch slots");
+    CHECK(text3.find("before the batch slots") != std::string::npos);
+    std::string text4 = render(pu, u, "before the sessions' arenas");
+    CHECK(text4.find("before the sessions' arenas") != std::string::npos);
+    CHECK(text4.find("integrated status is unknown") != std::string::npos);
 
     if (fails == 0) std::printf("mem_admission_test: all checks passed\n");
     return fails == 0 ? 0 : 1;

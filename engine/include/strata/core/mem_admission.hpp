@@ -67,6 +67,7 @@ struct Facts {
     bool ok = false;                  ///< every figure the decision needs is present
     std::string why;                  ///< when !ok: what could not be read
     bool unified = false;             ///< the device's memory IS the system RAM (integrated device)
+    int integrated_seen = 1;          ///< how that was learned: 1 shared, 0 separate, -1 nobody answered (see evaluate)
     bool device_known = false;        ///< cudaMemGetInfo answered
     bool host_known = false;          ///< MemAvailable (cgroup-bounded) answered
     uint64_t ram_total = 0;
@@ -76,7 +77,7 @@ struct Facts {
     uint64_t device_free = 0;
     uint64_t reserve = 0;             ///< subtracted once, below
     std::string source;               ///< how the figures were read, for the log line
-    std::string source_unified;       ///< "one pool (STRATA_MEM_UNIFIED=1)" when the answer was given, not read
+    std::string source_unified;       ///< how the pool question was answered, including "nobody answered"
 };
 
 /// The part that talks to the runtime and the OS: defined in src/core/mem_admission.cpp, which
@@ -157,7 +158,6 @@ inline Plan evaluate(const Facts& f, const std::vector<Line>& lines, Mode mode,
         if (unit_bytes) p.fit_units = p.charge && p.budget ? p.budget / unit_bytes : 0;
         return p;
     }
-
     p.device_budget = f.device_free;
     p.host_budget = f.ram_available > f.reserve ? f.ram_available - f.reserve : 0;
     p.charge = p.device_demand + p.host_demand;
@@ -171,6 +171,18 @@ inline Plan evaluate(const Facts& f, const std::vector<Line>& lines, Mode mode,
         const uint64_t by_dev = p.device_budget && unit_bytes ? p.device_budget / unit_bytes : 0;
         const uint64_t by_host = p.host_budget && unit_bytes ? p.host_budget / unit_bytes : 0;
         p.fit_units = std::min(by_dev, by_host);
+    }
+    // An unknown pool question must not become a strict pass.  Pricing a shared-RAM board as two pools charges the
+    // same bytes twice - the arithmetic above would say "it fits" about a start the kernel then kills - so strict mode
+    // refuses while the lines are still printed, and in either mode the ledger says the question went unanswered, so a
+    // person reading an advisory ledger knows the two-pool figures are an assumption and can answer it outright
+    // (STRATA_MEM_UNIFIED=1|0).
+    if (f.integrated_seen < 0) {
+        p.note = (p.note.empty() ? "" : p.note + "  ") +
+            "the device's integrated status is unknown (cudaDevAttrIntegrated did not answer and STRATA_MEM_UNIFIED was "
+            "not given): the figures above are priced as two pools, which a board whose memory is shared must not be "
+            "priced against";
+        if (mode == Mode::Strict) p.admit = false;
     }
     return p;
 }
@@ -190,7 +202,9 @@ inline std::string render(const Plan& p, const Facts& f, const char* what) {
     std::string s;
     s += "strata: memory admission (";
     s += p.mode == Mode::Strict ? "strict" : "advisory";
-    s += p.unified ? ", one shared pool)" : ", card and system pools)\n";
+    s += p.unified ? ", one shared pool) " : ", card and system pools) ";
+    s += what;                       // which point of the start this ledger prices
+    s += "\n";
     s += "  read: RAM total " + std::to_string(f.ram_total / 1024 / 1024) + " MiB, available " +
          std::to_string(f.ram_available / 1024 / 1024) + " MiB, device free " +
          std::to_string(f.device_free / 1024 / 1024) + " MiB of " + std::to_string(f.device_total / 1024 / 1024) +
@@ -231,7 +245,6 @@ inline std::string render(const Plan& p, const Facts& f, const char* what) {
         s += p.mode == Mode::Advisory ? "  (advisory: the start goes ahead anyway)\n" : "\n";
     }
     if (!p.note.empty()) s += "  note: " + p.note + "\n";
-    (void) what;
     return s;
 }
 

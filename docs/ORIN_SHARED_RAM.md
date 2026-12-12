@@ -132,7 +132,8 @@ conversation's pinned copies took, `qsa_state_bytes` is the drafter's state, `kv
 width. `kv_backing_test` pins the numbers: for the shapes this build compiles (`n_head_kv` 2, `head_dim` 256,
 `page_size` 4) a K/V block is 4,224 B in INT8 (1,056 B a cell — the width `kv_stream.hpp` quotes), 2,304 B in Q4_0,
 3,264 B in K8V4 and 8,192 B in F16; one elastic pool of a 262,144-cell INT8 layer reserves 264 MiB and maps 20 MiB at
-`--kv-grow`'s first 16,384 cells; ten such layers (the q4_lite geometry) are 2.64 GiB at the whole context.
+`--kv-grow`'s first 16,384 cells; ten such layers (the q4_lite geometry) are 2,640 MiB = **2.58 GiB** at the whole
+context (264 MiB x 10 layers - 2.64 is MiB, not GiB), and two conversations at that size are 5,280 MiB = **5.16 GiB**.
 
 **One reserve, one reading.** The decision reads the raw `cudaMemGetInfo` figure and `MemAvailable` (cgroup-bounded,
 `src/core/expert_source.cpp`), and takes the reserve once, from `uma_desktop_reserve_bytes` - the same function and
@@ -145,31 +146,60 @@ this: with `STRATA_UMA_CAP_FREE=1` the auto cache figure becomes
 — one reserve, the larger of the two, not their sum. That is what the two blocks compose to; it was worked out from
 the two functions' text, not measured on a board.
 
+**Two asks, not one.** The ledger is asked twice: once before any session arena is `cudaMalloc`'d (the solo session and
+each stage's, their pinned copies, their elastic pools, the experts' arena, the drafter), and once before the batch
+slots are carved (the slots' arenas and pinned copies, the slots' elastic pools, against the budget the first ask's
+allocations left). It is not one ledger inside the batch path: `--kv-grow`'s elastic pools exist only when
+`o.batch == 0` (`generate.cpp`'s own gate), so a ledger that ran only in the batch path could never reach its elastic
+lines - the branch that prices the K/V growth was unreachable in the configuration that has the pools. Each ask names
+the point it prices, in its first line.
+
 **Strict or advisory.** `STRATA_MEM_ADMIT=advisory` prints the ledger and starts. `=strict` refuses, before anything
-is allocated, when the committed demand does not fit - and also when a figure it would have priced against could not be
-read: `cudaMemGetInfo` silent on a shared pool, or no `MemAvailable`, is a refusal, not a pass. Strict mode never
-cuts `--batch` or `--max-context` on the engine's behalf: the old recommendation's cut is gated off
-(`may_cut = reserve_asked && adm != Strict`) and the shortfall is printed with the numbers that made it. A misspelled
-value runs nothing and says so. Unset: none of this runs and the start is the last release's.
-`STRATA_MEM_UNIFIED=1|0` states the answer for a runtime that does not answer (the SYCL shim has no
-integrated-device attribute; `src/core/mem_admission.cpp` asks only where the attribute exists).
+that ask prices is allocated, when the committed demand does not fit - and also when a figure it would have priced
+against could not be read: `cudaMemGetInfo` silent on a shared pool, or no `MemAvailable`, is a refusal, not a pass.
+Strict mode never lets the engine run a different start than the one that was asked for, at the four places the engine
+degrades what was asked: `--batch` turned off by the capability gate, `--batch` cut to what a batch window holds,
+the recommendation's cut (`may_cut = reserve_asked && adm != Strict`), a slot whose session does not fit (upstream
+runs with fewer slots), and fewer than two slots fitting (upstream turns `--batch` off). Strict asks
+`strict_keeps_what_was_asked` at each and exits 1 instead. A misspelled value runs nothing and says so. Unset: none of
+this runs and the start is the last release's.
+
+**When nobody answers the pool question.** `cudaDevAttrIntegrated` is asked, and three answers are possible: shared,
+separate, and no answer (the SYCL shim has no such attribute, nor does the gfx906 HIP compat layer; a driver can also
+simply fail it). An unanswered question is not treated as "separate pools" in silence: the ledger prints its
+two-pool arithmetic and says the question went unanswered, and `=strict` refuses it. `STRATA_MEM_UNIFIED=1|0` answers
+it outright and is what a build without the attribute must be given to run strict admission at all.
 
 **What was checked.** `kv_backing_test` and `mem_admission_test` (pure arithmetic, `-std=c++17` and `c++20`,
 `-Wall -Wextra -Wpedantic`, GCC 13): the widths above, parity with the engine's own `kv_q8_bytes_per_cell` /
 `kv_q4_bytes_per_cell` for four formats and 64 shapes, the reserve-and-map arithmetic with growth from 16,384 cells to
 262,144, the wrapping guards, a shared pool charging a device line and a host line as one sum, a budget that is
 `min(aperture, available - reserve)` and *not* `available - reserve - reserve`, a missing figure refusing, a discrete
-card's two budgets, saturation instead of wrap, and the ledger text naming the figures. `mem_admission_block_compile`
-slices the block out of `generate.cpp` and runs it against stub declarations in five cases (unset; advisory over
-budget; strict over budget, exit 1 before the slots are carved; strict admitted; strict with an unreadable figure),
-which is how `strata::kernels::qsa_shapes` in the block became `strata::core::qsa_shapes` instead of an Orin build
-error. `tools/check_kv_backing_parity.py` holds the wiring to those promises and
-`tools/check_kv_backing_parity_negative.py` catches 11 mutations of it (the layout back to its own inline arithmetic;
+card's two budgets, an unanswered integrated question refusing in strict mode and named in either mode, saturation
+instead of wrap, and the ledger text naming the figures and the point it prices.
+`mem_admission_block_compile` slices the production admission code out of `generate.cpp` - the ledger builder, the
+`--batch` normalization, the carve loop, the "not two slots fit" branch - compiles it against stub declarations and
+runs 14 cases, each in a configuration the engine accepts: unset; advisory over budget; strict refusing at the first
+ask (with the second ask never reached); strict with `--batch 0` and elastic pools (where the elastic lines do print);
+strict and advisory against a `--batch` a window would cut; strict and advisory against a slot whose `cudaMalloc`
+answers no; strict and advisory with one slot left; strict and advisory with the integrated question unanswered;
+strict with `cudaMemGetInfo` silent; and a misspelled value. Which is how `strata::kernels::qsa_shapes` in the block
+became `strata::core::qsa_shapes` instead of an Orin build error. `tools/check_kv_backing_parity.py` holds the wiring
+to those promises - including the order (machinery, ask, allocation, ask, allocation) - and
+`tools/check_kv_backing_parity_negative.py` catches 15 mutations of it (the layout back to its own inline arithmetic;
 a width changed; mapped chunks reporting the reservation; the overflow guard removed; pricing against
 `device_free_bytes()`; the reserve taken from the device figure as well; a missing `MemAvailable` treated as a pass;
-strict mode cutting `--batch`; the refusal removed; the arena figure computed in two places again; the ledger moved
-after the allocation). All four are registered under `STRATA_BUILD_TESTS`, and the two test executables need no CUDA,
-so they build and run on the Orin itself.
+strict mode cutting `--batch`; the refusal removed; the second ask dropped; a slot that stops refusing; elastic lines
+printed with no elastic pools; an unanswered integrated question answering itself; the arena figure computed twice; the
+first ask moved after the arena it was meant to protect). `tools/check_cuda_source_syntax.py` compiles the engine's
+host sources - `generate.cpp` among them - with `-fsyntax-only` against stand-in CUDA declarations, in the flash_next
+and q4_lite configurations (12 compilations), and its own teeth are checked by
+`tools/check_cuda_source_syntax_negative.py` (6 mutations, each reported): this is the screen that would have caught
+the unescaped quotes in the `STRATA_MEM_ADMIT` diagnostic and the missing declaration of `read_facts`, both of which
+survived every pure test. `tools/check_guard_tools_parse.py` parses all 10 guard scripts, because a guard script that
+does not parse is a guard that is not running - one of this branch's own scripts was exactly that. All of them are
+registered under `STRATA_BUILD_TESTS`, and the two test executables need no CUDA, so they build and run on the Orin
+itself.
 
 **What the ledger does not know.** It prices what the start still has to commit *at that point* - after the model was
 loaded and the solo session carved, so those are in the read figures, not in the ledger. The elastic K/V's growth line
@@ -183,10 +213,14 @@ process are named in the ledger as not priced. The operator's 5.4 GiB `MemAvaila
 - Nothing here was compiled for aarch64: this host has no aarch64 cross compiler and no clang, so the `ldar` /
   `stlr` / `dmb` sequences the Orin will get were read in the source, not emitted. The Orin build itself is the
   check for that.
-- `generate.cpp` was not compiled here at all (no CUDA toolkit). Its cap block and its admission ledger were each
-  compiled and run as slices, against stub declarations (`check_uma_cap_block_compile.py`,
-  `check_mem_admission_block_compile.py`), which found and fixed one wrong namespace in the ledger - but a slice is
-  not the CUDA build, and the real allocation path (`session_init`, `cudaMalloc`, the pinned copies) was not run.
+- `generate.cpp` was not compiled as a CUDA translation unit (no CUDA toolkit on this host): no kernel was compiled,
+  no sm_87 code was produced, and the `__CUDACC__`-guarded device branches of the headers it pulls in were not
+  reached. What was done instead is `tools/check_cuda_source_syntax.py`: `g++ -fsyntax-only -std=c++20` over
+  `generate.cpp`, `layer.cpp`, `session.cpp`, `mtp.cpp`, `expert_cache.cpp` and `mem_admission.cpp` with stand-in CUDA
+  headers (declarations only), in both geometry configurations. That checks names, types and syntax - not behaviour.
+  The cap block and the admission code were also compiled and *run* as slices against stub declarations
+  (`check_uma_cap_block_compile.py`, `check_mem_admission_block_compile.py`), which is a behaviour check of the
+  decision, not of the allocation: the real path (`session_init`, `cudaMalloc`, the pinned copies) was not run.
 - `engine/CMakeLists.txt` was not configured here (no cmake on this host); its edit was checked for balanced
   nesting and quoting only.
 - No model was loaded, no token was generated, no memory was measured, no throughput was compared, and no running

@@ -32,14 +32,14 @@ MUTATIONS = [
      "if (adm == Mode::Strict && !plan.admit) {",
      "if (adm == Mode::Strict && !plan.admits) {"),
     ("the ledger's refusal sentence left unterminated",
-     '"Change --batch or --max-context, or the reserve (STRATA_MEM_RESERVE_GIB=<GiB>, "',
-     '"Change --batch or --max-context, or the reserve (STRATA_MEM_RESERVE_GIB=<GiB>, ' + "\n"),
+     '                                 "(STRATA_MEM_RESERVE_GIB=<GiB>, 0 prices against everything available), or run with "',
+     '                                 "(STRATA_MEM_RESERVE_GIB=<GiB>, 0 prices against everything available), or run with ' + "\n"),
     ("a line of the slot guard deleted, so `fit` is used before it is declared",
      "            const uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();",
      ""),
-    ("the admission block's opening brace removed",
-     "        if (adm != strata::core::admission::Mode::Off) {",
-     "        if (adm != strata::core::admission::Mode::Off)"),
+    ("the ledger builder's opening brace removed",
+     "auto ask_admission = [&](int extra_slots, uint64_t measured_host_each, const char* point, const char* unit) -> bool {",
+     "auto ask_admission = [&](int extra_slots, uint64_t measured_host_each, const char* point, const char* unit) -> bool"),
 ]
 
 
