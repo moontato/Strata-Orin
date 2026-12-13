@@ -4,8 +4,12 @@
 // board by the board's own compiler, against that tree's own headers, so the doorbell half measures the primitives
 // the engine uses rather than a look-alike:
 //
-//     nvcc -O2 -std=c++17 -I<tree>/engine/include -lcuda tools/orin_device_probe.cu -o orin_device_probe
+//     nvcc -O2 -std=c++17 -I<tree>/engine/include -I<build>/strata_geometry -lcuda tools/orin_device_probe.cu -o orin_device_probe
 //     ./orin_device_probe --all
+//
+// The second -I is the directory cmake/strata_geometry.cmake writes geometry_selected.hpp into.  With it the probe is
+// compiled against the SAME model shape the engine was configured with (-DSTRATA_GEOMETRY=q4_lite) and its K/V growth
+// measurement prices the model that is actually running; without it the probe measures Flash-Next's shape and says so.
 //
 // WHAT IT ANSWERS
 //   1  Is this GPU's memory the system's RAM (cudaDevAttrIntegrated), and what do cudaMemGetInfo, /proc/meminfo and
@@ -30,6 +34,18 @@
 //      written by a kernel, checked on the device and copied back, unmapped and released.  A pinned host allocation
 //      (the shape of a streamed conversation's K/V copy) is measured the same way.  Sizes are small by default and
 //      every request is refused if the board cannot afford it.
+//   4  What the CONTEXT capacity costs, in the engine's own units.  --kv-growth takes the sizes from
+//      strata::core::kv_elastic_reserve_bytes / kv_elastic_mapped_bytes / kv_pages_for (include/strata/core/
+//      kv_backing.hpp - the same functions src/core/layer.cpp lays the elastic pools out with and
+//      src/core/mem_admission.cpp prices a start with), for the geometry this tree was configured for, and maps them
+//      step by step: 16,384 cells, then 32,768, ... up to --kv-cells, which is the shape --kv-grow produces when a
+//      conversation lengthens.  Each step prints what the arithmetic said, what the board gave, and how MemAvailable
+//      and cudaMemGetInfo moved, so the question "can two 262,144-token contexts live on this board, and does growing
+//      them cost anything a start should reserve for" is answered with this board's numbers against the ledger's
+//      numbers.  The probe maps each pool's mapped footprint as a contiguous prefix of its reserved range: the byte
+//      and chunk counts are the header's (so they are the engine's), the addresses are the probe's, and what the
+//      measurement answers is how much physical backing N cells take, not how the engine lays arrays in address space.
+//      Nothing is allocated before the request is checked against the arithmetic and against MemAvailable.
 //
 // EXIT CODES - each means something specific, and a caller must not turn 3 into 0.
 //   0  everything ran; the production doorbell variant was clean AND at least one weakened control was detected.
@@ -56,6 +72,9 @@
 
 #include "strata/hy4flash_gguf/own.hpp"      // the engine's own doorbell pair: load_acquire / store_release
 #include "strata/platform/cpu_relax.hpp"     // strata_cpu_pause() - host side only, never called from the kernel
+#include "strata/core/geometry.hpp"          // kCompiledGeometry: the shape this tree was configured for
+#include "strata/core/layout.hpp"            // strata::core::qsa_shapes(g): the same shapes the kernels get
+#include "strata/core/kv_backing.hpp"        // kv_elastic_reserve_bytes / kv_elastic_mapped_bytes / kv_pages_for
 
 // Compiled by nvcc on the board.  A plain C++ compiler can syntax-check this file too (tools/
 // check_orin_probe_rules.py does, with stand-in CUDA declarations): the shim makes the launch syntax and the device
@@ -440,6 +459,166 @@ static bool measure_backing(int device, size_t total_bytes, BackingReport& rep) 
     return ok;
 }
 
+// ---------------------------------------------------------------- the K/V growth measurement ------------------------------
+// The engine's arithmetic, on this board.  Every size below comes from include/strata/core/kv_backing.hpp -
+// kv_pages_for, kv_elastic_reserve_bytes, kv_elastic_mapped_bytes - the same code src/core/layer.cpp uses to lay the
+// elastic pools out and src/core/mem_admission.cpp uses to price a start, so the figures printed here are the figures
+// the admission ledger charged, not a look-alike written for the probe.  Each pool is mapped as a contiguous prefix
+// of its reserved range (the byte and chunk counts are the header's; the addresses are the probe's), and the release
+// order is the one the CUDA guards require: unmap every chunk, release every physical handle, then free the address.
+struct GrowthStep {
+    long long cells = 0;
+    unsigned long long want = 0, added = 0;    // what the arithmetic says should be mapped, what this step mapped
+    size_t chunks = 0;
+    double ms = 0.0;
+    long long free_before = 0, free_after = 0, avail_before = 0, avail_after = 0;
+    bool touched = false;
+};
+
+struct GrowthReport {
+    bool ran = false;
+    unsigned long long reserve_one = 0, mapped_one = 0;   // one pool, at --kv-cells
+    unsigned long long gran = 0;
+    long long slots = 0, cells_init = 0, cells_max = 0;
+    int sessions = 0;
+    std::vector<GrowthStep> steps;
+    bool verified = false;
+    long long avail_released = 0, free_released = 0;
+};
+
+/// The sequence --kv-grow walks: the first mapping, then doubling until the context is reached.
+static std::vector<long long> growth_sequence(long long cells_init, long long cells_max) {
+    std::vector<long long> cells;
+    long long c = cells_init > 0 ? cells_init : 1;
+    for (;;) {
+        cells.push_back(c);
+        if (c >= cells_max) break;
+        c = (c > cells_max / 2) ? cells_max : c * 2;
+    }
+    return cells;
+}
+
+static bool measure_kv_growth(int device, const strata::kernels::QsaShapes& sh, int fmt, long long cells_init,
+                              long long cells_max, int sessions, unsigned long long gran, GrowthReport& rep) {
+    rep.cells_init = cells_init; rep.cells_max = cells_max; rep.sessions = sessions; rep.gran = gran;
+    const long long slots = strata::core::kv_pages_for(cells_max, sh.page_size);   // the page slots a full context needs
+    rep.slots = slots;
+    bool wrapped = false;
+    rep.reserve_one = strata::core::kv_elastic_reserve_bytes(sh, slots, fmt, gran, &wrapped);
+    if (wrapped || rep.reserve_one == 0) {
+        std::printf("  the reservation for %lld page slots would wrap or is empty: nothing measured\n", slots);
+        return false;
+    }
+    rep.mapped_one = strata::core::kv_elastic_mapped_bytes(sh, cells_max, slots, fmt, gran, &wrapped);
+    if (wrapped) { std::printf("  the mapped figure for %lld cells would wrap: nothing measured\n", cells_max); return false; }
+
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device;
+
+    const std::vector<long long> seq = growth_sequence(cells_init, cells_max);
+    print_memory("before the growth measurement");
+    bool ok = true;
+    for (int s = 0; s < sessions && ok; ++s) {
+        CUdeviceptr va = 0;
+        if (!drv_ok(cuMemAddressReserve(&va, rep.reserve_one, gran ? (size_t) gran : 0, 0, 0),
+                    "cuMemAddressReserve (K/V growth)")) break;
+        std::vector<CUmemGenericAllocationHandle> handles;
+        std::vector<CUdeviceptr> at_of;
+        std::vector<size_t> size_of;
+        unsigned long long mapped = 0;      // bytes mapped so far in this pool
+        for (size_t si = 0; si < seq.size() && ok; ++si) {
+            const long long cells = seq[si];
+            const unsigned long long want = strata::core::kv_elastic_mapped_bytes(sh, cells, slots, fmt, gran, &wrapped);
+            if (wrapped || want < mapped) {
+                std::printf("  step at %lld cells: the header's arithmetic reported %llu after %llu - a decrease or a wrap\n",
+                            cells, want, mapped);
+                ok = false; break;
+            }
+            GrowthStep st;
+            st.cells = cells; st.want = want;
+            size_t fb = 0, tb = 0;
+            if (cu_ok(cudaMemGetInfo(&fb, &tb), "cudaMemGetInfo (before a growth step)")) st.free_before = (long long) fb;
+            st.avail_before = read_meminfo_field("MemAvailable:");
+            const unsigned long long from = mapped;
+            const auto t0 = std::chrono::steady_clock::now();
+            bool step_ok = true;
+            while (mapped < want) {
+                const size_t take = gran ? (size_t) std::min<unsigned long long>(gran, want - mapped)
+                                         : (size_t) (want - mapped);
+                if (take == 0) { step_ok = false; break; }
+                CUmemGenericAllocationHandle h = 0;
+                if (!drv_ok(cuMemCreate(&h, take, &prop, 0), "cuMemCreate (K/V growth)")) { step_ok = false; break; }
+                const CUdeviceptr at = va + mapped;
+                if (!drv_ok(cuMemMap(at, take, 0, h, 0), "cuMemMap (K/V growth)")) { (void) cuMemRelease(h); step_ok = false; break; }
+                CUmemAccessDesc access = {};
+                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                access.location.id = device;
+                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                if (!drv_ok(cuMemSetAccess(at, take, &access, 1), "cuMemSetAccess (K/V growth)")) {
+                    (void) cuMemUnmap(at, take); (void) cuMemRelease(h); step_ok = false; break;
+                }
+                handles.push_back(h); at_of.push_back(at); size_of.push_back(take);
+                mapped += take; ++st.chunks;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            st.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            st.added = mapped - from;
+            // Write the newly mapped region with the kernel, and count on the device any word that is not what the
+            // pattern says it should be: "the mapping succeeded" is a driver answer, "the memory is there and holds
+            // what was written to it" is a board answer.
+            if (step_ok && st.added >= 4096) {
+                unsigned* bad = nullptr;
+                if (cu_ok(cudaMalloc(reinterpret_cast<void**>(&bad), sizeof(unsigned)), "cudaMalloc (growth bad-word counter)")) {
+                    if (cu_ok(cudaMemset(bad, 0, sizeof(unsigned)), "cudaMemset (growth bad-word counter)")) {
+                        const unsigned long long words = (unsigned long long) (st.added / sizeof(unsigned));
+                        const unsigned long long blocks = (words + 255) / 256;
+                        (void) cudaGetLastError();
+                        PROBE_LAUNCH(pattern_kernel, dim3((unsigned) blocks, 256, 1),
+                                     reinterpret_cast<unsigned*>(va + from), words, (unsigned) (12345 + cells), bad);
+                        if (launch_ok("pattern_kernel (growth)") &&
+                            cu_ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize (pattern_kernel (growth))")) {
+                            unsigned bad_here = 0;
+                            if (cu_ok(cudaMemcpy(&bad_here, bad, sizeof(unsigned), cudaMemcpyDeviceToHost),
+                                      "cudaMemcpy (growth bad-word counter)") && bad_here == 0) st.touched = true;
+                        }
+                    }
+                    (void) cudaFree(bad);
+                }
+            }
+            if (cu_ok(cudaMemGetInfo(&fb, &tb), "cudaMemGetInfo (after a growth step)")) st.free_after = (long long) fb;
+            st.avail_after = read_meminfo_field("MemAvailable:");
+            rep.steps.push_back(st);
+            if (!step_ok) ok = false;
+        }
+        // Read back the first words of the pool: the first step wrote them, so this checks the pattern the kernel
+        // was asked to put there against what the board gives back after all the steps.
+        if (!rep.verified && mapped >= 4096 && !rep.steps.empty() && rep.steps.front().touched) {
+            unsigned head[64] = {0};
+            if (cu_ok(cudaMemcpy(head, reinterpret_cast<void*>(va), sizeof(head), cudaMemcpyDeviceToHost),
+                      "cudaMemcpy (growth read-back)")) {
+                const unsigned want0 = (unsigned) (12345 + rep.steps.front().cells) * 2654435761u;
+                bool good = true;
+                for (int i = 0; i < 64; ++i) if (head[i] != want0 + (unsigned) i) { good = false; break; }
+                rep.verified = good;
+            }
+        }
+        for (size_t c = 0; c < handles.size(); ++c) {
+            (void) cuMemUnmap(at_of[c], size_of[c]);
+            (void) cuMemRelease(handles[c]);
+        }
+        (void) cuMemAddressFree(va, rep.reserve_one);
+    }
+    if (!cu_ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize (after the growth measurement)")) ok = false;
+    size_t fb = 0, tb = 0;
+    if (cu_ok(cudaMemGetInfo(&fb, &tb), "cudaMemGetInfo (after the growth measurement)")) rep.free_released = (long long) fb;
+    rep.avail_released = read_meminfo_field("MemAvailable:");
+    print_memory("after the growth measurement");
+    rep.ran = true;
+    return ok;
+}
+
 static bool measure_pinned(size_t bytes) {
     void* p = nullptr;
     if (!cu_ok(cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc (pinned copy)"))
@@ -463,7 +642,10 @@ int main(int argc, char** argv) {
     unsigned long long rounds = 5000, spin_limit = 40000000;   // a bounded wait: a lost handshake ends the run
     size_t backing_mib = 256, pinned_mib = 0;
     int device = 0;
-    bool want_doorbell = false, want_backing = false;
+    bool want_doorbell = false, want_backing = false, want_kv_growth = false;
+    long long kv_cells = 262144, kv_init = 16384, kv_sessions = 2;
+    unsigned long long kv_max_map_mib = 8192, kv_keep_free_mib = 4096;
+    int kv_fmt = strata::kernels::kKvInt8;
     std::string only_variant;
 
     for (int i = 1; i < argc; ++i) {
@@ -483,9 +665,27 @@ int main(int argc, char** argv) {
         else if (a == "--pinned-mib") pinned_mib = (size_t) need_value("--pinned-mib");
         else if (a == "--device") device = (int) need_value("--device");
         else if (a == "--variant") { if (i + 1 >= argc) { std::printf("REFUSED: --variant needs a name\n"); return 2; } only_variant = argv[++i]; want_doorbell = true; }
+        else if (a == "--kv-growth") want_kv_growth = true;
+        else if (a == "--kv-cells") kv_cells = need_value("--kv-cells");
+        else if (a == "--kv-init") kv_init = need_value("--kv-init");
+        else if (a == "--kv-sessions") kv_sessions = need_value("--kv-sessions");
+        else if (a == "--kv-max-map-mib") kv_max_map_mib = (unsigned long long) need_value("--kv-max-map-mib");
+        else if (a == "--kv-keep-free-mib") kv_keep_free_mib = (unsigned long long) need_value("--kv-keep-free-mib");
+        else if (a == "--kv-format") {
+            if (i + 1 >= argc) { std::printf("REFUSED: --kv-format needs a name\n"); return 2; }
+            const std::string f = argv[++i];
+            if (f == "f16") kv_fmt = strata::kernels::kKvF16;
+            else if (f == "int8") kv_fmt = strata::kernels::kKvInt8;
+            else if (f == "q4") kv_fmt = strata::kernels::kKvQ4;
+            else if (f == "hybrid") kv_fmt = strata::kernels::kKvHybrid;
+            else { std::printf("REFUSED: --kv-format must be f16, int8, q4 or hybrid, got %s\n", f.c_str()); return 2; }
+        }
         else if (a == "--help") {
             std::printf("orin_device_probe [--all] [--doorbell [--variant NAME] [--rounds N] [--spin-limit N]]\n"
                         "                  [--backing [--backing-mib N] [--pinned-mib N]] [--device N]\n"
+                        "                  [--kv-growth [--kv-cells N] [--kv-init N] [--kv-sessions N]\n"
+                        "                              [--kv-format f16|int8|q4|hybrid] [--kv-max-map-mib N]\n"
+                        "                              [--kv-keep-free-mib N]]\n"
                         "variants: barriers | no-host-barrier | no-kernel-fence | plain\n"
                         "exit 0 = conclusive, 3 = inconclusive (no control detected), 2 = refused, 1 = a CUDA/driver error\n");
             return 0;
@@ -588,6 +788,93 @@ int main(int argc, char** argv) {
                 if (!rep.verified && exit_code == 0) exit_code = 1;
             }
             if (pinned_mib && !measure_pinned(pinned_mib * 1024ull * 1024ull) && exit_code == 0) exit_code = 1;
+        }
+    }
+
+    if (want_kv_growth) {
+        // The sizes are the engine's, taken from the header the engine lays its pools out with.  Nothing is allocated
+        // before the request is priced against the arithmetic and against what the board says it has.
+        const strata::core::ModelGeometry& g = strata::core::kCompiledGeometry;
+        const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
+        std::printf("\n-- K/V growth: %s geometry (%lld layers, full attention every %lldth, %lld KV heads, head_dim %lld, "
+                    "page_size %lld), format %s --\n", strata::core::kGeometryName, (long long) g.n_layers,
+                    (long long) g.qsa_interval, (long long) sh.n_head_kv, (long long) sh.head_dim,
+                    (long long) sh.page_size,
+                    kv_fmt == strata::kernels::kKvInt8 ? "int8" : kv_fmt == strata::kernels::kKvQ4 ? "q4"
+                    : kv_fmt == strata::kernels::kKvHybrid ? "hybrid" : "f16");
+        std::printf("  one K/V pool, one page: %llu B; a cell across all KV heads: %llu B (the host copy's width, "
+                    "kv_host_block_bytes)\n", (unsigned long long) (sh.n_head_kv * sh.page_size * sh.head_dim),
+                    (unsigned long long) strata::core::kv_host_block_bytes(sh, kv_fmt));
+        if (gran == 0) std::printf("  cuMemGetAllocationGranularity did not answer; chunks will be the whole request\n");
+        bool wrapped = false;
+        const long long slots = strata::core::kv_pages_for(kv_cells, sh.page_size);
+        const unsigned long long reserve_one = strata::core::kv_elastic_reserve_bytes(sh, slots, kv_fmt, gran, &wrapped);
+        const unsigned long long mapped_one = strata::core::kv_elastic_mapped_bytes(sh, kv_cells, slots, kv_fmt, gran, &wrapped);
+        const unsigned long long init_one = strata::core::kv_elastic_mapped_bytes(sh, kv_init, slots, kv_fmt, gran, &wrapped);
+        if (wrapped || reserve_one == 0 || mapped_one == 0) {
+            std::printf("  REFUSED: the arithmetic for %lld cells / %lld page slots wrapped or came out empty\n",
+                        kv_cells, slots);
+            if (exit_code == 0) exit_code = 2;
+        } else {
+            const unsigned long long plan_map = mapped_one * (unsigned long long) kv_sessions;
+            const unsigned long long plan_va = reserve_one * (unsigned long long) kv_sessions;
+            std::printf("  what the ledger's arithmetic asks for: %lld sessions of %lld cells\n", kv_sessions, kv_cells);
+            std::printf("    mapped now (--kv-grow's first %lld cells): %.3f GiB a session, %.3f GiB for %lld\n",
+                        kv_init, (double) init_one / 1073741824.0, (double) plan_map / 1073741824.0 * ((double) init_one / (double) mapped_one), kv_sessions);
+            std::printf("    mapped at the full context: %.6f GiB a session, %.6f GiB for %lld\n",
+                        (double) mapped_one / 1073741824.0, (double) plan_map / 1073741824.0, kv_sessions);
+            std::printf("    address space reserved (not memory): %.6f GiB a session, %.6f GiB for %lld\n",
+                        (double) reserve_one / 1073741824.0, (double) plan_va / 1073741824.0, kv_sessions);
+            const long long avail_kb = read_meminfo_field("MemAvailable:");
+            const unsigned long long cap_bytes = kv_max_map_mib * 1024ull * 1024ull;
+            if (plan_map > cap_bytes) {
+                std::printf("  REFUSED: %lld sessions at %lld cells would map %.3f GiB, more than --kv-max-map-mib "
+                            "(%llu MiB) allows.  Nothing was allocated.\n", kv_sessions, kv_cells,
+                            (double) plan_map / 1073741824.0, kv_max_map_mib);
+                if (exit_code == 0) exit_code = 2;
+            } else if (avail_kb < 0) {
+                std::printf("  REFUSED: /proc/meminfo did not answer, so this request cannot be checked against the "
+                            "board's budget.  Nothing was allocated.\n");
+                if (exit_code == 0) exit_code = 2;
+            } else if ((long long) plan_map + (long long) kv_keep_free_mib * 1024ll * 1024ll > avail_kb * 1024ll) {
+                std::printf("  REFUSED: %lld sessions at %lld cells would map %.3f GiB of the %lld MiB MemAvailable "
+                            "this board reports, leaving less than the %llu MiB --kv-keep-free-mib asks for.  Nothing "
+                            "was allocated.\n", kv_sessions, kv_cells, (double) plan_map / 1073741824.0,
+                            avail_kb / 1024, kv_keep_free_mib);
+                if (exit_code == 0) exit_code = 2;
+            } else {
+                GrowthReport rep;
+                if (!measure_kv_growth(device, sh, kv_fmt, kv_init, kv_cells, (int) kv_sessions, gran, rep)) {
+                    std::printf("  the growth measurement did not complete; see the errors above\n");
+                    exit_code = 1;
+                } else {
+                    double total_ms = 0.0;
+                    size_t total_chunks = 0;
+                    for (const GrowthStep& st : rep.steps) {
+                        total_ms += st.ms; total_chunks += st.chunks;
+                        std::printf("  %8lld cells: %6.3f GiB mapped of %6.3f GiB reserved | %zu chunks in %7.1f ms | "
+                                    "device free %.2f -> %.2f GiB | MemAvailable %.2f -> %.2f GiB | written: %s\n",
+                                    st.cells, (double) st.want / 1073741824.0, (double) rep.reserve_one / 1073741824.0,
+                                    st.chunks, st.ms,
+                                    (double) st.free_before / 1073741824.0, (double) st.free_after / 1073741824.0,
+                                    (double) st.avail_before / 1048576.0, (double) st.avail_after / 1048576.0,
+                                    st.touched ? "yes" : "no / not checked");
+                    }
+                    const unsigned long long mapped_all = mapped_one * (unsigned long long) kv_sessions;
+                    std::printf("  %lld sessions, %zu chunks, %.0f ms total (%.2f GiB/s of mapping): the arithmetic said "
+                                "%.6f GiB mapped, the board gave %.2f GiB of device free and %.2f GiB of MemAvailable change\n",
+                                kv_sessions, total_chunks, total_ms,
+                                total_ms > 0 ? ((double) mapped_all / 1073741824.0) / (total_ms / 1000.0) : 0.0,
+                                (double) mapped_all / 1073741824.0,
+                                (double) rep.free_released / 1073741824.0, (double) rep.avail_released / 1048576.0);
+                    std::printf("  growth cost, in the units a start decision needs: %.3f ms to go from %lld cells to "
+                                "%lld cells per session\n", total_ms / (double) (kv_sessions ? kv_sessions : 1),
+                                kv_init, kv_cells);
+                    std::printf("  the mapped K/V was written by the device and read back: %s\n",
+                                rep.verified ? "verified" : "NOT verified");
+                    if (!rep.verified && exit_code == 0) exit_code = 1;
+                }
+            }
         }
     }
 

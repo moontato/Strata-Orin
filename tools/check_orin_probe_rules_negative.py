@@ -51,6 +51,18 @@ MUTATIONS = [
     ("the no-kernel-fence control made identical to production",
      "{\"no-kernel-fence\", 0, 1,",
      "{\"no-kernel-fence\", 1, 1,"),
+    ("the K/V growth sized by the probe's own arithmetic instead of the engine's header",
+     "    rep.mapped_one = strata::core::kv_elastic_mapped_bytes(sh, cells_max, slots, fmt, gran, &wrapped);",
+     "    rep.mapped_one = (unsigned long long) slots * sh.n_head_kv * sh.page_size * sh.head_dim * 2;   // the defect: a transcription"),
+    ("a growth step that maps its region but never writes it",
+     "                                     reinterpret_cast<unsigned*>(va + from), words, (unsigned) (12345 + cells), bad);",
+     "                                     reinterpret_cast<unsigned*>(va + from), words, 12345u, bad);"),
+    ("the growth plan allocated before it was priced against what the board can map",
+     "            if (plan_map > cap_bytes) {",
+     "            if (plan_map < 0) {   // the defect: an unsigned figure that can never refuse"),
+    ("the pool's address range freed before its chunks were unmapped",
+     "        for (size_t c = 0; c < handles.size(); ++c) {\n            (void) cuMemUnmap(at_of[c], size_of[c]);\n            (void) cuMemRelease(handles[c]);\n        }\n        (void) cuMemAddressFree(va, rep.reserve_one);",
+     "        (void) cuMemAddressFree(va, rep.reserve_one);\n        for (size_t c = 0; c < handles.size(); ++c) {\n            (void) cuMemUnmap(at_of[c], size_of[c]);\n            (void) cuMemRelease(handles[c]);\n        }"),
 ]
 
 EXPECTS = [
@@ -62,6 +74,10 @@ EXPECTS = [
     "not allocated with cudaHostAllocMapped",
     "inconclusive verdict no longer has its own exit code",
     "the variants are not the four expected ones",
+    "computes pool sizes with",
+    "no longer writes the region it just mapped",
+    "does not check 'plan_map > cap_bytes' before it allocates anything",
+    "no release loop in the order the CUDA rules require",
 ]
 
 

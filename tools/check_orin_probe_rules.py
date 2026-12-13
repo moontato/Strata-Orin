@@ -395,6 +395,65 @@ def main() -> int:
         fail("the probe no longer refuses a size it cannot afford")
     section_ok(b8, "inconclusive exits 3, a refusal exits 2, and a request is checked against MemAvailable first")
 
+    # ---- B9. the K/V growth measurement is priced by the engine's header, and only after the plan is checked ----
+    b9 = problems
+    body_at = plain.find("static bool measure_kv_growth(")
+    if body_at < 0:
+        fail("measure_kv_growth is not in the probe: the context-capacity measurement the package promises would be "
+             "someone's inline arithmetic in a shell script")
+    else:
+        depth, i = 0, plain.find("{", body_at)
+        while i < len(plain):
+            if plain[i] == "{":
+                depth += 1
+            elif plain[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        body = plain[body_at:i]
+        for want in ("strata::core::kv_pages_for(", "strata::core::kv_elastic_reserve_bytes(",
+                     "strata::core::kv_elastic_mapped_bytes("):
+            if want not in body:
+                fail(f"measure_kv_growth does not call {want}: the sizes it maps must be the arithmetic in "
+                     f"include/strata/core/kv_backing.hpp that src/core/layer.cpp lays the pools out with, not the "
+                     f"probe's own transcription of it")
+        for bad in ("head_dim *", "page_size *", "n_head_kv *"):
+            if bad in body:
+                fail(f"measure_kv_growth computes pool sizes with {bad!r} instead of calling the header the engine "
+                     f"uses: a measurement priced by a copy of the formula measures the copy")
+        # The release loop, not the error paths: a chunk that failed to map is released without being unmapped (it was
+        # never mapped), which is right, and a rule that looked at the first cuMemRelease in the function would call
+        # that a defect. What must be ordered is the loop that lets the pool go.
+        u = body.find("cuMemUnmap(at_of[c]")
+        rel = body.find("cuMemRelease(handles[c]", u) if u >= 0 else -1
+        addr = body.find("cuMemAddressFree(va", rel) if rel >= 0 else -1
+        if not (0 <= u < rel < addr):
+            fail("measure_kv_growth has no release loop in the order the CUDA rules require: unmap every chunk, release "
+                 "every physical handle, then free the address range")
+        if body.count("cuMemUnmap(at_of[c]") != 1 or body.count("cuMemAddressFree(va") != 1:
+            fail("measure_kv_growth releases a pool more or fewer than once per pool")
+        if "12345 + cells" not in body or ", bad)" not in body:
+            fail("a growth step no longer writes the region it just mapped and counts the words the device found wrong "
+                 "on the device")
+        if "the arithmetic said" not in body + plain[plain.find("if (want_kv_growth)"):]:
+            fail("the growth report no longer prints the figure the header's arithmetic gave next to the figure the board gave")
+    main_at = plain.find("int main(")
+    seg = plain[main_at:] if main_at >= 0 else ""
+    gw, gcall = seg.find("if (want_kv_growth)"), seg.find("measure_kv_growth(")
+    if gw < 0 or gcall < 0:
+        fail("the growth stage is not in main(): nothing would run it")
+    elif gcall < gw:
+        fail("main() calls measure_kv_growth before the growth stage begins: the plan must be priced before anything is allocated")
+    else:
+        plan = seg[gw:gcall]
+        for want in ("plan_map > cap_bytes", "plan_map", "avail_kb", "REFUSED", "kv_keep_free_mib"):
+            if want not in plan:
+                fail(f"the growth stage does not check {want!r} before it allocates anything")
+    section_ok(b9, "the K/V growth measurement takes its sizes from the engine's header, refuses a plan the board "
+                   "cannot afford before allocating, releases in the guarded order, and reports the arithmetic next "
+                   "to what the board gave")
+
     if problems:
         print(f"\ncheck_orin_probe_rules: {problems} problem(s)")
         return 1
