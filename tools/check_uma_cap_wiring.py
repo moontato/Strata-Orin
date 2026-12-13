@@ -64,7 +64,7 @@ hdr = read("include/strata/core/uma_cache.hpp")
 
 # ---- 1. the cap sits in the AUTO cache sizing, after the HIP block, before the prompt-path reservation ----
 hip_at = gen.find("#if defined(STRATA_USE_HIP) && !defined(_WIN32)")
-cap_at = gen.find("STRATA_UMA_CAP_FREE")
+cap_at = gen.find("{   // STRATA_UMA_CAP_FREE=1 (opt-in):")   # the block's own marker, not the first mention of the name
 p5_at = gen.find("// Plan v0.3 P5: the batched prompt path's chunk buffers")
 check(hip_at > 0, "the HIP integrated-GPU block of the auto cache sizing is gone")
 check(cap_at > 0, "STRATA_UMA_CAP_FREE is not in generate.cpp")

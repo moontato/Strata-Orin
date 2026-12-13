@@ -24,6 +24,10 @@ GEN = ENGINE / "src" / "program" / "generate.cpp"
 HDR = ENGINE / "include" / "strata" / "core" / "uma_cache.hpp"
 MARK_START = "{   // STRATA_UMA_CAP_FREE=1 (opt-in):"
 MARK_END = "\n        }\n#endif"
+# The cap block records what it took in the shared-floor state declared just before the auto sizing, so that
+# declaration block is sliced too: what is compiled is the block plus the state it writes.
+DECL_START = "uint64_t shared_floor_taken = 0;"
+DECL_END = "return strata::core::shared_floor_reserve_mib((int64_t) o.vram_reserve_mib, shared_floor_taken);"
 
 
 def skip(why):
@@ -47,6 +51,15 @@ def main():
     block = src[i:j + len("\n        }")]           # the block's own text, braces included
     if "cap_on" not in block or "uma_cap_free_bytes" not in block:
         return skip("the sliced text is not the cap block")
+    di = src.find(DECL_START)
+    if di < 0:
+        return skip("the shared-floor state the cap writes is not where this guard looks for it")
+    dj = src.find("\n    };", src.find(DECL_END, di))
+    if dj < 0:
+        return skip("the shared-floor helpers do not close where this guard expects")
+    decl = src[di:dj + len("\n    };")]
+    if "cache_free_bytes" not in decl or "reserve_mib_after_floor" not in decl:
+        return skip("the sliced state is not the shared-floor helpers")
 
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
@@ -66,6 +79,7 @@ enum cudaDeviceAttr {{ cudaDevAttrIntegrated = 18 }};
 
 static int g_integrated = 1;             // the case the harness sets
 static uint64_t g_available = 0;
+static uint64_t g_device_free = 0;       // what device_free_bytes() answers, for the helpers' re-reads
 static bool g_host_read_ok = true;
 static int g_errors_cleared = 0;
 
@@ -76,11 +90,19 @@ namespace strata {{ namespace platform {{ uint64_t total_physical_memory() {{ re
 namespace strata {{ namespace core {{ namespace detail {{
 struct HostMemory {{ uint64_t available = 0; const char* why = nullptr; }};
 bool host_available_memory(HostMemory& m) {{ if (!g_host_read_ok) {{ m.why = "the fixture says no"; return false; }} m.available = g_available; return true; }}
-}} }} }}
+}}
+inline size_t device_free_bytes() {{ return (size_t) g_device_free; }}   // src/core/expert_cache.cpp's figure, as the case sets it
+}} }}
 
-// The block, sliced verbatim out of src/program/generate.cpp.
+struct Opts {{ int vram_reserve_mib; }};
+
+// The shared-floor state and the block, sliced verbatim out of src/program/generate.cpp.
 static uint64_t run_block(uint64_t free_b) {{
+    Opts o {{ 8192 }};                                    // the board's --vram-reserve-mib
+    g_device_free = free_b;
+{decl}
 {block}
+    (void) o.vram_reserve_mib; (void) cache_free_bytes; (void) reserve_mib_after_floor;
     return free_b;
 }}
 

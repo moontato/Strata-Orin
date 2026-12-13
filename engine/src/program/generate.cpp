@@ -10039,6 +10039,46 @@ int main(int argc, char** argv) {
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
+    // THE SHARED FLOOR, COUNTED ONCE (include/strata/core/uma_cache.hpp, shared_floor_once).  On a board whose graphics
+    // memory IS system RAM, the cap below and --vram-reserve-mib keep the same bytes free: they are one claim on one
+    // pool, not two.  A sizing that read the capped figure and then deducted the whole reserve kept that floor out
+    // twice.  Measured on an AGX Orin (61 GiB, CUDA 13.2.86, aarch64, the operator's 2026-12-13 run of 7816738ee):
+    // 14.81 GiB reported free and 14.83 GiB MemAvailable, the cap's 8 GiB leaving 6.83 GiB, then a second 8,192 MiB
+    // left the cache no budget at all - 0 resident expert slots, 48.3% of routing on the CPU, 25.2 tok/s aggregate,
+    // against the same board uncapped at 3,045 resident slots, 75.8% on the GPU and 33.0 tok/s.
+    // What the cap took is recorded here, and every later pricing of the cache - and every re-read of "what this device
+    // has free" - reads it back, so the same accounting holds from the first sizing to the last.  With
+    // STRATA_UMA_CAP_FREE unset nothing is recorded and both helpers below return exactly what they replace.
+    uint64_t shared_floor_taken = 0;
+    bool shared_cap_active = false;
+    auto shared_ram_telemetry = [&](int& dev_out, strata::core::detail::HostMemory& host_out) -> bool {
+        int dev = 0, integrated = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess || !integrated) {
+            (void) cudaGetLastError(); return false;
+        }
+        strata::core::detail::HostMemory hm{};
+        if (!strata::core::detail::host_available_memory(hm)) { (void) cudaGetLastError(); return false; }
+        dev_out = dev; host_out = hm;
+        return true;
+    };
+    // What a cache sizing may price against: what the device reports free, lowered the way the cap below lowered it.
+    // A re-read after an allocation is a new reading, so the RAM figure is re-read too; the cap is re-applied to it.
+    auto cache_free_bytes = [&]() -> size_t {
+        const size_t raw = strata::core::device_free_bytes();
+        if (!shared_cap_active) return raw;
+        int dev = 0;
+        strata::core::detail::HostMemory hm{};
+        if (!shared_ram_telemetry(dev, hm)) return raw;
+        const uint64_t floor = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
+        return (size_t) strata::core::uma_cap_free_bytes((uint64_t) raw, (uint64_t) hm.available, floor);
+    };
+    // The engine's own keep-free reserve, less the part the shared floor already keeps.  What the engine really
+    // allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - is priced where
+    // it is priced, in full: those are allocations, not a second headroom on a headroom already held.
+    auto reserve_mib_after_floor = [&]() -> int64_t {
+        return strata::core::shared_floor_reserve_mib((int64_t) o.vram_reserve_mib, shared_floor_taken);
+    };
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
         : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
@@ -10147,12 +10187,27 @@ int main(int argc, char** argv) {
                     const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
                     if (reserve > 0 && strata::core::uma_cap_binds((uint64_t) free_b, (uint64_t) ch.available, reserve)) {
                         const uint64_t capped = strata::core::uma_cap_free_bytes((uint64_t) free_b, (uint64_t) ch.available, reserve);
+                        // What this cap takes out of the pool is recorded, and the sizing's own reserve is reduced by the
+                        // part of it that is the same claim: the floor is protected once, the rest of the reserve (and
+                        // every allocation the engine makes after the cache) is still priced.  Without this the Orin's
+                        // 6.83 GiB became a negative budget and the cache opened with no resident expert at all.
+                        const strata::core::SharedFloor sf =
+                            strata::core::shared_floor_once((uint64_t) free_b - capped, (uint64_t) o.vram_reserve_mib << 20);
+                        shared_floor_taken = sf.taken_bytes;
+                        shared_cap_active = true;
                         std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: this GPU shares the system's "
                                              "memory: %.2f GiB free on the GPU, but the OS has %.2f GiB available and %.2f GiB stay "
                                              "for the system, so the cache is sized from %.2f GiB (STRATA_UMA_RESERVE_GIB changes the "
                                              "reserve, 0 keeps the uncapped figure, --expert-cache N sets the cache)\n",
                                      (double) free_b / 1073741824.0, (double) ch.available / 1073741824.0,
                                      (double) reserve / 1073741824.0, (double) capped / 1073741824.0);
+                        std::fprintf(stderr, "strata generate: expert cache auto: the --vram-reserve-mib %d MiB is kept once, not twice: "
+                                             "%.2f GiB of it is the shared floor already taken off the figure above, so the cache sizing "
+                                             "keeps %.2f GiB more of it and %.2f GiB of this pool is held for the system in total "
+                                             "(the prompt path's buffers, the drafter's bind and the late allocations are priced "
+                                             "separately, in full)\n",
+                                     o.vram_reserve_mib, (double) sf.overlap_bytes / 1073741824.0,
+                                     (double) sf.remaining_bytes / 1073741824.0, (double) sf.floor_bytes / 1073741824.0);
                         free_b = (size_t) capped;
                     }
                 } else {
@@ -10221,7 +10276,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // o.vram_reserve_mib less whatever the shared-RAM cap already kept out of free_b (0 when it did not run): the
+        // floor once, and prefill_mib / mtp_bind / pipe_first - real allocations, not headroom - still in full.
+        const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
         // smaller IQ/K layers. Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -10412,7 +10469,7 @@ int main(int argc, char** argv) {
             std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
             std::string herr;
             if (native_head.to_host(herr)) {
-                free_b = strata::core::device_free_bytes();
+                free_b = cache_free_bytes();   // the same floor as every other sizing here, not the raw reading
                 strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
@@ -10437,7 +10494,7 @@ int main(int argc, char** argv) {
             std::getenv("STRATA_SPILL_OFF") == nullptr) {
             // Track 6A (#525): 4 GB VRAM cap (k_floor = 0). If dense trunk + KV fit and small owned prefill buffers
             // fit in the remaining VRAM, run cleanly with 0 VRAM expert slots (100% experts from host RAM + PCIe share).
-            const size_t fb0 = strata::core::device_free_bytes();
+            const size_t fb0 = cache_free_bytes();   // what this board can actually give, as the sizing priced it
             int64_t pick_c0 = 0, pick_own0 = 0;
             for (const int64_t c : {(int64_t) 512, (int64_t) 256, (int64_t) 128}) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
@@ -10483,9 +10540,9 @@ int main(int argc, char** argv) {
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        free_b = cache_free_bytes(); (void) total_b;
         const int64_t prefill_mib = owned_prefill_mib();
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
+        const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + pipe_first;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) nibble_max_slot_bytes(), 0);
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
@@ -10509,8 +10566,9 @@ int main(int argc, char** argv) {
 #else
     if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
 #endif
-        const size_t free_b = strata::core::device_free_bytes();
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const size_t free_b = cache_free_bytes();
+        const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;
+        const size_t free_room = free_b > room_keep ? free_b - room_keep : 0;
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -10528,11 +10586,12 @@ int main(int argc, char** argv) {
         }
     }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
-        const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
+        const size_t free_b = cache_free_bytes();   // the same reading - and the same floor - the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;
+        size_t free_room = free_b > room_keep ? free_b - room_keep : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -10554,14 +10613,14 @@ int main(int argc, char** argv) {
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        free_b = cache_free_bytes(); (void) total_b;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
+        const size_t keep_free = ((size_t) reserve_mib_after_floor() << 20) + (size_t) pipe_first +
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
@@ -10605,8 +10664,8 @@ int main(int argc, char** argv) {
                 for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
                 const int64_t chunk = std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
                 const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
-                const size_t fb = strata::core::device_free_bytes();
-                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
+                const size_t fb = cache_free_bytes();
+                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - reserve_mib_after_floor() - (int64_t) (pipe_first >> 20) : 0;
                 const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
                 std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
                                      "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",

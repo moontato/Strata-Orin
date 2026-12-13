@@ -47,9 +47,10 @@ those cases is the rule.)
 
 **What it does not do.** It is opt-in: unset or `0`, the sizing is what the last release did. It is compiled only
 for Linux non-HIP builds. It caps only the automatic size - an explicit `--expert-cache N` is kept as asked. It
-does not refuse a start, it does not touch `--vram-reserve-mib`, and it is not inside `device_free_bytes()` (that function has twenty-one call sites in four
-files, and changing it would change all of them at once). The HIP block, the WDDM
-block and every discrete-card path are untouched.
+does not refuse a start, it does not change the `--vram-reserve-mib` figure the operator gave (what it changes is how
+much of that figure a sizing is allowed to keep *again*, section 1b below), and it is not inside `device_free_bytes()`
+(that function has twenty-one call sites in four files, and changing it would change all of them at once). The HIP
+block, the WDDM block and every discrete-card path are untouched.
 
 **How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_cap_block_compile.py` slices the block out
 of `generate.cpp` at its own markers and compiles it against the declarations it makes of the runtime, then runs
@@ -61,6 +62,52 @@ the source, and `tools/check_uma_cap_wiring_negative.py` mutates a copy six ways
 without the binds test; the cap moved into `device_free_bytes`; the integrated attribute replaced; the reserve-0
 escape removed; the overflow guard of the slot estimate removed) and requires each one named. All three run under
 `ctest` as `uma_cap_wiring_guard`, `uma_cap_wiring_negative`, `uma_cap_block_compile`.
+
+### 1b. The floor it shares with `--vram-reserve-mib`: kept once, not twice
+
+The cap above and `--vram-reserve-mib` are one claim on one pool. `--vram-reserve-mib` is "leave this much free once
+everything is loaded"; on a board whose graphics memory is system RAM, that is the same bytes the cap holds for the
+system. Sizing from the capped figure and then deducting the whole reserve keeps the floor out twice, and on the board
+it took the cache to nothing:
+
+| run (AGX Orin, 61 GiB, CUDA 13.2.86, aarch64, 2026-12-13) | what the engine reported |
+|---|---|
+| uncapped baseline | 14.17 GiB read free, 8,192 MiB reserve, 256 MiB late allowance -> **3,045 resident expert slots**, 75.8% GPU routing / 12.9% CPU, **33.0 tok/s** aggregate, 7.19 GiB `MemAvailable` after startup |
+| `STRATA_UMA_CAP_FREE=1`, before this fix | 14.81 GiB raw CUDA free, 14.83 GiB `MemAvailable`, the cap's 8 GiB -> 6.83 GiB, then 8,192 MiB deducted from that -> **0 resident experts**, 48.3% CPU routing, **25.2 tok/s**, 13.21 GiB `MemAvailable` after startup |
+
+The rule is now the larger claim, not the sum (`shared_floor_once`, `include/strata/core/uma_cache.hpp`): the floor is
+`max(already taken, asked)`, and the sizing keeps only the part of its own reserve the cap did not already keep. The
+part of the reserve that overlaps is named in the log, so a reader can see 8,192 MiB of `--vram-reserve-mib` become
+"7.98 GiB already held, 0.02 GiB more kept, 8.00 GiB of this pool held for the system in total".
+
+That is everything the engine really allocates after the cache and is still deducted in full at every sizing: the
+prompt path's own buffers (`prefill_mib`), the drafter's bind (`mtp_bind`), `--pipeline-windows` (`pipe_first`) and
+the late allocations `include/strata/core/auto_cache.hpp` prices (`kLateAllocMib`, 256 MiB). A headroom already held
+is not a second headroom; an allocation that will happen is not a headroom at all.
+
+**Where it is applied, and where it deliberately is not.** Seven cache sizings read the capped figure
+(`cache_free_bytes()`) and six read the reserve after the floor (`reserve_mib_after_floor()`), so a re-read of the
+device after an allocation cannot price against bytes the cap said the system keeps. Two places are left as upstream
+wrote them, and said here rather than left to be discovered: the post-cache shrink loop compares what the device
+*actually* has left after the cache was allocated with the reserve the operator asked to be left - the floor measured
+once on a real figure, not a second budget - and the Linux HIP integrated block (the Strix Halo path) keeps its own
+sizing, whose numbers were measured on that hardware by upstream and are not covered by anything here. Neither is
+changed without its own measurement.
+
+**How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_reserve_single_count.py` slices the shared-floor
+declarations, the cap block and the sizing's reserve line out of `generate.cpp` at their own markers, compiles them
+against the runtime's own declarations, and runs them against the figures in the table: the capped budget must be
+`MemAvailable - 8 GiB`, the sizing's own keep-free figure must be exactly the un-overlapped part, the slot count
+derived from the board's baseline (3,045 slots from 14.17 GiB - 8,192 MiB - 256 MiB) must be *matched or beaten* with
+the cap on (it comes out at 3,374), the same sizing with the reserve deducted in full must reproduce the board's zero
+(a check on the harness, so the guard is measuring the reported failure and not its own arithmetic), a re-read must be
+capped, unequal reserves must protect `max` and nothing else, and every case with the cap off - unset, `=0`, a discrete
+card, an unread `MemAvailable`, a board where the GPU's own figure is already the smaller - must be the old sizing.
+`tools/check_uma_reserve_single_count_negative.py` mutates a copy thirteen ways (the header's max rule, its rounding,
+a negative reserve, `uma_cap_free_bytes` inverted, the cap forgetting to record what it took, the helpers never
+activated, the integrated test dropped, two sizings back to the raw reserve, a re-read escaping the cap, the fix
+leaking into the HIP-only block) and requires each named. A guard that skips when the code it checks is gone is
+reported as a failure, not as a skip.
 
 ## 2. What two long contexts cost, written down
 

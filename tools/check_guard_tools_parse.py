@@ -24,6 +24,8 @@ KNOWN = [
     "tools/check_uma_cap_block_compile.py",
     "tools/check_uma_cap_wiring.py",
     "tools/check_uma_cap_wiring_negative.py",
+    "tools/check_uma_reserve_single_count.py",
+    "tools/check_uma_reserve_single_count_negative.py",
     "tools/check_cuda_source_syntax.py",
     "tools/check_cuda_source_syntax_negative.py",
     "tools/check_mem_admission_block_compile.py",

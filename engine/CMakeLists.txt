@@ -200,6 +200,15 @@ if(STRATA_BUILD_TESTS)
     # The Hy4-Flash GGUF doorbells on an integrated board (include/strata/hy4flash_gguf/own.hpp): the aarch64 barriers
     # are in the right branches, they come from platform/cpu_relax.hpp, and the x86 instruction streams are compared
     # before and after.  tools/check_hy4_doorbell_order_negative.py mutates a copy and requires each mutation named.
+    # The shared floor counted once: the cap above and --vram-reserve-mib keep the same bytes on a board whose
+    # graphics memory is system RAM, and the operator's Orin run of 2026-12-13 showed what counting them twice does
+    # (0 resident experts, 48.3% CPU routing, 25.2 tok/s against 3,045 slots and 33.0 tok/s uncapped).  The guard
+    # compiles the sizing code as generate.cpp holds it and runs it against those figures; its negative mutates a copy
+    # thirteen ways.
+    add_test(NAME uma_reserve_single_count COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_reserve_single_count.py)
+    set_tests_properties(uma_reserve_single_count PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME uma_reserve_single_count_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_reserve_single_count_negative.py)
+    set_tests_properties(uma_reserve_single_count_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME hy4_doorbell_order_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_hy4_doorbell_order.py)
     set_tests_properties(hy4_doorbell_order_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME hy4_doorbell_order_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_hy4_doorbell_order_negative.py)

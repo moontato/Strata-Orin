@@ -58,6 +58,45 @@ inline bool uma_cap_binds(uint64_t gpu_free, uint64_t host_available, uint64_t r
     return uma_cap_free_bytes(gpu_free, host_available, reserve) < gpu_free;
 }
 
+/// THE SAME FLOOR, COUNTED ONCE.  The cap above keeps `reserve` bytes of the shared pool for the OS.  The engine's
+/// `--vram-reserve-mib` keeps bytes of that SAME pool free for what it allocates after the cache.  On a board whose
+/// graphics memory is system RAM the two claims are not two reserves, and subtracting both from a figure the cap has
+/// already lowered keeps the floor out twice.
+/// Measured on an AGX Orin (61 GiB, CUDA 13.2.86, aarch64, the operator's run of 2026-12-13 against `7816738ee`):
+/// 14.81 GiB reported free, 14.83 GiB MemAvailable, the cap's 8 GiB leaving 6.83 GiB, and a second 8,192 MiB on top of
+/// it left a cache budget under zero - 0 resident expert slots, 48.3% of routing on the CPU, 25.2 tok/s aggregate
+/// against the same build uncapped at 3,045 resident slots, 75.8% on the GPU and 33.0 tok/s.
+/// The rule is the larger claim, not the sum of them: the floor is `max(taken, asked)`, and what the sizing still has
+/// to keep out itself is the part of its own reserve that the cap did not already keep.  Everything the engine really
+/// allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - is a different
+/// kind of claim and stays deducted in full; this function is given only the keep-free figures.
+struct SharedFloor {
+    uint64_t taken_bytes = 0;       ///< what the shared-RAM cap already kept out of this pool
+    uint64_t asked_bytes = 0;       ///< what the sizing's own reserve asks to keep out
+    uint64_t overlap_bytes = 0;     ///< the part of the sizing's reserve that is the same claim
+    uint64_t remaining_bytes = 0;   ///< what the sizing must still keep out, of its own
+    uint64_t floor_bytes = 0;       ///< max(taken, asked): the pool protected, once
+};
+
+inline SharedFloor shared_floor_once(uint64_t already_taken, uint64_t reserve_asked) {
+    SharedFloor s;
+    s.taken_bytes = already_taken;
+    s.asked_bytes = reserve_asked;
+    s.overlap_bytes = already_taken < reserve_asked ? already_taken : reserve_asked;
+    s.remaining_bytes = reserve_asked > already_taken ? reserve_asked - already_taken : 0;
+    s.floor_bytes = already_taken > reserve_asked ? already_taken : reserve_asked;
+    return s;
+}
+
+/// The reserve, in the MiB the sizing works in, after the floor the cap already protected.  With nothing protected it
+/// is the reserve as asked, which is every path that does not opt into the cap.
+inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t already_taken) {
+    const uint64_t asked = reserve_asked_mib > 0 ? (uint64_t) reserve_asked_mib : 0ull;
+    const SharedFloor s = shared_floor_once(already_taken, asked << 20);
+    const uint64_t keep = s.remaining_bytes >> 20;   // a partial MiB is rounded down: the floor is never rounded up
+    return keep > (uint64_t) 0x7fffffff ? (int64_t) 0x7fffffff : (int64_t) keep;
+}
+
 /// WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board, and whether the shared pool has it.
 /// `bytes_per_token` is the KV cost of one session's token (the caller's own figure: for the Q4 GGUF engine's INT8 KV
 /// it is 2 * n_head_kv * head_dim bytes plus one fp16 scale per 64 elements, in the QSA layers only - 10,560 B/token
