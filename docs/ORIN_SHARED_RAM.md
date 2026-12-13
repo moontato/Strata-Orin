@@ -109,7 +109,7 @@ write to a host-mapped page visible to a CPU load, and in which order, is a hard
 handshake/stress run on the board (write a payload, publish the flag, read it from the other side, thousands of
 rounds, with and without the barriers) before this is called qualified. That run has not been done.
 
-## 3. Whether a start fits: `STRATA_MEM_ADMIT` (opt-in, unset by default)
+## 4. Whether a start fits: `STRATA_MEM_ADMIT` (opt-in, unset by default)
 
 **What was missing.** `generate.cpp` had one host-side check before it carved batch slots (`STRATA_SLOT_RAM_RESERVE_GIB`):
 it counted a slot's pinned host K/V against `MemAvailable` and recommended fewer slots. Nothing priced the other half
@@ -233,6 +233,28 @@ cache, and no ask of this ledger is a promise about an allocation made after the
 under `--ple-lock`, checkpoint and cache files (disk, not RAM) and the server process are named in the ledger as not
 priced. The operator's 5.4 GiB `MemAvailable` on the Orin was measured **after** the model load and batch-session init,
 so it is what such a start leaves, not what it may spend.
+
+## 5. Measuring the context cost on the board, before deciding how it should be allocated
+
+`tools/orin_device_probe.cu --kv-growth` maps what one conversation's context actually costs, sized by the functions
+the engine uses: `kv_pages_for`, `kv_elastic_reserve_bytes` and `kv_elastic_mapped_bytes` from
+`include/strata/core/kv_backing.hpp`, which `src/core/layer.cpp` lays the elastic pools out with and
+`src/core/mem_admission.cpp` prices a start with. It maps in the steps `--kv-grow` takes: `--kv-init` cells (16,384),
+then doubling to `--kv-cells`, for `--kv-sessions` sessions, in the `--kv-format` asked for.
+
+For each step it prints the arithmetic's figure and the board's side by side: the pages and MiB the arithmetic says,
+the chunks mapped, the milliseconds the mapping took, `cudaMemGetInfo` before and after, `MemAvailable` before and
+after, and whether the newly mapped region was written by a kernel and read back on the device. Nothing is mapped
+before the plan is priced against `--kv-max-map-mib` and against `MemAvailable` minus `--kv-keep-free-mib`: a plan that
+does not fit exits 2 having allocated nothing. At the end it unmaps every chunk, releases every physical handle,
+releases the address range, and prints what `MemAvailable` and `cudaMemGetInfo` came back to — a mapping that is never
+released is not a measurement, it is a change to the machine.
+
+The qualification figure is two sessions at 262,144 cells each in INT8: 2,768,238,336 B per session, 5.15625 GiB
+mapped. On a board whose RAM a loaded model is already holding, that number measures contention and not capacity, so
+run it with nothing else using the GPU. What the figures decide is whether `--kv-grow` (which needs `--batch 0`) can
+carry the two contexts on this RAM as it is, or whether the contexts have to be sized, resident, or preallocated
+instead — which is the decision this document deliberately does not make without the measurement.
 
 ## What was not measured, stated plainly
 
