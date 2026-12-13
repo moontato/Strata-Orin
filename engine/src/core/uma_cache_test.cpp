@@ -100,8 +100,14 @@ int main() {
         const uint64_t kvt = 10560;
         const uint64_t ctx = 262144;
         const UmaSlotBudget two = uma_slot_budget(GiB * 54 / 10, kvt, ctx, 2);
-        CHECK(two.bytes_per_session == kvt * ctx);                        // 2,768,238,336 B = 2.58 GiB a session
-        CHECK(two.total == 2ull * kvt * ctx);                             // 5.16 GiB for two
+        CHECK(two.bytes_per_session == kvt * ctx);                        // 2,768,238,336 B
+        CHECK(two.total == 2ull * kvt * ctx);                             // 5,536,476,672 B
+        // The exact figures docs/ORIN_SHARED_RAM.md quotes.  Both are dyadic, so the comparison is exact and not a
+        // rounding tolerance: 2,768,238,336 B is 2.578125 GiB and 5,536,476,672 B is 5.15625 GiB.  The engine's own
+        // line prints them rounded to two decimals (2.58 / 5.16), which is what a budget is compared against.
+        CHECK((double) two.bytes_per_session / (double) (1ull << 30) == 2.578125);
+        CHECK((double) two.total / (double) (1ull << 30) == 5.15625);
+        CHECK(2ull * two.bytes_per_session == two.total);
         CHECK(two.sessions_fit == 2);
         CHECK(two.fits);
         CHECK(!uma_slot_budget(5 * GiB, kvt, ctx, 2).fits);               // 5.00 GiB of pool: one session and no more

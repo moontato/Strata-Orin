@@ -19,12 +19,15 @@ ROOT = Path(__file__).resolve().parent.parent                    # tools/ -> the
 ENGINE = ROOT / "engine"
 GUARD = ROOT / "tools" / "check_kv_backing_parity.py"
 
-# The files the guard reads, plus everything the two pure tests include.
+# The files the guard reads, plus everything the two pure tests include, plus the documentation the audit is written in
+# (the guard compares the ask's note against docs/ORIN_SHARED_RAM.md, so a copy without it is a copy the guard cannot
+# judge).
 FILES = ["src/program/generate.cpp", "src/core/layer.cpp", "src/core/mem_admission.cpp",
-         "src/core/kv_backing_test.cpp", "src/core/mem_admission_test.cpp",
+         "src/core/kv_backing_test.cpp", "src/core/mem_admission_test.cpp", "src/core/uma_cache_test.cpp",
          "include/strata/core/kv_backing.hpp", "include/strata/core/mem_admission.hpp",
          "include/strata/core/uma_cache.hpp", "CMakeLists.txt", "cmake/strata_gpu_engine.cmake",
          "sycl/CMakeLists.txt"]
+DOCS = ["docs/ORIN_SHARED_RAM.md"]
 
 LEDGER_START = "    // The admission ledger."
 LEDGER_END = "        uint64_t bytes0 = 0;"
@@ -85,6 +88,13 @@ MUTATIONS = [
                     later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
                 return later;
             }();""", "computed in more than one place", "quick"),
+    ("the ask's note stopped naming the experts' VRAM cache as something it does not price", "src/program/generate.cpp",
+     "slots (expert_cache.cpp:662, sized after this ask)", "slots (sized after this ask)",
+     "expert_cache.cpp:662", "quick"),
+    ("the documentation quoting 2.64 GiB where 2,640 MiB is 2.578125 GiB", "docs/ORIN_SHARED_RAM.md",
+     "**2.578125 GiB** (2,768,238,336 B)", "**2.64 GiB** (2,768,238,336 B)", "2.64 GiB", "quick"),
+    ("the pure test asserting a rounded figure instead of the exact one", "src/core/uma_cache_test.cpp",
+     "== 2.578125);", "== 2.58);", "no longer asserts the exact figure 2.578125", "quick"),
 ]
 
 # A mutation that is a move: the first ask made after the arena it was meant to protect is already cudaMalloc'd.
@@ -99,6 +109,14 @@ def copy_tree(root):
             print(f"SKIPPED: {rel} is not in this tree")
             return False
         dst = root / "engine" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    for rel in DOCS:
+        src = ROOT / rel
+        if not src.is_file():
+            print(f"SKIPPED: {rel} is not in this tree, and the parity guard reads it")
+            return False
+        dst = root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
     shutil.copytree(ENGINE / "include", root / "engine" / "include", dirs_exist_ok=True)
@@ -132,7 +150,7 @@ def main():
             print("baseline: the unmutated copy passes (both pure tests compiled and run)")
 
         for name, rel, old, new, expect, mode in MUTATIONS:
-            path = root / "engine" / rel
+            path = (root / rel) if rel.startswith("docs/") else (root / "engine" / rel)
             src = path.read_text(encoding="utf-8")
             if old not in src:
                 print(f"FAIL: mutation {name!r} could not be applied: {rel} no longer contains the text it targets")

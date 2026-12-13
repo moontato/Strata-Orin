@@ -72,9 +72,10 @@ number. Its line says which figures it used.
 For the running configuration's INT8 KV the per-token cost is `src/core/layer.cpp`'s own layout - K and V one byte
 an element plus one fp16 scale per `KV_Q8_GROUP = 64` elements, in the attention layers only. On `q4_lite`
 (`include/strata/core/geometries/q4_lite.hpp`: 40 layers, `qsa_interval` 4, `n_head_kv` 2, `head_dim` 256) that is
-10 layers x 2 heads x (256 + 256 + 8 + 8) = **10,560 B a token**, **2.58 GiB** for one 262,144-token session and
-**5.16 GiB** for two of them. The indexer's pooled keys and the GDN recurrent state are not in that number; they
-are the caller's to add.
+10 layers x 2 heads x (256 + 256 + 8 + 8) = **10,560 B a token**, **2.578125 GiB** (2,768,238,336 B) for one
+262,144-token session and **5.15625 GiB** (5,536,476,672 B) for two of them. The engine's own line prints these
+rounded to 2.58 GiB and 5.16 GiB; the exact figures are what a budget is compared against. The indexer's pooled keys
+and the GDN recurrent state are not in that number; they are the caller's to add.
 
 Against the 5.4 GiB that board reports as available, two such sessions fit with a few hundred MiB to spare and
 nothing else does: an expert-cache complement, a conversation cache, a draft (MTP) allocation or a picture each
@@ -132,8 +133,10 @@ conversation's pinned copies took, `qsa_state_bytes` is the drafter's state, `kv
 width. `kv_backing_test` pins the numbers: for the shapes this build compiles (`n_head_kv` 2, `head_dim` 256,
 `page_size` 4) a K/V block is 4,224 B in INT8 (1,056 B a cell — the width `kv_stream.hpp` quotes), 2,304 B in Q4_0,
 3,264 B in K8V4 and 8,192 B in F16; one elastic pool of a 262,144-cell INT8 layer reserves 264 MiB and maps 20 MiB at
-`--kv-grow`'s first 16,384 cells; ten such layers (the q4_lite geometry) are 2,640 MiB = **2.58 GiB** at the whole
-context (264 MiB x 10 layers - 2.64 is MiB, not GiB), and two conversations at that size are 5,280 MiB = **5.16 GiB**.
+`--kv-grow`'s first 16,384 cells; ten such layers (the q4_lite geometry) are 2,640 MiB = **2.578125 GiB** at the whole
+context (264 MiB x 10 = 2,640 MiB, and 2,640 MiB is 2.578125 GiB - the divisor is 1,024, not 1,000), and two
+conversations at that size are
+5,280 MiB = **5.15625 GiB** before any additional state or padding.
 
 **One reserve, one reading.** The decision reads the raw `cudaMemGetInfo` figure and `MemAvailable` (cgroup-bounded,
 `src/core/expert_source.cpp`), and takes the reserve once, from `uma_desktop_reserve_bytes` - the same function and
@@ -201,12 +204,35 @@ does not parse is a guard that is not running - one of this branch's own scripts
 registered under `STRATA_BUILD_TESTS`, and the two test executables need no CUDA, so they build and run on the Orin
 itself.
 
-**What the ledger does not know.** It prices what the start still has to commit *at that point* - after the model was
-loaded and the solo session carved, so those are in the read figures, not in the ledger. The elastic K/V's growth line
-covers a context getting longer; it does not predict what a longer conversation will do to the experts' arena or to
-the conversation cache. The n-gram table under `--ple-lock`, checkpoint and cache files (disk, not RAM) and the server
-process are named in the ledger as not priced. The operator's 5.4 GiB `MemAvailable` on the Orin was measured
-**after** the model load and batch-session init, so it is what such a start leaves, not what it may spend.
+**What the ledger does not price, listed by where it happens.** A ledger that prices some of a start and is silent
+about the rest is read as covering the start. It does not, and this is the audit of what is left out, with the line
+that does the allocating. The ledger's own note prints these names at every ask, so they are in the engine's output
+and not only in this document.
+
+| what | where it takes memory | is it priced |
+|---|---|---|
+| the model's weights, the experts' host arena, the n-gram table when the residency policy pinned it | before the first ask | not a line, and it does not need to be: they are inside the `cudaMemGetInfo` and `MemAvailable` figures the decision reads, so the ask neither protects nor re-charges them |
+| the conversations' session arenas | `generate.cpp` `cudaMalloc(session_bytes(...))`, right after each ask | priced, by the same `session_bytes` the `cudaMalloc` asks for |
+| a conversation's pinned K/V copies | `qsa_kv_host_bytes()`, read after a session was initialised | priced (from `kv_backing.hpp` when nothing is pinned yet, and the line says it is an estimate) |
+| the elastic K/V: reservation, what is mapped now, growth to `--max_context` | `src/core/layer.cpp` through `kv_elastic_arrays` | priced, in three lines, growth marked as growth |
+| the experts' **VRAM** cache slots | `src/core/expert_cache.cpp:662` (`cudaMalloc` of the arena); the auto figure is sized later, at `generate.cpp:10031-10150` | **not priced** - the ask runs before the cache is sized, and `STRATA_UMA_CAP_FREE` is what limits it afterwards |
+| the drafter's weights and buffers | `src/core/mtp.cpp:350, 468, 606, 652, 687, 830` | **not priced** (its K/V state is a line, as an upper bound) |
+| the prompt path's chunk buffers | `src/prefill/prefill.cpp:1177, 1904, 2599` | **not priced** |
+| the prompt-lookup scratch, the logits row, the embedding and next-token buffers | `generate.cpp:11583-11591, 9316, 11790, 11799` | **not priced** |
+| a pinned host layer stage under `--resident-cpu-experts` | `generate.cpp:11884` (`cudaHostAlloc`) | priced as part of the experts' host arena line |
+| a conversation cache that sizes itself (no `--conversation-cache-mib`), and prompt checkpoints beyond that budget | sized later | the budget is priced when given; the self-sized case and checkpoints beyond it are **not priced** |
+| the serve process (Python), and the tokenizer | `serve/` | not priced, and not this ledger's business |
+
+So: `strict` protects the sessions, the pinned copies, the elastic pools, the drafter's K/V state and the experts' host
+arena - and says out loud that the experts' VRAM cache, the drafter's own weights, the prompt path's buffers and the
+checkpoints are outside it. `STRATA_UMA_CAP_FREE` is the knob for the first of those, and it is a separate opt-in.
+
+**Growth is a separate question from startup.** The growth line prices a context reaching `--max_context` from the
+cells mapped at init; it says nothing about what a long conversation does to the experts' arena or to the conversation
+cache, and no ask of this ledger is a promise about an allocation made after the start is serving. The n-gram table
+under `--ple-lock`, checkpoint and cache files (disk, not RAM) and the server process are named in the ledger as not
+priced. The operator's 5.4 GiB `MemAvailable` on the Orin was measured **after** the model load and batch-session init,
+so it is what such a start leaves, not what it may spend.
 
 ## What was not measured, stated plainly
 

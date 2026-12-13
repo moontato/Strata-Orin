@@ -8508,11 +8508,20 @@ int main(int argc, char** argv) {
             arena_each = sat_add(arena_each, draft);
         }
         Plan plan = evaluate(facts, lines, adm, sat_add(arena_each, sat_add(conv_host, conv_elastic)), unit);
+        // WHAT THIS ASK DOES NOT PRICE, named instead of left out.  What is already allocated when the ask runs - the
+        // weights, the experts' host arena, the n-gram table when the residency policy pinned it - is inside the read
+        // figures (cudaMemGetInfo and MemAvailable already exclude them), so the ask cannot be read as protecting them:
+        // it prices what it runs before.  What is allocated later and is not in the lines above is named here, with
+        // where it happens, because a ledger whose blind spots are unstated is the kind of pass nobody should trust.
+        // The experts' VRAM cache is the biggest of them on a shared-RAM board: its size is worked out after this ask
+        // (src/core/expert_cache.cpp:662 takes the cudaMalloc; the auto figure is sized at generate.cpp:10031-10150).
         plan.note = (plan.note.empty() ? "" : plan.note + "  ") +
-            "priced at this point, before these allocations; already allocated (weights, the experts' arena, a pinned "
-            "n-gram table) is in the read figures, not here; not priced anywhere: the prompt path's --prefill chunk "
-            "buffers, a self-sized conversation cache, prompt checkpoints beyond --conversation-cache-mib, the serve "
-            "process itself";
+            "priced at this point, before these allocations; already allocated (weights, the experts' host arena, a "
+            "pinned n-gram table) is in the read figures, not here; not priced by any ask: the experts' VRAM cache "
+            "slots (expert_cache.cpp:662, sized after this ask), the drafter's weights and buffers (mtp.cpp; its K/V "
+            "state is a line above), the prompt path's chunk buffers (prefill.cpp), the prompt-lookup scratch and the "
+            "logits row (generate.cpp), a self-sized conversation cache, prompt checkpoints beyond "
+            "--conversation-cache-mib, the serve process itself";
         std::fprintf(stderr, "%s", render(plan, facts, point).c_str());
         if (adm == Mode::Strict && !plan.admit) {
             std::fprintf(stderr, "strata generate: refusing to start at %s with --batch %d at --max-context %lld: the "

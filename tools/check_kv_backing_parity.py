@@ -15,6 +15,11 @@ Three things are held to their promises:
      the allocating (session_bytes is the cudaMalloc a few lines later asks for; qsa_kv_host_bytes is what one
      conversation's pinned copies took; qsa_state_bytes is the drafter's), it is printed before any batch slot is
      carved, strict mode returns instead of reducing --batch, and the old recommendation may not cut in strict mode.
+  4. What the ledger does NOT price is named - in the ask's own note and in docs/ORIN_SHARED_RAM.md, with the line
+     that does the allocating (the experts' VRAM cache at expert_cache.cpp:662, the drafter's weights in mtp.cpp, the
+     prompt path's buffers in prefill.cpp).  "Strict admission protects the start" is only true with its blind spots
+     stated, and the exact K/V figures (2.578125 GiB a 262,144-cell INT8 session) are asserted too, because a
+     factor-of-1024 slip in a documented budget is the kind of number a person then trusts.
 
 It also COMPILES AND RUNS the two pure tests (src/core/kv_backing_test.cpp, src/core/mem_admission_test.cpp), so a
 changed formula is caught here and not only in review.  --quick skips that half (used by the negative guard for
@@ -218,6 +223,40 @@ def main():
         fail("src/program/generate.cpp: the experts' arena expression changed (it appears in the #if and the #else, twice)")
     if gen.count("uint64_t later = 0;") != 1:
         fail("src/program/generate.cpp: the arena figure is computed in more than one place again")
+
+    # ---- 4b. what this ledger does not price is named, in the engine's own output and in the docs ----
+    # A ledger that prices part of a start and is silent about the rest gets read as covering the start.  The ask names
+    # its blind spots, and the documentation names the same ones with the line that does the allocating; if either
+    # stops saying so, the claim "strict admission protects the start" is stronger than the code.
+    need("src/program/generate.cpp", "not priced by any ask",
+         "the ask says out loud that some of the start is outside it")
+    gen_note = strip_comments(gen)   # the note must be in the printed string, not only in a comment explaining it
+    for site in ("expert_cache.cpp:662", "mtp.cpp", "prefill.cpp", "serve process itself"):
+        if site not in gen_note:
+            fail(f"src/program/generate.cpp: the ask's note no longer names {site} as something this ledger does not price")
+    if gen.count("not priced by any ask") != 1:
+        fail(f"src/program/generate.cpp: 'not priced by any ask' appears {gen.count('not priced by any ask')} times, "
+             "expected 1 (both asks print the same note, from one place)")
+    doc_path = os.path.join(os.path.dirname(ENGINE), "docs", "ORIN_SHARED_RAM.md")
+    if not os.path.isfile(doc_path):
+        fail(f"{doc_path}: the documentation this guard reads is not there")
+        doc = ""
+    else:
+        with open(doc_path, "r", encoding="utf-8") as f:
+            doc = f.read()
+    for site in ("expert_cache.cpp:662", "mtp.cpp", "prefill.cpp"):
+        if site not in doc:
+            fail(f"docs/ORIN_SHARED_RAM.md: the audit no longer names {site} among the allocations the ledger leaves out")
+    for figure in ("2.578125 GiB", "5.15625 GiB", "10,560 B a token"):
+        if figure not in doc:
+            fail(f"docs/ORIN_SHARED_RAM.md no longer states {figure}")
+    if "2.64 GiB" in doc:
+        fail("docs/ORIN_SHARED_RAM.md says 2.64 GiB again: 2,640 MiB is 2.578125 GiB, and the factor-of-1024 slip is "
+             "what this guard exists to keep out")
+    ut = strip_comments(rd("src/core/uma_cache_test.cpp"))   # asserted in a CHECK, not merely mentioned in a comment
+    for figure in ("2.578125", "5.15625"):
+        if figure not in ut:
+            fail(f"src/core/uma_cache_test.cpp no longer asserts the exact figure {figure} the documentation quotes")
 
     # ---- 5. the build registers them ------------------------------------------
     cm = rd("CMakeLists.txt")
