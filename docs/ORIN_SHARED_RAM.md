@@ -254,25 +254,36 @@ itself.
 **What the ledger does not price, listed by where it happens.** A ledger that prices some of a start and is silent
 about the rest is read as covering the start. It does not, and this is the audit of what is left out, with the line
 that does the allocating. The ledger's own note prints these names at every ask, so they are in the engine's output
-and not only in this document.
+and not only in this document. The `file:line` references are where each allocation was when this audit was written
+(2026-12-13); lines move as a file is edited, so each row also names the call, and what is checked by a guard is the
+name in the note the engine prints.
 
 | what | where it takes memory | is it priced |
 |---|---|---|
-| the model's weights, the experts' host arena, the n-gram table when the residency policy pinned it | before the first ask | not a line, and it does not need to be: they are inside the `cudaMemGetInfo` and `MemAvailable` figures the decision reads, so the ask neither protects nor re-charges them |
+| the model's weights, the n-gram table when `--ple-lock` pins it | before the first ask | not a line, and it does not need to be: they are inside the `cudaMemGetInfo` and `MemAvailable` figures the decision reads, so the ask neither protects nor re-charges them |
+| the experts' **host** bytes (every expert's blob, summed) | depends on this start's residency policy: `--resident-cpu-experts` / `--resident-soft` build an arena (clamped by `--resident-budget-gib`) and pin them, a start without them reads the same bytes through the file cache and never holds them all at once | **charged as one host line at every ask, as a whole-expert upper bound** - and said as one. Nothing here measures what is resident in RAM at the instant of the ask, so the ask cannot know whether these bytes are already inside the read figures or still to come; where the policy pinned them earlier, the line charges them a second time, and the note prints the ask's total with and without the line rather than picking a reading |
 | the conversations' session arenas | `generate.cpp` `cudaMalloc(session_bytes(...))`, right after each ask | priced, by the same `session_bytes` the `cudaMalloc` asks for |
 | a conversation's pinned K/V copies | `qsa_kv_host_bytes()`, read after a session was initialised | priced (from `kv_backing.hpp` when nothing is pinned yet, and the line says it is an estimate) |
 | the elastic K/V: reservation, what is mapped now, growth to `--max_context` | `src/core/layer.cpp` through `kv_elastic_arrays` | priced, in three lines, growth marked as growth |
-| the experts' **VRAM** cache slots | `src/core/expert_cache.cpp:662` (`cudaMalloc` of the arena); the auto figure is sized later, at `generate.cpp:10031-10150` | **not priced** - the ask runs before the cache is sized, and `STRATA_UMA_CAP_FREE` is what limits it afterwards |
+| the experts' **VRAM** cache slots | `src/core/expert_cache.cpp:662` (`cudaMalloc` of the arena); the auto figure is sized later, in the `if (o.expert_cache < 0)` sizing branch of `generate.cpp` | **not priced** - the ask runs before the cache is sized, and `STRATA_UMA_CAP_FREE` is what limits it afterwards |
 | the drafter's weights and buffers | `src/core/mtp.cpp:350, 468, 606, 652, 687, 830` | **not priced** (its K/V state is a line, as an upper bound) |
 | the prompt path's chunk buffers | `src/prefill/prefill.cpp:1177, 1904, 2599` | **not priced** |
 | the prompt-lookup scratch, the logits row, the embedding and next-token buffers | `generate.cpp:11583-11591, 9316, 11790, 11799` | **not priced** |
-| a pinned host layer stage under `--resident-cpu-experts` | `generate.cpp:11884` (`cudaHostAlloc`) | priced as part of the experts' host arena line |
+| a pinned host layer stage under `--resident-cpu-experts` | `generate.cpp` (`cudaHostAlloc`) | priced as part of the experts' host bytes line, which is an upper bound |
 | a conversation cache that sizes itself (no `--conversation-cache-mib`), and prompt checkpoints beyond that budget | sized later | the budget is priced when given; the self-sized case and checkpoints beyond it are **not priced** |
 | the serve process (Python), and the tokenizer | `serve/` | not priced, and not this ledger's business |
 
-So: `strict` protects the sessions, the pinned copies, the elastic pools, the drafter's K/V state and the experts' host
-arena - and says out loud that the experts' VRAM cache, the drafter's own weights, the prompt path's buffers and the
-checkpoints are outside it. `STRATA_UMA_CAP_FREE` is the knob for the first of those, and it is a separate opt-in.
+So: `strict` prices the sessions, the pinned copies, the elastic pools, the drafter's K/V state and - as an upper
+bound, not a measurement - the experts' host bytes, and says out loud that the experts' VRAM cache, the drafter's own
+weights, the prompt path's buffers and the checkpoints are outside it. `STRATA_UMA_CAP_FREE` is the knob for the first
+of those, and it is a separate opt-in.
+
+The same three names must not be read as the same bytes: the experts' **VRAM** cache (`expert_cache.cpp:662`, a
+`cudaMalloc`, not priced by any ask), the experts' **host** bytes (a host line every ask does charge, as an upper
+bound), and what the residency policy already pinned (inside the read figures, charged by nothing). An earlier version
+of this document and of the ledger's note listed the host arena as both already held and unpriced, and the ask charged
+it as a line at the same time - the same bytes promised as spent and not spent. The note now says which of the three
+it is pricing, and prints the total both ways where it cannot tell.
 
 **Growth is a separate question from startup.** The growth line prices a context reaching `--max_context` from the
 cells mapped at init; it says nothing about what a long conversation does to the experts' arena or to the conversation

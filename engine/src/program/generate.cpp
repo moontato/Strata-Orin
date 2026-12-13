@@ -8397,9 +8397,12 @@ int main(int argc, char** argv) {
     // and every line says which of the two commits it prices.
     //
     // WHAT IT CANNOT PROTECT, said where a person will read it.  What is already allocated when the first ask runs -
-    // the model's weights, the experts' arena and what it pinned, the n-gram table when --ple-lock pins it - is inside
-    // the read figures, not in the ledger: cudaMemGetInfo and MemAvailable already exclude it.  What is allocated
-    // later than the last ask and is not priced here is named in the note the ledger prints.
+    // the model's weights, whatever the residency policy already pinned, the n-gram table when --ple-lock pins it - is
+    // inside the read figures, not in the ledger: cudaMemGetInfo and MemAvailable already exclude it.  What is
+    // allocated later than the last ask and is not priced here is named in the note the ledger prints.  The experts'
+    // host bytes are in neither group by themselves: whether they are pinned before an ask or held after it depends on
+    // this start's residency policy, so the asks charge the whole sum as an upper-bound line and the note says that a
+    // start which pinned them earlier has them inside the read figures as well.
     bool adm_typo = false;
     const char* adm_env = std::getenv("STRATA_MEM_ADMIT");
     const strata::core::admission::Mode adm = strata::core::admission::mode_from_env(adm_env, &adm_typo);
@@ -8414,13 +8417,14 @@ int main(int argc, char** argv) {
                              "goes ahead, and no STRATA_MEM_ADMIT is the start the last release had\n", what_happens.c_str());
         return false;
     };
-    // What the engine takes after the sessions: the experts' host arena (every expert's bytes, page cache until it is
-    // registered) and an explicit --conversation-cache-mib budget (the conversation cache fills it as conversations
-    // park).  Counted where the box holds them at all (a box too small for the arena reads it through the file cache
-    // and never pins it).  A cache --serve sizes itself (no --conversation-cache-mib) is sized later from the RAM the
-    // slots leave, so it is not counted here.  The slot recommendation and both admission asks price against this,
-    // so it is worked out once.
-    auto experts_and_cache = [&]() -> uint64_t {
+    // The experts' host bytes: every expert's blob, summed.  Whether this engine ever holds them depends on the
+    // residency policy - --resident-cpu-experts / --resident-soft (with --resident-budget-gib clamping the arena)
+    // builds an arena and pins them, and a start without them reads the same bytes through the file cache without
+    // ever holding them all at once.  The ask cannot read which of those a running process is doing at this instant
+    // (nothing here measures what is resident), so the figure it charges is the whole sum: an UPPER BOUND, not a
+    // measurement, and named as one in the note below.  Split into two so the note can show the ledger with and
+    // without this line.
+    auto experts_host_bytes = [&]() -> uint64_t {
         const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
         uint64_t later = 0;
 #if defined(STRATA_HAVE_Q4S)
@@ -8434,6 +8438,13 @@ int main(int argc, char** argv) {
         for (int64_t l = 0; l < g.n_layers; ++l)
             later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
 #endif
+        return later;
+    };
+    // ... plus an explicit --conversation-cache-mib budget (the conversation cache fills it as conversations park).
+    // A cache --serve sizes itself (no --conversation-cache-mib) is sized later from the RAM the slots leave, so it is
+    // not counted here.  The slot recommendation and both admission asks price against this, so it is worked out once.
+    auto experts_and_cache = [&]() -> uint64_t {
+        uint64_t later = experts_host_bytes();
         if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
         return later;
     };
@@ -8499,8 +8510,9 @@ int main(int argc, char** argv) {
             add("elastic K/V: growth to --max_context", sat_mul(one_growth, (uint64_t) priced), 0, 0, true);
             conv_elastic = sat_add(one_mapped, one_growth);
         }
+        const uint64_t experts_host = experts_host_bytes();
         const uint64_t later = experts_and_cache();
-        if (later) add("experts' arena + conversation cache", 0, later, 0, false);
+        if (later) add("experts' host bytes (upper bound) + conversation cache", 0, later, 0, false);
         if (o.spec > 0) {
             const int64_t ring = strata::core::qsa_kv_resident();
             const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring > 0 ? ring : -1);
@@ -8508,20 +8520,41 @@ int main(int argc, char** argv) {
             arena_each = sat_add(arena_each, draft);
         }
         Plan plan = evaluate(facts, lines, adm, sat_add(arena_each, sat_add(conv_host, conv_elastic)), unit);
-        // WHAT THIS ASK DOES NOT PRICE, named instead of left out.  What is already allocated when the ask runs - the
-        // weights, the experts' host arena, the n-gram table when the residency policy pinned it - is inside the read
-        // figures (cudaMemGetInfo and MemAvailable already exclude them), so the ask cannot be read as protecting them:
-        // it prices what it runs before.  What is allocated later and is not in the lines above is named here, with
-        // where it happens, because a ledger whose blind spots are unstated is the kind of pass nobody should trust.
-        // The experts' VRAM cache is the biggest of them on a shared-RAM board: its size is worked out after this ask
-        // (src/core/expert_cache.cpp:662 takes the cudaMalloc; the auto figure is sized at generate.cpp:10031-10150).
-        plan.note = (plan.note.empty() ? "" : plan.note + "  ") +
-            "priced at this point, before these allocations; already allocated (weights, the experts' host arena, a "
-            "pinned n-gram table) is in the read figures, not here; not priced by any ask: the experts' VRAM cache "
-            "slots (expert_cache.cpp:662, sized after this ask), the drafter's weights and buffers (mtp.cpp; its K/V "
-            "state is a line above), the prompt path's chunk buffers (prefill.cpp), the prompt-lookup scratch and the "
-            "logits row (generate.cpp), a self-sized conversation cache, prompt checkpoints beyond "
-            "--conversation-cache-mib, the serve process itself";
+        // WHAT THIS ASK DOES NOT PRICE, and what it prices twice, named instead of left out.  What is allocated before
+        // the ask runs - the weights, an n-gram table the residency policy pinned earlier - is inside the read figures
+        // (cudaMemGetInfo and MemAvailable already exclude them), so the ask cannot be read as protecting them: it
+        // prices what it runs before.  What is allocated later and is not in the lines above is named with where it
+        // happens, because a ledger whose blind spots are unstated is the kind of pass nobody should trust.  The
+        // experts' VRAM cache is the biggest of them on a shared-RAM board: its size is worked out after this ask
+        // (src/core/expert_cache.cpp:662 takes the cudaMalloc; the auto figure is sized in the cache-sizing block of
+        // this file).  The experts' HOST bytes are deliberately not in that list: this ask charges them as a line
+        // above, as a whole-expert upper bound, so calling them "already in the read figures" at the same time would
+        // promise the same bytes are both spent and not spent - and any part of them the residency policy pinned
+        // before this ask is in the read figures too, which is the same charge counted a second time.  The ask does
+        // not measure what is resident, so it prints both readings of its own total instead of picking one.
+        {
+            std::string both;
+            if (experts_host) {
+                both = "the experts' host bytes are charged as a line above (" + std::to_string(experts_host >> 20) +
+                       " MiB, a whole-expert upper bound: this ask does not measure what is resident in RAM, so a start "
+                       "whose residency policy pinned them before this ask has them inside the read figures as well, "
+                       "and this line then charges them twice)";
+                if (plan.charge >= experts_host)
+                    both += "; this ask's total is " + std::to_string(plan.charge >> 20) + " MiB with that line and "
+                            + std::to_string((plan.charge - experts_host) >> 20) + " MiB without it";
+            } else {
+                both = "no experts' host bytes are charged at this point: no expert layout was read, so their sum is "
+                       "unknown here - what the cache allocates later is named below, and nothing claims they are "
+                       "already held";
+            }
+            plan.note = (plan.note.empty() ? "" : plan.note + "  ") + both + "  " +
+                "priced at this point, before these allocations; already allocated before any ask (the weights, a "
+                "pinned n-gram table) is in the read figures, not here; not priced by any ask: the experts' VRAM cache "
+                "slots (expert_cache.cpp:662, sized after this ask), the drafter's weights and buffers (mtp.cpp; its "
+                "K/V state is a line above), the prompt path's chunk buffers (prefill.cpp), the prompt-lookup scratch "
+                "and the logits row (generate.cpp), a self-sized conversation cache, prompt checkpoints beyond "
+                "--conversation-cache-mib, the serve process itself";
+        }
         std::fprintf(stderr, "%s", render(plan, facts, point).c_str());
         if (adm == Mode::Strict && !plan.admit) {
             std::fprintf(stderr, "strata generate: refusing to start at %s with --batch %d at --max-context %lld: the "
@@ -8870,7 +8903,7 @@ int main(int argc, char** argv) {
             const uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();
             strata::core::detail::HostMemory hm;
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
-                const uint64_t later = experts_and_cache();   // the arena holds every expert once, at that layer's size
+                const uint64_t later = experts_and_cache();   // every expert's blob summed, once each: an upper bound, see the note the asks print
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
                 const uint64_t avail = (uint64_t) hm.available;
                 const uint64_t reserve = avail >= later + base ? later + base : base;
@@ -8882,8 +8915,9 @@ int main(int argc, char** argv) {
                 const bool may_cut = reserve_asked && adm != strata::core::admission::Mode::Strict;
                 if (ram_fit < fit && may_cut) {
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: a slot's K/V takes %.2f GiB of pinned RAM, %.1f "
-                                         "GiB are available and the engine still loads %.1f GiB (the experts' arena, the "
-                                         "conversation cache's --conversation-cache-mib): %d slot%s keep%s %.0f GiB free "
+                                         "GiB are available and the engine still loads up to %.1f GiB (every expert's blob summed - what this start actually "
+                                         "pins depends on its residency policy; plus the "
+                                         "--conversation-cache-mib): %d slot%s keep%s %.0f GiB free "
                                          "(a smaller --max-context makes a slot smaller; STRATA_SLOT_RAM_RESERVE_GIB sets "
                                          "what stays free)\n",
                                  o.batch, (double) slot_host / 1073741824.0, (double) avail / 1073741824.0, later_gib,
@@ -8892,8 +8926,9 @@ int main(int argc, char** argv) {
                 } else if (ram_fit < fit) {
                     // recommend, never force: the slots are carved as asked and the person is told what that may cost
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: a slot's K/V takes %.2f GiB of pinned RAM, %.1f "
-                                         "GiB are available and the engine still loads %.1f GiB (the experts' arena, the "
-                                         "conversation cache's --conversation-cache-mib): only %d slot%s would keep %.0f GiB "
+                                         "GiB are available and the engine still loads up to %.1f GiB (every expert's blob summed - what this start actually "
+                                         "pins depends on its residency policy; plus the "
+                                         "--conversation-cache-mib): only %d slot%s would keep %.0f GiB "
                                          "free, and the system may end the engine when memory runs out.  All %d are carved as "
                                          "asked; a smaller --max-context makes a slot smaller, and "
                                          "STRATA_SLOT_RAM_RESERVE_GIB=<GiB> carves only the slots that leave that much free\n",
@@ -8907,9 +8942,11 @@ int main(int argc, char** argv) {
             }
         }
         // The second ask: the batch slots about to be carved.  The figures are re-read here, so what this ledger
-        // charges against is what the allocations above left - the model, the experts' arena, the solo session and its
-        // pinned K/V copy are in the read figures, not in these lines.  `qsa_kv_host_bytes()` is the solo conversation's
-        // pinned K/V as the engine actually allocated it: a slot needs the same.
+        // charges against is what the allocations above left - the model, the solo session and its pinned K/V copy are
+        // in the read figures, not in these lines; what the residency policy pinned of the experts is in them too, and
+        // the experts' host line below is the whole sum regardless, which is why the note prints the total with and
+        // without it.  `qsa_kv_host_bytes()` is the solo conversation's pinned K/V as the engine actually allocated it:
+        // a slot needs the same.
         if (!ask_admission(fit, (uint64_t) strata::core::qsa_kv_host_bytes(), "before the batch slots", "batch slot"))
             return 1;
         uint64_t bytes0 = 0;

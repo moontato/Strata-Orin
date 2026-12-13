@@ -234,6 +234,30 @@ def main():
     for site in ("expert_cache.cpp:662", "mtp.cpp", "prefill.cpp", "serve process itself"):
         if site not in gen_note:
             fail(f"src/program/generate.cpp: the ask's note no longer names {site} as something this ledger does not price")
+    # The same bytes must not be promised twice.  The ask charges the experts' host bytes as a line; if the note also
+    # lists them among what is "already allocated ... in the read figures", the ledger says the same bytes are spent
+    # and not spent, which is what an earlier version of this code did.
+    if "the experts' host bytes (upper bound) + conversation cache" not in gen_note and \
+            "experts' host bytes (upper bound)" not in gen_note:
+        fail("src/program/generate.cpp: the ask no longer names the experts' host line as an upper bound: a whole-expert "
+             "sum charged as a measurement is a claim about what is resident that nothing here measures")
+    if "with that line and" not in gen_note:
+        fail("src/program/generate.cpp: the ask no longer prints its total with and without the experts' host line: it "
+             "cannot tell which reading is true, so printing one is a claim it cannot make")
+    note_at = gen_note.find("the experts' host bytes are charged as a line above")
+    if note_at < 0:
+        note_at = gen_note.find("no experts' host bytes are charged at this point")
+    if note_at < 0:
+        fail("src/program/generate.cpp: the ask's note no longer says what it does with the experts' host bytes")
+    else:
+        note_end = gen_note.find("the serve process itself", note_at)
+        region = gen_note[note_at:note_end if note_end > note_at else note_at + 1600]
+        if "host arena" in region:
+            fail("src/program/generate.cpp: the note lists the experts' host bytes as an arena already inside the read "
+                 "figures while the same ask charges them as a line - the same bytes called spent and not spent")
+        if "experts' host bytes" not in region:
+            fail("src/program/generate.cpp: the note no longer says which of the three the ask is pricing: the experts' "
+                 "VRAM cache, the experts' host bytes, or what the residency policy already pinned")
     if gen.count("not priced by any ask") != 1:
         fail(f"src/program/generate.cpp: 'not priced by any ask' appears {gen.count('not priced by any ask')} times, "
              "expected 1 (both asks print the same note, from one place)")

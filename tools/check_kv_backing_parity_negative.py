@@ -79,15 +79,27 @@ MUTATIONS = [
     ("an unanswered integrated question answering itself as 'two pools'", "include/strata/core/mem_admission.hpp",
      "if (mode == Mode::Strict) p.admit = false;", "if (false) p.admit = false;",
      "the 'nobody answered the pool question' state", "quick"),
-    ("the arena and cache figure computed in two places again", "src/program/generate.cpp",
-     "const uint64_t later = experts_and_cache();   // the arena holds every expert once, at that layer's size",
-     """const uint64_t later = [&]() -> uint64_t {
-                const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
-                uint64_t later = 0;
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
-                return later;
-            }();""", "computed in more than one place", "quick"),
+    ("the experts' host sum computed in two places again", "src/program/generate.cpp",
+     "        const uint64_t experts_host = experts_host_bytes();",
+     """        const uint64_t experts_host = [&]() -> uint64_t {
+            const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
+            uint64_t s = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                s += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+            return s;
+        }();""", "the experts' arena expression changed", "quick"),
+    ("the note calling the experts' host bytes already held while the ask charges them as a line", "src/program/generate.cpp",
+     "\"pinned n-gram table) is in the read figures, not here; not priced by any ask: the experts' VRAM cache \"",
+     "\"pinned n-gram table, the experts' host arena) is in the read figures, not here; not priced by any ask: the experts' VRAM cache \"",
+     "the same bytes called spent and not spent", "quick"),
+    ("the ask printing one total instead of both readings of the experts' host line", "src/program/generate.cpp",
+     "both += \"; this ask's total is \" + std::to_string(plan.charge >> 20) + \" MiB with that line and \"",
+     "both += \"; this ask's total is \" + std::to_string(plan.charge >> 20) + \" MiB \"",
+     "prints its total with and without", "quick"),
+    ("the whole-expert sum named as if it were what the engine holds", "src/program/generate.cpp",
+     "if (later) add(\"experts' host bytes (upper bound) + conversation cache\", 0, later, 0, false);",
+     "if (later) add(\"experts' host arena\", 0, later, 0, false);",
+     "as an upper bound", "quick"),
     ("the ask's note stopped naming the experts' VRAM cache as something it does not price", "src/program/generate.cpp",
      "slots (expert_cache.cpp:662, sized after this ask)", "slots (sized after this ask)",
      "expert_cache.cpp:662", "quick"),

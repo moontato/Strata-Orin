@@ -38,6 +38,7 @@ AND batch slots would test a state the engine cannot be in.
 Exit 0 when every case behaves as stated.  No GPU, no CUDA, no model, no download.
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -279,6 +280,11 @@ def main():
         (14, "strict, cudaMemGetInfo did not answer", dict(CASE_FIGURES_MISSING=1),
          dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"}, must=["are not available", "cudaMemGetInfo did not answer",
                                                                 "refusing to start"], must_not=["AFTER-ADMISSION"])),
+        (15, "a pack whose expert layout was never read (nothing to charge)",
+         dict(CASE_EXPERTS=0, CASE_ELASTIC="false", CASE_DEVICE_FREE=40 * GiB, CASE_RAM_AVAILABLE=45 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "advisory"},
+              must=["not priced by any ask: the experts' VRAM cache slots (expert_cache.cpp:662", "AFTER-ADMISSION"],
+              must_not=["the experts' host bytes are charged as a line above", "with that line and"])),
         (13, "a typo in STRATA_MEM_ADMIT", dict(),
          dict(exit=0, env={"STRATA_MEM_ADMIT": "stricty"}, must=["STRATA_MEM_ADMIT='stricty' is neither",
                                                                  "AFTER-ADMISSION"],
@@ -339,6 +345,32 @@ def main():
                 if m in out:
                     ok = False
                     print(f"FAIL [{name}] case {num}: {m!r} appeared when it must not")
+            # The diagnostic every ledger that charges the experts' host bytes must carry: the ask adds them as a line
+            # (a whole-expert upper bound) and must not, in the same breath, list them among what is already inside the
+            # read figures; and because the ask cannot know what is resident in RAM, it must print its total both ways.
+            if defs["CASE_EXPERTS"] and not defs["CASE_FIGURES_MISSING"] and "memory admission (" in out:
+                for m in ("the experts' host bytes are charged as a line above",
+                          "with that line and",
+                          "already allocated before any ask (the weights, a pinned n-gram table)",
+                          "not priced by any ask: the experts' VRAM cache slots (expert_cache.cpp:662"):
+                    if m not in out:
+                        ok = False
+                        print(f"FAIL [{name}] case {num}: {m!r} is missing from the note the ledger printed")
+                if "already allocated (weights, the experts' host arena" in out:
+                    ok = False
+                    print(f"FAIL [{name}] case {num}: the note calls the same bytes already held and charges them again")
+                both = re.search(r"this ask's total is (\d+) MiB with that line and (\d+) MiB without it", out)
+                if not both:
+                    ok = False
+                    print(f"FAIL [{name}] case {num}: the ledger printed one total; it cannot tell which reading of the "
+                          f"experts' host bytes is true, so one total is a claim it cannot make")
+                else:
+                    with_l, without_l = int(both.group(1)), int(both.group(2))
+                    want = defs["CASE_EXPERTS"] >> 20
+                    if with_l - without_l != want:
+                        ok = False
+                        print(f"FAIL [{name}] case {num}: the two readings differ by {with_l - without_l} MiB, not by the "
+                              f"{want} MiB charged as the experts' host bytes")
             if not ok:
                 problems += 1
                 print(f"---- case {num} ({name}) output ----\n{out[:3000]}")
