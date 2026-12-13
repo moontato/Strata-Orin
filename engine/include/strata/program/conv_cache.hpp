@@ -134,4 +134,44 @@ inline size_t spread_victim(const int64_t* lens, const uint64_t* stamps, size_t 
     return eviction_victim(stamps, n, cap, tail, pinned);
 }
 
+/// --checkpoint-policy adaptive: of the items that may leave, drop the one FURTHEST from every position this
+/// conversation has already had to replay from (`targets`, `n_targets` - see include/strata/core/checkpoint_policy.hpp):
+/// a checkpoint at or near a point where reuse stopped is the one that saves the next rewrite from reading that much
+/// again, and a least-recently-used rule drops exactly that one first, because it is the oldest.
+///
+/// The exemptions are upstream's and are not changed by this policy: never the root (index 0), never a pinned shared
+/// prefix, the tail item first, never the item just saved.  Ties break on least-recent use, which is upstream's rule.
+/// With no target learned - the first request of a conversation, or a conversation that never had to replay - this is
+/// `eviction_victim` item for item: an unused policy changes nothing about a chain.
+///
+/// It chooses among the items the other policies would also have had: it cannot make a checkpoint exist.
+inline size_t adaptive_victim(const int64_t* lens, const uint64_t* stamps, size_t n, int64_t cap, const bool* tail,
+                              const bool* pinned, const int64_t* targets, size_t n_targets) {
+    if (targets == nullptr || n_targets == 0)
+        return eviction_victim(stamps, n, cap, tail, pinned);
+    if (cap < 2 || n < 2) return 0;                 // no room for root and leaf: the oldest leaves, as above
+    size_t newest = 0;
+    for (size_t i = 1; i < n; ++i)
+        if (stamps[i] > stamps[newest]) newest = i;
+    if (tail != nullptr)
+        for (size_t i = 1; i < n; ++i)
+            if (tail[i] && !(pinned && pinned[i]) && i != newest) return i;
+    auto nearest = [&](size_t i) {                  // tokens to the closest learned position
+        size_t best = (size_t) -1;
+        for (size_t t = 0; t < n_targets; ++t) {
+            const int64_t d = targets[t] > lens[i] ? targets[t] - lens[i] : lens[i] - targets[t];
+            const size_t u = (size_t) (uint64_t) d;
+            if (u < best) best = u;
+        }
+        return best;
+    };
+    size_t v = n;
+    for (size_t i = 1; i < n; ++i) {
+        if ((pinned && pinned[i]) || i == newest) continue;
+        if (v == n || nearest(i) > nearest(v) || (nearest(i) == nearest(v) && stamps[i] < stamps[v])) v = i;
+    }
+    if (v != n) return v;
+    return eviction_victim(stamps, n, cap, tail, pinned);   // everything else is pinned or new: upstream's backstop
+}
+
 }  // namespace strata::program::conv_cache

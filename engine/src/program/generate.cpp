@@ -138,6 +138,7 @@
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/core/checkpoint_policy.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -1163,6 +1164,10 @@ struct Options {
     int64_t prompt_cache_every = 16384;
     bool prompt_cache_tail = false;   // optional extra checkpoint at an existing near-tail chunk boundary
     bool prompt_cache_spread = false;   ///< --prompt-cache-spread: keep checkpoints spread back from the end, not the latest
+    /// --checkpoint-policy adaptive (default fixed): when a conversation's checkpoints are over their budget, drop the
+    /// one furthest from a position this conversation has already had to replay from, instead of the least recently used
+    /// one.  It decides which checkpoint leaves; it never takes one the other policies would not have taken.
+    bool checkpoint_policy_adaptive = false;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -1389,6 +1394,13 @@ void usage() {
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
                  "  --prompt-cache-tail  --serve, single GPU: one extra checkpoint near the prompt's end, at an existing\n"
                  "                       chunk boundary (default off; requires --prompt-cache and --prompt-cache-every > 0)\n"
+                 "  --checkpoint-policy fixed|adaptive  --serve: which checkpoint leaves when a conversation's chain is\n"
+                 "                       over its --prompt-cache budget.  fixed (the default) is the most-recently-used rule\n"
+                 "                       (or --prompt-cache-spread with that flag); adaptive keeps a checkpoint at or near\n"
+                 "                       each position this conversation has already had to replay from (up to 2, at least\n"
+                 "                       --prompt-cache-root tokens deep) and drops the one furthest from them.  It never\n"
+                 "                       takes a checkpoint the other rules would not have taken; STRATA_CHECKPOINT_POLICY\n"
+                 "                       does the same.\n"
                  "  --prompt-cache-spread  --serve: keep the checkpoints spread back from the conversation's end (dense\n"
                  "                       near it, thinner further back) instead of the most recently used: a client that\n"
                  "                       rewrites its history N tokens back reads about N again, not the whole conversation\n"
@@ -4336,6 +4348,16 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
+        else if (a == "--checkpoint-policy") {
+            const std::string v = next("--checkpoint-policy");
+            bool typo = false;
+            o.checkpoint_policy_adaptive =
+                strata::core::checkpoint_policy::from_env(v.c_str(), &typo) == strata::core::checkpoint_policy::Policy::Adaptive;
+            if (typo)
+                std::fprintf(stderr, "strata generate: --checkpoint-policy '%s' is neither 'fixed' nor 'adaptive': "
+                                     "the checkpoint retention stays fixed, which is what the last release did\n",
+                             v.c_str());
+        }
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
@@ -16062,6 +16084,24 @@ int main(int argc, char** argv) {
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
+        // --checkpoint-policy adaptive (or STRATA_CHECKPOINT_POLICY=adaptive): which checkpoint leaves when a
+        // conversation's chain is over its --prompt-cache budget.  Off unless asked, and off it is the plain rule.
+        static const char* kCkptPolicyEnv = std::getenv("STRATA_CHECKPOINT_POLICY");
+        bool ckpt_adaptive = o.checkpoint_policy_adaptive;
+        if (!ckpt_adaptive && kCkptPolicyEnv != nullptr && kCkptPolicyEnv[0] != '\0') {
+            bool ckpt_typo = false;
+            ckpt_adaptive = strata::core::checkpoint_policy::from_env(kCkptPolicyEnv, &ckpt_typo) ==
+                            strata::core::checkpoint_policy::Policy::Adaptive;
+            if (ckpt_typo)
+                std::fprintf(stderr, "strata serve: STRATA_CHECKPOINT_POLICY='%s' is neither 'fixed' nor 'adaptive': "
+                                     "the checkpoint retention stays fixed\n", kCkptPolicyEnv);
+        }
+        strata::core::checkpoint_policy::Learned ckpt_learn;   // where this conversation had to replay from
+        if (ckpt_adaptive)
+            std::fprintf(stderr, "strata serve: --checkpoint-policy adaptive: nothing is learned yet, so the retention is "
+                                 "the plain most-recently-used rule until a request has to replay; the policy chooses only "
+                                 "which checkpoint leaves, and no measurement of it exists for this build or this board "
+                                 "(docs/CHECKPOINT_RETENTION.md)\n");
         bool pp_tail_saved = false;
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
         // mid-read reports as read, instead of the whole prompt
@@ -16273,6 +16313,10 @@ int main(int argc, char** argv) {
                 const size_t victim = o.prompt_cache_spread
                     ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
+                    : (ckpt_adaptive && !ckpt_learn.empty())
+                    ? strata::program::conv_cache::adaptive_victim(
+                          lens.data(), stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), pin_flags.get(),
+                          ckpt_learn.targets.data(), ckpt_learn.targets.size())
                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
                                                                    tail_flags.get(), pin_flags.get());
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
@@ -22483,6 +22527,29 @@ int main(int argc, char** argv) {
                 }
             }
             conversations.limit_reuse(read_from);
+            // The one fact this policy learns, from figures this request already knows: it resumed at `resume` while the
+            // chain held checkpoints deeper than that (they do not cover this prompt's prefix) and must read at least one
+            // checkpoint spacing on top of it.  `resume` is then a position worth keeping a checkpoint near: the next
+            // request whose history diverges around here replays from here too, and a plain least-recently-used rule
+            // drops that checkpoint first because it is the oldest.  Nothing here claims the replay was avoidable.
+            if (ckpt_adaptive && o.prompt_cache_every > 0 && o.prompt_cache > 1) {
+                int64_t deepest = 0;
+                for (const ConvCheckpoint& k : checks)
+                    if ((int64_t) k.ids.size() > deepest) deepest = (int64_t) k.ids.size();
+                if (deepest > resume && n - resume >= o.prompt_cache_every) {
+                    const int64_t before = (int64_t) ckpt_learn.targets.size();
+                    ckpt_learn.observe(resume, o.prompt_cache_root);
+                    if ((int64_t) ckpt_learn.targets.size() != before) {
+                        std::fprintf(stderr, "strata serve: checkpoint policy adaptive: reuse stopped at %lld tokens "
+                                             "while this conversation's chain held checkpoints deeper than that (%lld), and "
+                                             "this request reads %lld: keeping a checkpoint near %lld is what a later "
+                                             "request diverging here reuses (targets now %lld, %lld ignored as too shallow "
+                                             "for a slot)\n",
+                                     (long long) resume, (long long) deepest, (long long) (n - resume), (long long) resume,
+                                     (long long) ckpt_learn.targets.size(), (long long) ckpt_learn.ignored_shallow);
+                    }
+                }
+            }
             pp_total = n;
             pp_from = read_from;
             pp_reached = read_from;

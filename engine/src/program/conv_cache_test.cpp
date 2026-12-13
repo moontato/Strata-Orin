@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <vector>
 
+using strata::program::conv_cache::adaptive_victim;
 using strata::program::conv_cache::eviction_victim;
 using strata::program::conv_cache::restore_fits;
 using strata::program::conv_cache::rewind_keep;
@@ -133,6 +134,43 @@ int main() {
         const std::vector<uint64_t> s4 = {1, 9, 3, 5};
         check(eviction_victim(s4.data(), s4.size(), 4, nullptr, all) == 2, "everything pinned: the oldest pin leaves, never the root");
         check(eviction_victim(s4.data(), s4.size(), 1, nullptr, all) == 0, "a one-slot budget keeps no pin: the oldest leaves");
+    }
+    {   // --checkpoint-policy adaptive: keep what is near a position a request had to replay from, drop what is furthest
+        // The same chain, the same stamps: only the rule differs.
+        const std::vector<int64_t> len = {1000, 8000, 16000, 24000, 32000, 40000};   // root, then five deeper points
+        const std::vector<uint64_t> st = {1, 9, 5, 4, 3, 2};                        // newest: index 1; oldest: index 5
+        const std::vector<int64_t> tgt = {8000, 40000};                             // two replayed-from positions
+        check(eviction_victim(st.data(), st.size(), 5, nullptr, nullptr) == 5,
+              "the plain rule: the least recently used leaves (the checkpoint at 40,000, which is one of the learned ones)");
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, nullptr, tgt.data(), tgt.size()) == 3,
+              "adaptive: the checkpoint furthest from both learned positions leaves instead");
+        const int64_t one[1] = {40000};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, nullptr, one, 1) == 2,
+              "one target (40,000): the deepest stays, the furthest (16,000) leaves");
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, nullptr, nullptr, 0) ==
+                  eviction_victim(st.data(), st.size(), 5, nullptr, nullptr),
+              "nothing learned: adaptive is the plain rule, item for item");
+        const bool pin5[6] = {false, false, false, false, false, true};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, pin5, tgt.data(), tgt.size()) == 3,
+              "a learned position that is pinned is not the victim either: the same item leaves");
+        const bool pin3[6] = {false, false, false, true, false, false};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, pin3, tgt.data(), tgt.size()) == 4,
+              "the furthest one is pinned: the next furthest leaves, equally distant ones break on least recent use");
+        const bool tail2[6] = {false, false, true, false, false, false};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, tail2, nullptr, tgt.data(), tgt.size()) == 2,
+              "the tail checkpoint leaves first under this policy too");
+        const bool tail_newest[6] = {false, true, false, false, false, false};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, tail_newest, nullptr, tgt.data(), tgt.size()) == 3,
+              "the item just saved is not the victim even when it is flagged a tail");
+        const bool all[6] = {false, true, true, true, true, true};
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, all, tgt.data(), tgt.size()) ==
+                  eviction_victim(st.data(), st.size(), 5, nullptr, all),
+              "everything but the root pinned: upstream's backstop, unchanged");
+        check(adaptive_victim(len.data(), st.data(), len.size(), 1, nullptr, nullptr, tgt.data(), tgt.size()) == 0,
+              "a one-slot budget: the oldest leaves, whatever the policy");
+        check(adaptive_victim(len.data(), st.data(), st.size(), 5, nullptr, nullptr, len.data(), len.size()) ==
+              eviction_victim(st.data(), st.size(), 5, nullptr, nullptr),
+              "every item sits on a target: equally near, so the plain rule decides");
     }
     {   // #2409: a restore is refused only for a card that must create its copy stream and has no room for it
         constexpr uint64_t need = strata::program::conv_cache::kRestoreFirstUseMib << 20;
