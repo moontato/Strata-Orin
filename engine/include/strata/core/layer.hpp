@@ -278,8 +278,8 @@ struct QsaState {
     ///
     /// Pinned as well as fixed, because a pageable source would make `cudaMemcpyAsync` a synchronous staged
     /// copy and give back the overlap the doorbell protocol exists for.
-    int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
-    int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+    int32_t* host_step = nullptr;    ///< non-owning (kStepCount + 1,) pinned; final element is attention status
+    int32_t* host_pos = nullptr;     ///< non-owning (n_head,) pinned; owners are held separately
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every

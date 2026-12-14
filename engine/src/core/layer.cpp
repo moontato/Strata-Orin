@@ -3,6 +3,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/streaming_host_allocation.hpp"
+#include "strata/core/qsa_host_staging.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -587,6 +588,23 @@ namespace {
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 
+struct QsaStagingOps {
+    static void* allocate(size_t n) {
+        void* p = nullptr;
+        return strata::core::host_alloc_guarded(&p, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess ? p : nullptr;
+    }
+    static void release(void* p) noexcept { strata::core::host_free_guarded(p); }
+    static bool alias(int32_t* p, int32_t*& d) {
+        return cudaHostGetDevicePointer((void**) &d, p, 0) == cudaSuccess;
+    }
+};
+// Retain successful staging allocations for the same process lifetime as the
+// old raw allocations. A QsaState only holds non-owning execution pointers.
+std::vector<strata::core::QsaPinnedStaging>& qsa_staging_owners() {
+    static auto* owners = new std::vector<strata::core::QsaPinnedStaging>();
+    return *owners;
+}
+
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
 // the expert arena registers tens of GiB the same way (pinned.cu). So under WSL2, detected as generate.cpp's
@@ -983,12 +1001,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
-    }
+    auto staging = strata::core::QsaPinnedStaging::allocate<QsaStagingOps>(
+        strata::kernels::qsa_step_bytes() + sizeof(int32_t), (size_t) s.n_head * 4);
+    if (!staging) return 0;   // a partial pair is unwound before any view is published
+    int32_t* const host_step = staging.step.get();
+    int32_t* const host_pos = staging.pos.get();
+    qsa_staging_owners().push_back(std::move(staging));
+    st.host_step = host_step;
+    st.host_pos = host_pos;
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
@@ -1271,8 +1291,7 @@ if (!images_fused) {
 {        qsa_step_fill(st.host_step, pos, s);        for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) (pos_base + pos);
         int32_t* m_step = nullptr;
         int32_t* m_pos = nullptr;
-        if (g_publish_kernel && cudaHostGetDevicePointer((void**) &m_step, st.host_step, 0) == cudaSuccess &&
-            cudaHostGetDevicePointer((void**) &m_pos, st.host_pos, 0) == cudaSuccess) {
+        if (g_publish_kernel && strata::core::qsa_staging_aliases<QsaStagingOps>(st.host_step, st.host_pos, m_step, m_pos)) {
             strata::kernels::copy_i32_from_mapped(st.step, m_step, strata::kernels::kStepCount, stream);
             strata::kernels::copy_i32_from_mapped(st.pos_dev, m_pos, g.n_head, stream);
         } else
