@@ -241,8 +241,9 @@ struct QsaState {
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
     strata::kernels::KvHostPools host;
-    // The device aliases in `host` are not necessarily CPU addresses.  These
-    // bounds identify the allocation from which those aliases were carved.
+    // Non-owning views: the streaming-host owner is retained separately in
+    // layer.cpp. The device aliases in `host` are not necessarily CPU addresses.
+    // These bounds identify the allocation from which those aliases were carved.
     uint8_t* host_cpu_base = nullptr;
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;

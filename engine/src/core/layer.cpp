@@ -2,6 +2,7 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/streaming_host_allocation.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -594,43 +595,73 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
-uint8_t* kv_host_alloc(uint64_t bytes) {
-    auto host_alloc = [](uint64_t n) -> uint8_t* {
-        uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
+struct KvHostOps {
+    static void* allocate_cuda(size_t n) {
+        void* h = nullptr;
+        if (strata::core::host_alloc_guarded(&h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
         (void) cudaGetLastError();
         return nullptr;
-    };
+    }
+    static void release_cuda(void* p, size_t) noexcept { strata::core::host_free_guarded(p); }
+    static void* map_anonymous(size_t n) {
 #ifdef _WIN32
-    return host_alloc(bytes);
+        (void) n; return nullptr;
 #else
-    static const bool register_first = [] {
-        const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
-        if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
-        return std::filesystem::exists("/dev/dxg");
-    }();
-    auto register_anon = [](uint64_t n) -> uint8_t* {
-        void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) return nullptr;
-        if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+#endif
+    }
+    static bool register_memory(void* p, size_t n) {
+#ifdef _WIN32
+        (void) p; (void) n; return false;
+#else
+        if (cudaHostRegister(p, n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
-            munmap(m, (size_t) n);
-            return nullptr;
+            return false;
         }
         static bool said = false;
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
             said = true;
         }
-        return (uint8_t*) m;
-    };
-    if (register_first) {
-        if (uint8_t* m = register_anon(bytes)) return m;
-        return host_alloc(bytes);
-    }
-    if (uint8_t* h = host_alloc(bytes)) return h;
-    return register_anon(bytes);
+        return true;
 #endif
+    }
+    static void unmap_anonymous(void* p, size_t n) noexcept {
+#ifndef _WIN32
+        (void) munmap(p, n);
+#else
+        (void) p; (void) n;
+#endif
+    }
+    static void release_registered(void* p, size_t n) noexcept {
+#ifndef _WIN32
+        (void) cudaHostUnregister(p);
+        (void) munmap(p, n);
+#else
+        (void) p; (void) n;
+#endif
+    }
+};
+using KvHostAllocation = strata::core::StreamingHostAllocation;
+KvHostAllocation kv_host_alloc(uint64_t bytes) {
+#ifdef _WIN32
+    return KvHostAllocation::allocate<KvHostOps>((size_t) bytes, false, false);
+#else
+    static const bool register_first = [] {
+        const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
+        if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
+        return std::filesystem::exists("/dev/dxg");
+    }();
+    return KvHostAllocation::allocate<KvHostOps>((size_t) bytes, register_first, true);
+#endif
+}
+// Successful streaming allocations have process lifetime as before. The heap
+// registry intentionally has no static destructor: CUDA teardown ordering is not
+// established here. QsaState keeps only non-owning CPU/device views.
+std::vector<KvHostAllocation>& kv_host_owners() {
+    static auto* owners = new std::vector<KvHostAllocation>();
+    return *owners;
 }
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -967,10 +998,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
+        KvHostAllocation allocation = kv_host_alloc(bytes);
+        uint8_t* h = static_cast<uint8_t*>(allocation.get());
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+        if (h == nullptr || cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess || d == nullptr) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
@@ -978,6 +1009,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
+        // Ownership stays here, not in QsaState's borrowable pointer view. A
+        // failed alias lookup above releases the matching allocation automatically.
+        kv_host_owners().push_back(std::move(allocation));
         g_kv_host_bytes += bytes;
         st.host_cpu_base = h;
         st.host_device_base = d;
