@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
@@ -80,8 +81,39 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_qsa_state_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (g.n_layers <= 0 || g.qsa_interval <= 0 || max_cells <= 0) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    if (layer_lo > layer_hi || g.n_qsa_layers() <= 0) return 0;
+    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / interval - layer_lo / interval;
+#ifdef STRATA_WITH_LOOP
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, interval);
+    const int64_t q_n = std::max<int64_t>(q_n_range, 1) + extra_q;
+#else
+    const int64_t q_n = std::max<int64_t>(q_n_range, 1);
+#endif
+    const uint64_t first = qsa_state_bytes(g, max_cells, true);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    const uint64_t count = (uint64_t) (q_n - 1);
+    const uint64_t limit = std::numeric_limits<uint64_t>::max();
+    if (rest && count > (limit - first) / rest) return 0;
+    return first + count * rest;
+}
+
+uint64_t session_execution_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                       int64_t layer_lo, int64_t layer_hi) {
+    const uint64_t qsa = session_qsa_state_arena_bytes(g, max_cells, layer_lo, layer_hi);
+    if (!qsa || k <= 0) return 0;
+    const uint64_t whole = session_bytes(g, max_cells, k, layer_lo, layer_hi);
+    if (qsa > whole) return 0;
+    // Subtract only complete aligned blocks: at most 255 extra bytes remain, preserving the old carve's slack.
+    return whole - (qsa & ~(SESSION_STATE_ALIGN - 1));
+}
+
+static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                                  int64_t layer_lo, int64_t layer_hi, void* external_qsa) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -124,7 +156,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    s.qsa_state_arena = external_qsa ? external_qsa :
+        take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
@@ -151,6 +184,25 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
     return used;
+}
+
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo, int64_t layer_hi) {
+    return session_init_impl(g, max_cells, k, base, s, layer_lo, layer_hi, nullptr);
+}
+
+uint64_t session_init_external_qsa(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                   void* base, uint64_t base_bytes, void* qsa_base, uint64_t qsa_bytes,
+                                   SessionState& s, int64_t layer_lo, int64_t layer_hi) {
+    const uint64_t need_base = session_execution_arena_bytes(g, max_cells, k, layer_lo, layer_hi);
+    const uint64_t need_qsa = session_qsa_state_arena_bytes(g, max_cells, layer_lo, layer_hi);
+    if (!base || !qsa_base || !need_base || !need_qsa || s.qsa_states || s.qsa_state_arena ||
+        base_bytes < need_base || qsa_bytes < need_qsa) return 0;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base), q = reinterpret_cast<uintptr_t>(qsa_base);
+    const uintptr_t limit = std::numeric_limits<uintptr_t>::max();
+    if ((b % SESSION_STATE_ALIGN) || (q % SESSION_STATE_ALIGN) ||
+        base_bytes > limit - b || qsa_bytes > limit - q || (b < q + qsa_bytes && q < b + base_bytes)) return 0;
+    return session_init_impl(g, max_cells, k, base, s, layer_lo, layer_hi, qsa_base);
 }
 
 bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
