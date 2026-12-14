@@ -171,7 +171,7 @@ static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0, false) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -183,6 +183,10 @@ static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    // A later QSA layer can fail after the primary initialized. Publish only
+    // after the session initialization succeeds so it cannot displace the
+    // previous registration on that failure path.
+    if (s.qsa_alloc > 0 && !qsa_rope_publish_registration(g, s.qsa_states[s.qsa_ord0])) return 0;
     return used;
 }
 
@@ -286,8 +290,7 @@ void session_release(SessionState& s) {
     s.gdn_defer_state_stride = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+            qsa_rope_release_registration(s.qsa_states[j]);
         }
 }
 

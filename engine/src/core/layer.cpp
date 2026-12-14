@@ -4,6 +4,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/streaming_host_allocation.hpp"
 #include "strata/core/qsa_host_staging.hpp"
+#include "strata/core/qsa_rope_registration.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -605,6 +606,20 @@ std::vector<strata::core::QsaPinnedStaging>& qsa_staging_owners() {
     return *owners;
 }
 
+// Registration identity belongs to the actual state object, never its copied
+// pointer view. Successful owners remain alive unless explicitly released.
+using QsaRopeOwnerEntry = std::pair<const QsaState*, QsaRopeRegistration>;
+std::vector<QsaRopeOwnerEntry>& qsa_rope_owners() {
+    static auto* owners = new std::vector<QsaRopeOwnerEntry>();
+    return *owners;
+}
+QsaRopeRegistration& qsa_rope_owner(const QsaState* st) {
+    auto& owners = qsa_rope_owners();
+    for (auto& entry : owners) if (entry.first == st) return entry.second;
+    owners.emplace_back(st, QsaRopeRegistration{});
+    return owners.back().second;
+}
+
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
 // the expert arena registers tens of GiB the same way (pinned.cu). So under WSL2, detected as generate.cpp's
@@ -898,7 +913,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, bool publish_rope) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -1062,25 +1077,37 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
-        cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-        st.owns_rope = true;
-        if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
-            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+        if (cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+        if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    cudaDeviceSynchronize();
+    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+    // Publish only after checked initialization steps, so failed init cannot
+    // replace the previous device registration. MTP borrows the main table.
+    st.owns_rope = (share_rope == nullptr);
+    if (publish_rope && !qsa_rope_publish_registration(g, st)) return 0;
     return c.used;
+}
+
+bool qsa_rope_publish_registration(const ModelGeometry& g, QsaState& st) {
+    return !st.owns_rope || qsa_shapes(g).n_rot != 64 ||
+        qsa_rope_owner(&st).register_table(st.cos_tab, st.sin_tab, (int) st.max_cells, strata::kernels::rope_scaling());
+}
+
+void qsa_rope_release_registration(QsaState& st) {
+    // A copied or borrowed QsaState does not have the owner's address.
+    for (auto& entry : qsa_rope_owners()) if (entry.first == &st) { entry.second.reset(); break; }
+    st.owns_rope = false;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
