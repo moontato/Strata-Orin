@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/expert_cache_config.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -935,6 +936,7 @@ struct Options {
     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
+    bool expert_cache_zero = false;  ///< explicit zero, including when an expert profile is loaded
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
@@ -1512,6 +1514,7 @@ void usage() {
                  "                       GPU via `moe_hit_grouped_s2`.  DEFAULT 0.  Measured at 4096 slots\n"
                  "                       with --expert-cache-per-layer: 54.4%% hits, CPU pool drain 19.1 -> 10.3\n"
                  "                       ms/token, -2.7 ms/token end to end.\n"
+                 "  --expert-cache-zero   force zero dedicated expert-cache slots (single GPU); profile still loads\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -4217,6 +4220,7 @@ int main(int argc, char** argv) {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
         }
+        else if (a == "--expert-cache-zero") o.expert_cache_zero = true;
         else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
             const size_t r = (size_t) (a.back() - '1');
             const std::string v = next(a.c_str());
@@ -4542,6 +4546,14 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    if (o.expert_cache_zero) {
+        if (!o.layer_split.empty() || o.peer_device >= 0 || o.remote_expert_opt ||
+            std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n != 0; })) {
+            std::fprintf(stderr, "strata generate: --expert-cache-zero requires a single GPU without peer or helper expert caches\n");
+            return 2;
+        }
+        o.expert_cache = strata::core::expert_cache_requested_slots(o.expert_cache, true);
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -7375,7 +7387,7 @@ int main(int argc, char** argv) {
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
-        if (o.expert_cache == 0) o.expert_cache = -1;
+        o.expert_cache = strata::core::expert_cache_profile_slots(o.expert_cache, o.expert_cache_zero);
         // Multi-GPU: STRATA_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
         // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
         // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
@@ -11004,6 +11016,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+    }
+    if (o.expert_cache_zero) {
+        if (o.expert_cache != 0 || xcache.slots() != 0 || xcache.bytes() != 0) {
+            std::fprintf(stderr, "strata generate: --expert-cache-zero: unexpected dedicated expert-cache allocation\n");
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: --expert-cache-zero: 0 dedicated expert-cache slots, 0 bytes (profile loading unchanged)\n");
     }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
