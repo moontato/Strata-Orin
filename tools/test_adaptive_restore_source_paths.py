@@ -80,7 +80,11 @@ int main(int argc, char** argv) {
   strata::core::checkpoint_policy::Learned ckpt_learn;
   Opt o;
   bool pin_sibling=false; int64_t req_pin=0;
-  if (mode=="slot-continuation") {slot_ck=nullptr; slot_tokens=20000; n=26000;}
+  if (mode=="slot-continuation" || mode=="pinned-sibling") {
+    slot_ck=nullptr; slot_tokens=20000; n=26000;
+    if (mode=="pinned-sibling") req_pin=slot_tokens;
+  }
+  if (mode=="slot-deepest") {slot_ck=&bs[0].checks[1]; slot_tokens=16000; n=24000;}
   if (mode=="slot-move") admit_slot=0;
   if (mode=="borrow" || mode=="donor-gone") {
     slot_source=-1; slot_tokens=0; borrow=true;
@@ -106,16 +110,20 @@ check = r'''
     return 0;
   }
   assert(deepest_before_resume==16000);
-  if (mode=="slot-continuation") {
+  if (mode=="slot-continuation" || mode=="pinned-sibling") {
     assert(resume==20000 && adaptive_owner_continuation);
+  } else if (mode=="slot-deepest") {
+    assert(resume==16000 && adaptive_owner_continuation);
   } else {
     assert(resume==8192);
     assert(checks.size()==1 && checks[0].ids.size()==8192);
   }
 '''
 finish = r'''
-  if (mode=="slot-continuation") {
+  if (mode=="slot-continuation" || mode=="slot-deepest") {
     assert(ckpt_learn.targets.size()==1 && ckpt_learn.targets[0]==12000);
+  } else if (mode=="pinned-sibling") {
+    assert(ckpt_learn.targets.empty());
   } else {
     assert(ckpt_learn.targets.size()==1 && ckpt_learn.targets[0]==8192);
     assert(ckpt_learn.targets[0]!=12000);
@@ -129,6 +137,7 @@ with tempfile.TemporaryDirectory() as td:
     cpp.write_text(preamble+depth_fn+capture+post_capture+slot+between+borrow+check+learn+finish)
     subprocess.run([os.environ.get("CXX","g++"), "-std=c++17", "-I"+str(ROOT/"engine/include"),
                     str(cpp), "-o", str(exe)], check=True)
-    for mode in ("slot", "slot-move", "slot-continuation", "slot-failure", "borrow", "donor-gone", "fixed"):
+    for mode in ("slot", "slot-move", "slot-continuation", "slot-deepest", "pinned-sibling",
+                 "slot-failure", "borrow", "donor-gone", "fixed"):
         subprocess.run([str(exe), mode], check=True)
 print("source-block slot and borrowed-prefix restore tests passed (host stand-ins; no device execution)")
