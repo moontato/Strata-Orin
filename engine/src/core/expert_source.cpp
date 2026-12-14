@@ -5630,6 +5630,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
+        const uint8_t* mapped_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
@@ -5675,9 +5676,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
-                        if (src != nullptr) {
+                        // Pinning alone does not prove that this blob has a device alias.  Direct and
+                        // copy-kernel modes consume the alias; leave a missing one as a CPU miss.
+                        const uint8_t* mapped = src != nullptr && P.pcie_mode != 0
+                                                    ? d.src->device_alias(d.layers, e) : nullptr;
+                        if (src != nullptr && (P.pcie_mode == 0 || mapped != nullptr)) {
                             kd = 1;
                             dma_src[fetches] = src;
+                            mapped_src[fetches] = mapped;
                             pcie_i0[fetches] = i0;
                             ++fetches;
                         }
@@ -5702,7 +5708,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) mapped_src[q]
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
