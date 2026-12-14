@@ -35,6 +35,7 @@ export STRATA_ROUTE_TAIL_SKIP=0 STRATA_ROUTE_TAIL_RENORM=0
 export STRATA_ROUTE_RESIDENT=0 STRATA_ROUTE_PRIOR=0
 export STRATA_ADAPT_FETCH=0 STRATA_PCIE_BALANCE=0
 export STRATA_VERIFY_DEVICE_PLAN=0 STRATA_VERIFY_DEVICE_HITS=0
+export STRATA_SPEC_T_CYCLE=1
 ```
 
 Unset any other inherited experimental routing or draft controls, and record the
@@ -49,7 +50,7 @@ COMMON=(
   --ple-gguf /mnt/ssd/llamacpp_models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
   --expert-profile "$PROFILE" --tokens-file "$TOKENS"
   --max-context 65536 --kv int8 --prefill 1024 --no-prefill-borrow
-  --max-new 128 --spec 1 --adapt-swaps 0 --stats
+  --max-new 128 --spec 2 --suffix-draft 0 --lookup-chain 0 --adapt-swaps 0 --stats
 )
 "$BIN" "${COMMON[@]}" --expert-cache-zero
 "$BIN" "${COMMON[@]}" --expert-cache-zero --pcie-mode direct --pcie-frac 1
@@ -58,8 +59,12 @@ COMMON=(
 
 The first and third arms leave the existing automatic PCIe share and mode alone;
 the second requests direct mapped execution for the selected miss share. The
-single-row verifier (`--spec 1`, without a drafter) is used so that the existing
-verify-window PCIe path and its counters are exercised; it is not an MTP test.
+single-row verifier (`--spec 2`, no drafter, with the CLI-only
+`STRATA_SPEC_T_CYCLE=1`) exercises the existing verify-window PCIe path and its
+counters; it is not an MTP test. Native IQ packs reject `--spec 1`. Do not set
+`--spec-oracle`, `--spec-follow`, a draft model, MTP or other window overrides.
+Confirm the window-size trace and actual rounds on the board; this recipe has
+not been hardware-qualified.
 Check the startup log for the actual cache slots, prefill chunk, registered arena
 and alias availability. A native profile can result in a different physical slot
 count from the requested 2048; report the actual number and bytes. If the model,
