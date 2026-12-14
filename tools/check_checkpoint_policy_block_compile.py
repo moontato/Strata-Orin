@@ -67,6 +67,8 @@ static std::unique_ptr<bool[]> tail_flags, pin_flags;
 static struct Pool { void give(ConvCheckpoint&&) {} } ckpt_pool;      // STRATA_CKPT_POOL, off in these cases
 static int64_t resume = CASE_RESUME, n = CASE_N;
 [[maybe_unused]] static const char* adaptive_source = "test";
+[[maybe_unused]] static bool adaptive_owner_continuation = false, pin_sibling = false;
+[[maybe_unused]] static int64_t adaptive_ignored_before = 0, adaptive_repeats_before = 0, req_pin = 0;
 
 static void build_chain() {
     static const int64_t chain_len[] = {1000, 8000, 16000, 24000, 32000, 40000};

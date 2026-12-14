@@ -26,13 +26,14 @@ here changes it.
 
 One rule, at one place: the index that leaves when the chain exceeds `--prompt-cache`.
 
-The request protocol does not establish a persistent logical conversation identity. A compatible prefix or a whole
-restored slot/parked image proves storage compatibility, not that the request owns the donor's learned history. For
-adaptive mode, each new prompt request therefore starts with fresh learning state, including when a sibling borrow
-falls back to taking the donor's storage whole. The request can learn its own replay position from the original source
-chain depth. A slot-read request applies the same rule before its in-place read. This conservative rule prevents
-cross-conversation inheritance, but does **not** retain learning across separate prompt requests; proving identity and
-restoring that capability needs a separate design and test. Fixed mode is unchanged.
+The request protocol does not establish a persistent client conversation identity. After token, image and execution-mode
+validation, adaptive mode follows the parked cache's continuation convention: a match on a live state or its deepest
+checkpoint continues that source's learning, retaining only targets at or below the selected resume. A shallower
+checkpoint match is ambiguous and starts fresh. An explicitly borrowed sibling or pinned-prefix branch also starts
+fresh, including when a borrow falls back to taking its donor's storage whole. A slot-read applies the same convention.
+A fresh branch can still learn its own replay position from the source's original depth. Full-prefix matches cannot
+prove client identity: a client may submit a sibling with the same complete prefix, which this convention cannot
+distinguish from a continuation. Fixed mode is unchanged.
 
 The session-file and persistent SSD index formats do not serialize the policy state. A session read or an SSD entry
 adopted after restart therefore starts empty and uses the plain rule until that process learns again. Fixed-size state

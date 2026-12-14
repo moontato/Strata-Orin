@@ -21,6 +21,15 @@ namespace strata::core::checkpoint_policy {
 
 enum class Policy { Fixed, Adaptive };
 
+/// Use the same conservative continuation convention as the parked cache: a matching live state or its deepest
+/// checkpoint is a continuation; a shallower checkpoint may be a sibling. The caller must first validate token,
+/// image and execution-mode compatibility and must flag known sibling borrows and pinned-prefix branches.
+inline bool continuation_owns_learning(int64_t resume, int64_t original_depth, bool matched_live,
+                                       bool known_sibling) {
+    return resume > 0 && !known_sibling &&
+           (matched_live || (original_depth > 0 && resume >= original_depth));
+}
+
 /// How many divergence positions one conversation keeps.  The chain's budget is `--prompt-cache` slots; a policy that
 /// retained everything it ever learned is not a policy, it is a leak.
 constexpr size_t kMaxTargets = 2;

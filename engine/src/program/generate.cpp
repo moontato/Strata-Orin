@@ -21819,8 +21819,13 @@ int main(int argc, char** argv) {
                     sl.cvec = held_cvec;
                     sl.policy_learned = held_policy;
                     if (ckpt_adaptive) {
-                        // A slot's matching prefix is storage compatibility, not proof of logical ownership.
-                        strata::core::checkpoint_policy::Learned fresh;
+                        const bool owns = strata::core::checkpoint_policy::continuation_owns_learning(
+                            rd_from, rd_original_depth, !from_ck, false);
+                        auto fresh = owns ? strata::core::checkpoint_policy::Learned::from_plain(held_policy)
+                                          : strata::core::checkpoint_policy::Learned{};
+                        fresh.keep_through(rd_from);
+                        const int64_t ignored_before = fresh.ignored_shallow;
+                        const int64_t repeats_before = fresh.repeats;
                         const char* decision = "accepted";
                         if (rd_from <= 0) decision = "no-resume";
                         else if (o.prompt_cache_every <= 0 || o.prompt_cache <= 1) decision = "policy-settings";
@@ -21828,13 +21833,14 @@ int main(int argc, char** argv) {
                         else if (n - rd_from < o.prompt_cache_every) decision = "short-replay";
                         else {
                             fresh.observe(rd_from, o.prompt_cache_root);
-                            if (fresh.ignored_shallow) decision = "below-root";
+                            if (fresh.ignored_shallow != ignored_before) decision = "below-root";
+                            else if (fresh.repeats != repeats_before) decision = "repeat";
                         }
                         sl.policy_learned = fresh.to_plain();
                         std::fprintf(stderr, "strata serve: checkpoint adaptive decision: source=slot-read original_depth=%lld "
-                                             "resume=%lld replay=%lld decision=%s targets=%zu identity=fresh\n",
+                                             "resume=%lld replay=%lld decision=%s targets=%zu identity=%s\n",
                                      (long long) rd_original_depth, (long long) rd_from, (long long) (n - rd_from),
-                                     decision, fresh.targets.size());
+                                     decision, fresh.targets.size(), owns ? "continuation" : "fresh");
                     }
                     sl.active = true;
                     sl.req_gen = next_batch_gen++;
@@ -22019,6 +22025,8 @@ int main(int argc, char** argv) {
                 deepest_before_resume = adaptive_depth(bs[(size_t) lent_slot].checks);
             const char* adaptive_source = resume <= 0 ? "cold" :
                 lent_slot >= 0 ? "lent-slot" : from_live ? "main-live" : "main-checkpoint";
+            bool adaptive_owner_continuation = strata::core::checkpoint_policy::continuation_owns_learning(
+                resume, deepest_before_resume, from_live, false);
             const int64_t slot_original_depth = slot_source >= 0
                 ? adaptive_depth(bs[(size_t) slot_source].checks) : 0;
             int64_t parked_original_depth = 0;
@@ -22334,9 +22342,12 @@ int main(int argc, char** argv) {
                     from_live = false;
                     deepest_before_resume = 0;
                     adaptive_source = "slot-restore-failed";
+                    adaptive_owner_continuation = false;
                 } else {
                     deepest_before_resume = slot_original_depth;
                     adaptive_source = "slot";
+                    adaptive_owner_continuation = strata::core::checkpoint_policy::continuation_owns_learning(
+                        slot_tokens, slot_original_depth, slot_ck == nullptr, false);
                     ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(
                         bs[(size_t) slot_source].policy_learned);
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
@@ -22436,6 +22447,7 @@ int main(int argc, char** argv) {
                     borrow = false;
                     deepest_before_resume = 0;
                     adaptive_source = "parked-donor-gone";
+                    adaptive_owner_continuation = false;
                     err.clear();
                 } else {
                 if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
@@ -22464,6 +22476,7 @@ int main(int argc, char** argv) {
                 from_live = false;
                 deepest_before_resume = parked_original_depth;
                 adaptive_source = "parked-sibling-borrow";
+                adaptive_owner_continuation = false;
                 conversations.count_borrow();
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
@@ -22526,6 +22539,8 @@ int main(int argc, char** argv) {
                 deepest_before_resume = parked_original_depth;
                 adaptive_source = adaptive_sibling_source ? "parked-sibling-taken" :
                                   from_ssd ? "ssd-or-writer" : "parked-taken";
+                adaptive_owner_continuation = strata::core::checkpoint_policy::continuation_owns_learning(
+                    resume, deepest_before_resume, from_live, adaptive_sibling_source);
                 if (!swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
@@ -22552,6 +22567,7 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 deepest_before_resume = 0;
                 adaptive_source = "incompatible-mode";
+                adaptive_owner_continuation = false;
                 checks.clear();
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
@@ -22715,16 +22731,18 @@ int main(int argc, char** argv) {
                 }
             }
             conversations.limit_reuse(read_from);
-            // This protocol supplies a prompt, not a persistent logical conversation identity. A matching prefix,
-            // slot, or whole parked image establishes reusable storage, not ownership of the donor's learned history.
-            // Start this request's learning fresh; it may learn its own replay position from the captured source depth.
-            if (ckpt_adaptive) ckpt_learn = strata::core::checkpoint_policy::Learned{};
+            // Follow the cache's continuation convention; a shorter matching checkpoint or explicit sibling pin is
+            // ambiguous and starts independently. Prefix compatibility alone cannot prove a client identity.
+            if (ckpt_adaptive && (!adaptive_owner_continuation || pin_sibling || (req_pin > 0 && resume == req_pin)))
+                ckpt_learn = strata::core::checkpoint_policy::Learned{};
             if (ckpt_adaptive) ckpt_learn.keep_through(resume);
             // The one fact this policy learns, from figures this request already knows: it resumed at `resume` while the
             // chain held checkpoints deeper than that (they do not cover this prompt's prefix) and must read at least one
             // checkpoint spacing on top of it.  `resume` is then a position worth keeping a checkpoint near: the next
             // request whose history diverges around here replays from here too, and a plain least-recently-used rule
             // drops that checkpoint first because it is the oldest.  Nothing here claims the replay was avoidable.
+            const int64_t adaptive_ignored_before = ckpt_learn.ignored_shallow;
+            const int64_t adaptive_repeats_before = ckpt_learn.repeats;
             if (ckpt_adaptive && o.prompt_cache_every > 0 && o.prompt_cache > 1) {
                 if (deepest_before_resume > resume && n - resume >= o.prompt_cache_every) {
                     const int64_t before = (int64_t) ckpt_learn.targets.size();
@@ -22745,11 +22763,14 @@ int main(int argc, char** argv) {
                     o.prompt_cache_every <= 0 || o.prompt_cache <= 1 ? "policy-settings" :
                     deepest_before_resume <= resume ? "no-deeper-checkpoint" :
                     n - resume < o.prompt_cache_every ? "short-replay" :
-                    ckpt_learn.ignored_shallow ? "below-root" : "accepted";
+                    ckpt_learn.ignored_shallow != adaptive_ignored_before ? "below-root" :
+                    ckpt_learn.repeats != adaptive_repeats_before ? "repeat" : "accepted";
                 std::fprintf(stderr, "strata serve: checkpoint adaptive decision: source=%s original_depth=%lld "
-                                     "resume=%lld replay=%lld decision=%s targets=%zu identity=fresh\n",
+                                     "resume=%lld replay=%lld decision=%s targets=%zu identity=%s\n",
                              adaptive_source, (long long) deepest_before_resume, (long long) resume,
-                             (long long) (n - resume), decision, ckpt_learn.targets.size());
+                             (long long) (n - resume), decision, ckpt_learn.targets.size(),
+                             adaptive_owner_continuation && !pin_sibling && !(req_pin > 0 && resume == req_pin)
+                                 ? "continuation" : "fresh");
             }
             pp_total = n;
             pp_from = read_from;

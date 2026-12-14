@@ -27,6 +27,11 @@ void check(bool ok, const char* what) {
 int main() {
     check(kMaxTargets == 2, "two learned positions, no more: a policy that keeps everything is a leak");
     check(kMinTarget == 2048, "the shallow floor is upstream's --prompt-cache-root default, not a new number");
+    check(continuation_owns_learning(8192, 16000, true, false), "validated live continuation keeps owner learning");
+    check(continuation_owns_learning(16000, 16000, false, false), "deepest checkpoint continues owner learning");
+    check(!continuation_owns_learning(8192, 16000, false, false), "ambiguous shallow checkpoint starts fresh");
+    check(!continuation_owns_learning(16000, 16000, true, true), "known sibling never inherits learning");
+    check(!continuation_owns_learning(0, 16000, true, false), "cold request never inherits learning");
 
     {   // 1. the switch
         bool typo = true;

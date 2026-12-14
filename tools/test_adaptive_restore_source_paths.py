@@ -18,7 +18,7 @@ slot = part('            if (slot_source >= 0) {\n                lent_slot = -1
             '            // the elastic K/V: a parked conversation')
 borrow = part('            if (borrow) {\n                const auto t0 = Clock::now();',
               '            if (incoming) {\n                const auto t0 = swapped_parked')
-learn = part('            if (ckpt_adaptive) ckpt_learn = strata::core::checkpoint_policy::Learned{};\n            if (ckpt_adaptive) ckpt_learn.keep_through(resume);',
+learn = part('            if (ckpt_adaptive && (!adaptive_owner_continuation || pin_sibling || (req_pin > 0 && resume == req_pin)))',
              '            pp_total = n;')
 
 preamble = r'''
@@ -79,6 +79,8 @@ int main(int argc, char** argv) {
   struct Pool {bool on(){return false;} void give(ConvCheckpoint&&) {}} ckpt_pool;
   strata::core::checkpoint_policy::Learned ckpt_learn;
   Opt o;
+  bool pin_sibling=false; int64_t req_pin=0;
+  if (mode=="slot-continuation") {slot_ck=nullptr; slot_tokens=20000; n=26000;}
   if (mode=="slot-move") admit_slot=0;
   if (mode=="borrow" || mode=="donor-gone") {
     slot_source=-1; slot_tokens=0; borrow=true;
@@ -104,12 +106,20 @@ check = r'''
     return 0;
   }
   assert(deepest_before_resume==16000);
-  assert(resume==8192);
-  assert(checks.size()==1 && checks[0].ids.size()==8192);
+  if (mode=="slot-continuation") {
+    assert(resume==20000 && adaptive_owner_continuation);
+  } else {
+    assert(resume==8192);
+    assert(checks.size()==1 && checks[0].ids.size()==8192);
+  }
 '''
 finish = r'''
-  assert(ckpt_learn.targets.size()==1 && ckpt_learn.targets[0]==8192);
-  assert(ckpt_learn.targets[0]!=12000);
+  if (mode=="slot-continuation") {
+    assert(ckpt_learn.targets.size()==1 && ckpt_learn.targets[0]==12000);
+  } else {
+    assert(ckpt_learn.targets.size()==1 && ckpt_learn.targets[0]==8192);
+    assert(ckpt_learn.targets[0]!=12000);
+  }
   return 0;
 }
 '''
@@ -119,6 +129,6 @@ with tempfile.TemporaryDirectory() as td:
     cpp.write_text(preamble+depth_fn+capture+post_capture+slot+between+borrow+check+learn+finish)
     subprocess.run([os.environ.get("CXX","g++"), "-std=c++17", "-I"+str(ROOT/"engine/include"),
                     str(cpp), "-o", str(exe)], check=True)
-    for mode in ("slot", "slot-move", "slot-failure", "borrow", "donor-gone", "fixed"):
+    for mode in ("slot", "slot-move", "slot-continuation", "slot-failure", "borrow", "donor-gone", "fixed"):
         subprocess.run([str(exe), mode], check=True)
 print("source-block slot and borrowed-prefix restore tests passed (host stand-ins; no device execution)")
