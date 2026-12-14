@@ -1,4 +1,5 @@
 #include "strata/core/vmm.hpp"
+#include "strata/core/cleanup_failstop.hpp"
 #include <limits>
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -85,7 +86,10 @@ VmmChunk vmm_chunk_new() {
 }
 
 void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) api().release((CUmemGenericAllocationHandle) h);
+    if (!h) return;
+    if (!api().ok) cleanup_failstop("cuMemRelease unavailable", h, -1);
+    const CUresult e = api().release((CUmemGenericAllocationHandle) h);
+    if (e != CUDA_SUCCESS) cleanup_failstop("cuMemRelease", h, (long long)e);
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
@@ -111,7 +115,9 @@ bool VmmRange::release() {
         const VmmChunk h = unmap(i);
         if (h) vmm_chunk_free(h); else unmapped = false;
     }
-    if (!unmapped || a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran)) != CUDA_SUCCESS) return false;
+    if (!unmapped) cleanup_failstop("cuMemUnmap", base_, -1);
+    const CUresult e = a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    if (e != CUDA_SUCCESS) cleanup_failstop("cuMemAddressFree", base_, (long long)e);
     base_ = 0;
     h_.clear();
     poisoned_ = false;
@@ -157,7 +163,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
-    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
+    const CUdeviceptr addr = (CUdeviceptr) (base_ + (uint64_t) i * a.gran);
+    const CUresult e = a.unmap(addr, (size_t) a.gran);
+    if (e != CUDA_SUCCESS) cleanup_failstop("cuMemUnmap", (unsigned long long)addr, (long long)e);
     h_[(size_t) i] = 0;
     return h;
 }
@@ -238,7 +246,10 @@ VmmChunk vmm_chunk_new() {
 }
 
 void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
+    if (!h) return;
+    if (!api().ok) cleanup_failstop("hipMemRelease unavailable", h, -1);
+    const hipError_t e = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
+    if (e != hipSuccess) cleanup_failstop("hipMemRelease", h, (long long)e);
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
@@ -263,7 +274,9 @@ bool VmmRange::release() {
         const VmmChunk h = unmap(i);
         if (h) vmm_chunk_free(h); else unmapped = false;
     }
-    if (!unmapped || hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran)) != hipSuccess) return false;
+    if (!unmapped) cleanup_failstop("hipMemUnmap", base_, -1);
+    const hipError_t e = hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    if (e != hipSuccess) cleanup_failstop("hipMemAddressFree", base_, (long long)e);
     base_ = 0;
     h_.clear();
     poisoned_ = false;
@@ -315,7 +328,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
-    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
+    const uintptr_t addr = (uintptr_t) (base_ + (uint64_t) i * a.gran);
+    const hipError_t e = hipMemUnmap((void*) addr, (size_t) a.gran);
+    if (e != hipSuccess) cleanup_failstop("hipMemUnmap", (unsigned long long)addr, (long long)e);
     h_[(size_t) i] = 0;
     return h;
 }
@@ -327,7 +342,7 @@ namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
 VmmChunk vmm_chunk_new() { return 0; }
-void vmm_chunk_free(VmmChunk) {}
+void vmm_chunk_free(VmmChunk h) { if (h) cleanup_failstop("VMM release unavailable", h, -1); }
 bool VmmRange::reserve(uint64_t) { return false; }
 bool VmmRange::release() { return true; }
 int64_t VmmRange::mapped_count() const { return 0; }

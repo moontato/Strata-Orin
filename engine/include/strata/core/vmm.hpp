@@ -30,9 +30,8 @@ public:
 
     /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.
     bool reserve(uint64_t bytes);
-    /// Unmaps and frees every chunk, then the addresses. Returns false and
-    /// retains any still-mapped chunks and reservation if a driver operation
-    /// fails, so an explicit caller can retry. Never frees a mapped chunk.
+    /// Unmaps and frees every chunk, then the addresses. A driver cleanup
+    /// refusal terminates the process; it must not continue with lost ownership.
     bool release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
     int64_t chunks() const { return (int64_t) h_.size(); }

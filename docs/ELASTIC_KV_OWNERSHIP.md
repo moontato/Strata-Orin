@@ -14,12 +14,8 @@ chunks successfully mapped before a later failure can remain in the pool for a
 retry. In particular this change does not return such chunks to the cache or
 change the existing `take`/`give` protocol.
 
-An explicit `VmmRange::release` reports failure and retains the reservation and
-any chunks the driver refused to unmap, so the same live owner can retry. It
-also retains the reservation if address release fails. If access setup and its
-rollback unmap both fail, the range is marked unusable for further mapping until
-released. The backend's existing physical-handle release API does not report
-`cuMemRelease`/`hipMemRelease` failures, and destruction cannot retry after
-its owner is gone; driver-refused cleanup is therefore not fully recoverable.
+If the driver refuses unmapping, physical-handle release or virtual-address
+release, cleanup prints the operation, resource and error and terminates the
+process. The engine must not continue when it cannot establish ownership.
 No new ownership mechanism proves that CUDA graphs or kernels are quiescent:
 existing addresses and backing must stay alive while they can be referenced.
