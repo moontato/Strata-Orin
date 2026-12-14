@@ -26,23 +26,20 @@ here changes it.
 
 One rule, at one place: the index that leaves when the chain exceeds `--prompt-cache`.
 
-The learned positions belong to the checkpoint chain that taught them. The active main session keeps its own state; each
-batch slot keeps a separate fixed-size copy; a RAM-parked conversation carries its copy in `SavedConversation`, and the
-process-local SSD entry carries it beside the session file while the process is running. A valid slot or whole parked
-restore installs that owner's state before the next request can teach it anything; the host-K/V exchange saves the
-outgoing owner's state too. A borrowed prefix from a sibling starts empty because its donor
-remains a different conversation and keeps its own targets. At each request, targets deeper than the selected shared
-prefix are pruned because that suffix did not belong to this prompt's history. A cancelled partial prompt read carries
-the updated state into the slot that resumes it. A new/cold history, a steering-mode change, non-finite flush, slot reset,
-or eviction drops the state with its owner. This avoids using one conversation's replay positions to choose another
-conversation's victim.
+The request protocol does not establish a persistent logical conversation identity. A compatible prefix or a whole
+restored slot/parked image proves storage compatibility, not that the request owns the donor's learned history. For
+adaptive mode, each new prompt request therefore starts with fresh learning state, including when a sibling borrow
+falls back to taking the donor's storage whole. The request can learn its own replay position from the original source
+chain depth. A slot-read request applies the same rule before its in-place read. This conservative rule prevents
+cross-conversation inheritance, but does **not** retain learning across separate prompt requests; proving identity and
+restoring that capability needs a separate design and test. Fixed mode is unchanged.
 
 The session-file and persistent SSD index formats do not serialize the policy state. A session read or an SSD entry
 adopted after restart therefore starts empty and uses the plain rule until that process learns again. Fixed-size state
 in a running SSD entry is not part of the file format or a promise of persistence.
 
-It learns positions the engine already knows it needed. Before the request drops the checkpoints past its resume, it
-records how deep the old chain went, but only when this request has a positive resume. If the chain held checkpoints
+It learns positions the engine already knows it needed. Before the chosen source chain is filtered, moved or pruned, it
+records how deep that chain went. If the source chain held checkpoints
 deeper than the selected `resume` (they do not cover this prompt's prefix) and the request had to read at least
 `--prompt-cache-every` tokens on top of it, `resume` is then a position a later request diverging around here will reuse
 from. The plain rule drops it first, because the checkpoint at it is the oldest. Adaptive keeps a checkpoint
@@ -96,7 +93,9 @@ than silently running something else.
 
 ## What is not measured
 
-No board, no model, no server. Nothing here shows that keeping a checkpoint at a replayed-from position saves a
+The host checks above ran with no board, model, or server: No board, no model, no server. The operator subsequently
+reported the 65,536-capacity fixed/adaptive run recorded in `docs/ORIN_ADAPTIVE_RESTORE_AUDIT.md`; it predates the
+restoration-depth change and observed zero learning events. This change has not been tested on a board. Nothing here shows that keeping a checkpoint at a replayed-from position saves a
 replay on a Jetson Orin, or by how much: that needs the same conversation replayed twice on the board, once with
 `fixed` and once with `adaptive`, with the `RESUME N` lines and the prompt-read times of both runs kept. What was
 measured elsewhere - an adaptive retention policy on a different engine, with its own independently recomputed

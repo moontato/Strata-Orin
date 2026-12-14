@@ -16404,6 +16404,10 @@ int main(int argc, char** argv) {
                           ckpt_learn.targets.data(), ckpt_learn.targets.size())
                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
                                                                    tail_flags.get(), pin_flags.get());
+                if (ckpt_adaptive)
+                    std::fprintf(stderr, "strata serve: checkpoint adaptive victim: index=%zu depth=%lld rule=%s targets=%zu\n",
+                                 victim, (long long) lens[victim], o.prompt_cache_spread ? "spread" :
+                                 ckpt_learn.empty() ? "fixed-fallback" : "adaptive", ckpt_learn.targets.size());
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
@@ -21792,6 +21796,11 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
+                    // Capture this slot's original depth before its in-place read prunes the chain.
+                    int64_t rd_original_depth = 0;
+                    if (ckpt_adaptive)
+                        for (const ConvCheckpoint& c : sl.checks)
+                            rd_original_depth = std::max(rd_original_depth, (int64_t) c.ids.size());
                     // its checkpoints up to there stay (prefixes of what it holds, so of this prompt); a longer one was
                     // of the reply it leaves behind
                     std::vector<ConvCheckpoint> kept;
@@ -21809,6 +21818,24 @@ int main(int argc, char** argv) {
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
                     sl.policy_learned = held_policy;
+                    if (ckpt_adaptive) {
+                        // A slot's matching prefix is storage compatibility, not proof of logical ownership.
+                        strata::core::checkpoint_policy::Learned fresh;
+                        const char* decision = "accepted";
+                        if (rd_from <= 0) decision = "no-resume";
+                        else if (o.prompt_cache_every <= 0 || o.prompt_cache <= 1) decision = "policy-settings";
+                        else if (rd_original_depth <= rd_from) decision = "no-deeper-checkpoint";
+                        else if (n - rd_from < o.prompt_cache_every) decision = "short-replay";
+                        else {
+                            fresh.observe(rd_from, o.prompt_cache_root);
+                            if (fresh.ignored_shallow) decision = "below-root";
+                        }
+                        sl.policy_learned = fresh.to_plain();
+                        std::fprintf(stderr, "strata serve: checkpoint adaptive decision: source=slot-read original_depth=%lld "
+                                             "resume=%lld replay=%lld decision=%s targets=%zu identity=fresh\n",
+                                     (long long) rd_original_depth, (long long) rd_from, (long long) (n - rd_from),
+                                     decision, fresh.targets.size());
+                    }
                     sl.active = true;
                     sl.req_gen = next_batch_gen++;
                     sl.x = (int32_t) ids[(size_t) rd_from];
@@ -21872,6 +21899,14 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            // Measure a selected chain before any move, filtering, or pruning; this is storage evidence, not identity.
+            auto adaptive_depth = [&](const std::vector<ConvCheckpoint>& chain) -> int64_t {
+                int64_t depth = 0;
+                if (ckpt_adaptive)
+                    for (const ConvCheckpoint& c : chain) depth = std::max(depth, (int64_t) c.ids.size());
+                return depth;
+            };
+            int64_t early_incoming_depth = 0;
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -21915,6 +21950,7 @@ int main(int argc, char** argv) {
                                              "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
                                      done[at].item.live.ids.size(),
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first);
+                        early_incoming_depth = adaptive_depth(done[at].item.checkpoints);
                         incoming.emplace(std::move(done[at].item));
                         taken = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
                         from_ssd = true;   // (not the RAM tier's: no borrowing, no take from it)
@@ -21964,6 +22000,7 @@ int main(int argc, char** argv) {
                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                        early_incoming_depth = adaptive_depth(image.checkpoints);
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
@@ -21972,8 +22009,28 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // Capture the source chains before take(), parking, slot moves, or prefix filtering can alter them.
+            // These depths are evidence about this request's reuse, not proof of logical conversation identity.
+            int64_t deepest_before_resume = 0;
+            if (ckpt_adaptive && resume > 0)
+                for (const ConvCheckpoint& k : checks)
+                    deepest_before_resume = std::max(deepest_before_resume, (int64_t) k.ids.size());
+            if (ckpt_adaptive && resume > 0 && lent_slot >= 0)
+                deepest_before_resume = adaptive_depth(bs[(size_t) lent_slot].checks);
+            const char* adaptive_source = resume <= 0 ? "cold" :
+                lent_slot >= 0 ? "lent-slot" : from_live ? "main-live" : "main-checkpoint";
+            const int64_t slot_original_depth = slot_source >= 0
+                ? adaptive_depth(bs[(size_t) slot_source].checks) : 0;
+            int64_t parked_original_depth = 0;
+            if (ckpt_adaptive) {
+                if (from_ssd && incoming) parked_original_depth = early_incoming_depth;
+                else if (const auto* source = conversations.find(parked.serial))
+                    parked_original_depth = adaptive_depth(source->checkpoints);
+            }
             bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
+            // Retain the logical sibling classification even if a guarded borrow becomes a whole-image take.
+            const bool adaptive_sibling_source = borrow;
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
@@ -22275,7 +22332,11 @@ int main(int argc, char** argv) {
                     checks.clear();
                     resume = 0;
                     from_live = false;
+                    deepest_before_resume = 0;
+                    adaptive_source = "slot-restore-failed";
                 } else {
+                    deepest_before_resume = slot_original_depth;
+                    adaptive_source = "slot";
                     ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(
                         bs[(size_t) slot_source].policy_learned);
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
@@ -22373,6 +22434,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                          "(gone); prefilling plainly\n");
                     borrow = false;
+                    deepest_before_resume = 0;
+                    adaptive_source = "parked-donor-gone";
                     err.clear();
                 } else {
                 if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
@@ -22399,6 +22462,8 @@ int main(int argc, char** argv) {
 #endif
                 resume = parked.tokens;
                 from_live = false;
+                deepest_before_resume = parked_original_depth;
+                adaptive_source = "parked-sibling-borrow";
                 conversations.count_borrow();
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
@@ -22458,6 +22523,9 @@ int main(int argc, char** argv) {
 #endif
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
+                deepest_before_resume = parked_original_depth;
+                adaptive_source = adaptive_sibling_source ? "parked-sibling-taken" :
+                                  from_ssd ? "ssd-or-writer" : "parked-taken";
                 if (!swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
@@ -22482,6 +22550,8 @@ int main(int argc, char** argv) {
 #endif
                 ckpt_learn = strata::core::checkpoint_policy::Learned{};
                 live_ok = false;
+                deepest_before_resume = 0;
+                adaptive_source = "incompatible-mode";
                 checks.clear();
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP
@@ -22491,13 +22561,7 @@ int main(int argc, char** argv) {
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
-            // Save how deep the old chain went BEFORE dropping the checkpoints whose state this request will rewrite.
-            // Measuring `checks` after off_path is empty of positions deeper than resume, so it could never teach the
-            // adaptive policy anything.
-            int64_t deepest_before_resume = 0;
-            if (ckpt_adaptive && resume > 0)
-                for (const ConvCheckpoint& k : checks)
-                    deepest_before_resume = std::max(deepest_before_resume, (int64_t) k.ids.size());
+            // The selected source's depth was captured before its chain could be moved, filtered, or pruned.
             auto off_path = [&](const ConvCheckpoint& c) {
                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
             };
@@ -22651,8 +22715,10 @@ int main(int argc, char** argv) {
                 }
             }
             conversations.limit_reuse(read_from);
-            // The selected resume is the prefix this request actually shares.  Targets past it belonged to an incompatible
-            // suffix (an edit, branch, or sibling history), so do not let them rank checkpoints on this conversation's path.
+            // This protocol supplies a prompt, not a persistent logical conversation identity. A matching prefix,
+            // slot, or whole parked image establishes reusable storage, not ownership of the donor's learned history.
+            // Start this request's learning fresh; it may learn its own replay position from the captured source depth.
+            if (ckpt_adaptive) ckpt_learn = strata::core::checkpoint_policy::Learned{};
             if (ckpt_adaptive) ckpt_learn.keep_through(resume);
             // The one fact this policy learns, from figures this request already knows: it resumed at `resume` while the
             // chain held checkpoints deeper than that (they do not cover this prompt's prefix) and must read at least one
@@ -22673,6 +22739,17 @@ int main(int argc, char** argv) {
                                      (long long) ckpt_learn.targets.size(), (long long) ckpt_learn.ignored_shallow);
                     }
                 }
+            }
+            if (ckpt_adaptive) {
+                const char* decision = resume <= 0 ? "no-resume" :
+                    o.prompt_cache_every <= 0 || o.prompt_cache <= 1 ? "policy-settings" :
+                    deepest_before_resume <= resume ? "no-deeper-checkpoint" :
+                    n - resume < o.prompt_cache_every ? "short-replay" :
+                    ckpt_learn.ignored_shallow ? "below-root" : "accepted";
+                std::fprintf(stderr, "strata serve: checkpoint adaptive decision: source=%s original_depth=%lld "
+                                     "resume=%lld replay=%lld decision=%s targets=%zu identity=fresh\n",
+                             adaptive_source, (long long) deepest_before_resume, (long long) resume,
+                             (long long) (n - resume), decision, ckpt_learn.targets.size());
             }
             pp_total = n;
             pp_from = read_from;
