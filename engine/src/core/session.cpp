@@ -114,6 +114,19 @@ uint64_t session_execution_arena_bytes(const ModelGeometry& g, int64_t max_cells
 
 static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                                   int64_t layer_lo, int64_t layer_hi, void* external_qsa) {
+    std::lock_guard<std::recursive_mutex> init_lock(qsa_init_mutex());
+    struct InitRollback {
+        QsaInitMark mark;
+        SessionState& s;
+        QsaState* created = nullptr;
+        bool committed = false;
+        ~InitRollback() {
+            if (committed) return;
+            qsa_init_rollback(mark);
+            delete[] created;
+            if (created) { s.qsa_states = nullptr; s.qsa_state_arena = nullptr; }
+        }
+    } rollback{qsa_init_mark(), s};
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -164,6 +177,7 @@ static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int
 #else
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
 #endif
+    rollback.created = s.qsa_states;
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -187,6 +201,7 @@ static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int
     // after the session initialization succeeds so it cannot displace the
     // previous registration on that failure path.
     if (s.qsa_alloc > 0 && !qsa_rope_publish_registration(g, s.qsa_states[s.qsa_ord0])) return 0;
+    rollback.committed = true;
     return used;
 }
 
@@ -289,8 +304,8 @@ void session_release(SessionState& s) {
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            qsa_rope_release_registration(s.qsa_states[j]);
+        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
+            qsa_rope_release_registration(s.qsa_states[s.qsa_ord0 + j]);
         }
 }
 

@@ -43,6 +43,7 @@
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -662,15 +663,16 @@ struct KvHostOps {
     }
     static void unmap_anonymous(void* p, size_t n) noexcept {
 #ifndef _WIN32
-        (void) munmap(p, n);
+        if (munmap(p, n) != 0) cleanup_failstop("munmap anonymous KV", (unsigned long long)(uintptr_t)p, errno);
 #else
         (void) p; (void) n;
 #endif
     }
     static void release_registered(void* p, size_t n) noexcept {
 #ifndef _WIN32
-        (void) cudaHostUnregister(p);
-        (void) munmap(p, n);
+        const cudaError_t e = cudaHostUnregister(p);
+        if (e != cudaSuccess) cleanup_failstop("cudaHostUnregister KV", (unsigned long long)(uintptr_t)p, (long long)e);
+        if (munmap(p, n) != 0) cleanup_failstop("munmap registered KV", (unsigned long long)(uintptr_t)p, errno);
 #else
         (void) p; (void) n;
 #endif
@@ -916,6 +918,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, bool publish_rope) {
+    std::lock_guard<std::recursive_mutex> init_lock(qsa_init_mutex());
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -1025,7 +1028,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (!staging) return 0;   // a partial pair is unwound before any view is published
     int32_t* const host_step = staging.step.get();
     int32_t* const host_pos = staging.pos.get();
-    qsa_staging_owners().push_back(std::move(staging));
     st.host_step = host_step;
     st.host_pos = host_pos;
     st.host_step[strata::kernels::kStepCount] = 0;
@@ -1034,10 +1036,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
+    KvHostAllocation allocation;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        KvHostAllocation allocation = kv_host_alloc(bytes);
+        allocation = kv_host_alloc(bytes);
         uint8_t* h = static_cast<uint8_t*>(allocation.get());
         uint8_t* d = nullptr;
         if (h == nullptr || cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess || d == nullptr) {
@@ -1048,10 +1051,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
-        // Ownership stays here, not in QsaState's borrowable pointer view. A
-        // failed alias lookup above releases the matching allocation automatically.
-        kv_host_owners().push_back(std::move(allocation));
-        g_kv_host_bytes += bytes;
+        // The local owner stays alive until all initialization succeeds.
         st.host_cpu_base = h;
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
@@ -1102,12 +1102,39 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // Reserve bookkeeping before publishing RoPE; moving the pool below then
     // cannot allocate after the registration has changed.
     if (pending_pool) g_pools.reserve(g_pools.size() + 1);
+    qsa_staging_owners().reserve(qsa_staging_owners().size() + 1);
+    if (allocation) kv_host_owners().reserve(kv_host_owners().size() + 1);
     if (publish_rope && !qsa_rope_publish_registration(g, st)) return 0;
+    qsa_staging_owners().push_back(std::move(staging));
+    if (allocation) {
+        g_kv_host_bytes += allocation.bytes();
+        kv_host_owners().push_back(std::move(allocation));
+    }
     if (pending_pool) {
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pending_pool));
     }
     return c.used;
+}
+
+std::recursive_mutex& qsa_init_mutex() {
+    static auto* mutex = new std::recursive_mutex();
+    return *mutex;
+}
+QsaInitMark qsa_init_mark() {
+    return {qsa_staging_owners().size(), kv_host_owners().size(), g_pools.size()};
+}
+void qsa_init_rollback(QsaInitMark mark) {
+    auto& staging = qsa_staging_owners();
+    auto& streaming = kv_host_owners();
+    if (mark.staging > staging.size() || mark.streaming > streaming.size() || mark.pools > g_pools.size())
+        cleanup_failstop("invalid QSA initialization ownership mark", 0, -1);
+    while (g_pools.size() > mark.pools) g_pools.pop_back();
+    while (streaming.size() > mark.streaming) {
+        g_kv_host_bytes -= streaming.back().bytes();
+        streaming.pop_back();
+    }
+    while (staging.size() > mark.staging) staging.pop_back();
 }
 
 bool qsa_rope_publish_registration(const ModelGeometry& g, QsaState& st) {

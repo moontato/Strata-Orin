@@ -42,6 +42,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <mutex>
 
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
@@ -340,6 +341,12 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
+// Session initialization is serialized with other QSA initialization. The
+// checkpoint covers only owners appended during an uncommitted session.
+std::recursive_mutex& qsa_init_mutex();
+struct QsaInitMark { size_t staging, streaming, pools; };
+QsaInitMark qsa_init_mark();
+void qsa_init_rollback(QsaInitMark mark);
 // Publish a successfully initialized owned table; borrowed states are a no-op.
 bool qsa_rope_publish_registration(const ModelGeometry& g, QsaState& st);
 // Registry-only release; does not free table backing or synchronize graph users.

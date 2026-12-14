@@ -21,10 +21,16 @@ head = r'''
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <vector>
 namespace strata::kernels { constexpr int NG_HIST=3, NG_HC_DIM=64; }
 namespace strata::core {
 struct QsaState { void* arena=nullptr; };
+struct QsaInitMark { size_t staging, streaming, pools; };
+int owners=0, rollback_count=0;
+std::recursive_mutex& qsa_init_mutex() {static std::recursive_mutex m; return m;}
+QsaInitMark qsa_init_mark() {return {(size_t)owners,0,0};}
+void qsa_init_rollback(QsaInitMark m) {owners=(int)m.staging; ++rollback_count;}
 struct GdnBuffers {};
 struct QsaBuffers {};
 struct MoeBuffers {};
@@ -41,11 +47,13 @@ uint64_t qsa_buffers_bytes(const ModelGeometry&, int64_t) {return 140;}
 uint64_t moe_buffers_bytes(const ModelGeometry&, int64_t) {return 271;}
 uint64_t block_buffers_bytes(const ModelGeometry&) {return 390;}
 void gdn_buffers_init(const ModelGeometry&,void*,GdnBuffers&) {}
-int qsa_calls=0, fail_qsa=0, publishes=0;
+int qsa_calls=0, fail_qsa=0, publishes=0, fail_publish=0;
 uint64_t qsa_state_init(const ModelGeometry&,int64_t,void* p,QsaState& s,const QsaState*,int64_t,bool publish) {
-  assert(!publish); s.arena=p; ++qsa_calls; return qsa_calls==fail_qsa ? 0 : 1;
+  assert(!publish); s.arena=p; ++qsa_calls;
+  if (qsa_calls==fail_qsa) return 0;
+  ++owners; return 1;
 }
-bool qsa_rope_publish_registration(const ModelGeometry&,QsaState&) {++publishes; return true;}
+bool qsa_rope_publish_registration(const ModelGeometry&,QsaState&) {++publishes; return !fail_publish;}
 void qsa_buffers_init(const ModelGeometry&,int64_t,void*,QsaBuffers&) {}
 void moe_buffers_init(const ModelGeometry&,int64_t,void*,MoeBuffers&) {}
 void block_buffers_init(const ModelGeometry&,void*,BlockBuffers&) {}
@@ -72,13 +80,21 @@ int main() {
   assert(external.qsa_state_arena==c && external.qsa_states[0].arena==c);
   assert(external.qsa_states[1].arena==(char*)c+qsa_state_bytes(g,cells,true));
   assert(normal.qsa_state_arena!=c && normal.qsa_alloc==external.qsa_alloc);
-  assert(publishes==2);
+  assert(publishes==2 && owners==4);
   SessionState failed_later;
   qsa_calls=0; fail_qsa=2;
   assert(!session_init(g,cells,k,a,failed_later,0,-1));
-  assert(publishes==2); // a later QSA failure cannot publish the primary table
-  delete[] failed_later.qsa_states;
-  fail_qsa=0;
+  assert(publishes==2 && owners==4 && rollback_count==1); // prior layers were rolled back
+  assert(failed_later.qsa_states==nullptr);
+  SessionState failed_first;
+  qsa_calls=0; fail_qsa=1;
+  assert(!session_init(g,cells,k,a,failed_first,0,-1));
+  assert(owners==4 && rollback_count==2 && publishes==2 && !failed_first.qsa_states);
+  SessionState failed_publication;
+  qsa_calls=0; fail_qsa=0; fail_publish=1;
+  assert(!session_init(g,cells,k,a,failed_publication,0,-1));
+  assert(owners==4 && rollback_count==3 && publishes==3 && !failed_publication.qsa_states);
+  fail_publish=0;
   SessionState bad;
   assert(!session_init_external_qsa(g,cells,k,b,scratch-1,c,qbytes,bad,0,-1));
   assert(!session_init_external_qsa(g,cells,k,b,scratch,c,qbytes-1,bad,0,-1));
