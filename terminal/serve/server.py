@@ -3846,7 +3846,10 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()
+                except (OSError, ValueError):          # the child can close its end before the server tears down its pipes
+                    pass
         self.stopped = True
 
     def shutdown(self):
