@@ -203,15 +203,15 @@ if(STRATA_BUILD_TESTS)
     # The shared floor counted once: the cap above and --vram-reserve-mib keep the same bytes on a board whose
     # graphics memory is system RAM, and the operator's Orin run of 2026-12-13 showed what counting them twice does
     # (0 resident experts, 48.3% CPU routing, 25.2 tok/s against 3,045 slots and 33.0 tok/s uncapped).  The guard
-    # compiles the sizing code as generate.cpp holds it and runs it against those figures; its negative mutates a copy
-    # thirteen ways.
+    # compiles the sizing code as generate.cpp holds it and runs it against those figures, including a successful cap
+    # read followed by a failed first-sizing read; its negative mutates a copy twenty ways.
     add_test(NAME uma_reserve_single_count COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_reserve_single_count.py)
     set_tests_properties(uma_reserve_single_count PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME uma_reserve_single_count_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_uma_reserve_single_count_negative.py)
     set_tests_properties(uma_reserve_single_count_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
-    # --checkpoint-policy adaptive (docs/CHECKPOINT_RETENTION.md): the policy switch, the position the engine records and
-    # the retention choice, sliced out of src/program/generate.cpp and compiled against the headers they use; its own
-    # negative mutates a copy eleven ways.
+    # --checkpoint-policy adaptive (docs/CHECKPOINT_RETENTION.md): the policy switch, the pre-prune chain depth, the
+    # position the engine records and the retention choice, sliced out of src/program/generate.cpp and compiled against
+    # the headers they use; the negative mutates a copy twenty-seven ways.
     add_test(NAME checkpoint_policy_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_checkpoint_policy_block_compile.py)
     set_tests_properties(checkpoint_policy_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME checkpoint_policy_block_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_checkpoint_policy_block_compile_negative.py)

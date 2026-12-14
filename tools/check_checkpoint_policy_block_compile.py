@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """--checkpoint-policy adaptive, compiled and run as src/program/generate.cpp holds it.
 
-generate.cpp itself needs a CUDA toolkit this machine has not got, so the three pieces this policy touches are sliced
+generate.cpp itself needs a CUDA toolkit this machine has not got, so the four pieces this policy touches are sliced
 out of the file at their own markers and compiled against the real headers they use
 (include/strata/program/conv_cache.hpp, include/strata/core/checkpoint_policy.hpp) and a small stand-in for what they
 read (a checkpoint chain, the options, the request's token counts).  Nothing here runs a model, a GPU or a conversation:
@@ -22,6 +22,8 @@ SWITCH_START = 'static const char* kCkptPolicyEnv = std::getenv("STRATA_CHECKPOI
 SWITCH_END = '(docs/CHECKPOINT_RETENTION.md)\\n");'
 VICTIM_START = 'const size_t victim = o.prompt_cache_spread'
 VICTIM_END = 'tail_flags.get(), pin_flags.get());'
+DEEPEST_START = "int64_t deepest_before_resume = 0;"
+DEEPEST_END = "deepest_before_resume = std::max(deepest_before_resume, (int64_t) k.ids.size());"
 LEARN_START = 'if (ckpt_adaptive && o.prompt_cache_every > 0 && o.prompt_cache > 1) {'
 LEARN_END_AFTER = '\n            pp_total = n;'      # where the sliced block ends in generate.cpp: its own closing braces
 
@@ -39,6 +41,7 @@ def slice_between(src, start, end, tail=""):
 
 
 PREAMBLE = r"""
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +59,7 @@ struct Opts {
     int64_t prompt_cache_root = CASE_ROOT;
 };
 static Opts o;
+static strata::core::checkpoint_policy::Learned ckpt_learn;
 static std::vector<ConvCheckpoint> checks;
 static std::vector<uint64_t> stamps;
 static std::vector<int64_t> lens;          // the chain's token counts, as generate.cpp builds them for the policy
@@ -109,6 +113,8 @@ BODY = r"""
 """
 
 LEARN_BODY = r"""
+    // ---- the old chain's depth is captured before off_path drops its suffix ----
+{DEEP}
     // ---- what the engine records about this request, sliced from generate.cpp ----
 {LEARN}
     std::printf("targets %zu, ignored %lld, observed %lld\n", ckpt_learn.targets.size(),
@@ -164,6 +170,10 @@ CASES = [
      dict(CASE_POLICY_FLAG="true", CASE_PRE=0, CASE_EVERY=16384, CASE_CACHE=5, CASE_ROOT=2048,
           CASE_RESUME=8000, CASE_N=40000, CASE_TAIL="{}", CASE_PIN="{}"),
      dict(where="learn", must=["reuse stopped at 8000 tokens", "targets 1"], must_not=[])),
+    ("a cold read at token zero does not learn from the previous chain's depth",
+     dict(CASE_POLICY_FLAG="true", CASE_PRE=0, CASE_EVERY=16384, CASE_CACHE=5, CASE_ROOT=2048,
+          CASE_RESUME=0, CASE_N=40000, CASE_TAIL="{}", CASE_PIN="{}"),
+     dict(where="learn", must=["targets 0", "observed 0"], must_not=["reuse stopped at"])),
     ("an unrecognised STRATA_CHECKPOINT_POLICY value is reported, not guessed",
      dict(CASE_POLICY_FLAG="false", CASE_PRE=40000, CASE_EVERY=16384, CASE_CACHE=5, CASE_ROOT=2048,
           CASE_RESUME=8000, CASE_N=40000, CASE_TAIL="{}", CASE_PIN="{}"),
@@ -196,7 +206,9 @@ def main():
     li = src.find(LEARN_START)
     lj = src.find(LEARN_END_AFTER, li) if li >= 0 else -1
     learn = src[li:lj] if li >= 0 and lj >= 0 else None
-    for what, piece in (("the policy switch", switch), ("the victim selection", victim), ("the record", learn)):
+    deepest = slice_between(src, DEEPEST_START, DEEPEST_END)
+    for what, piece in (("the policy switch", switch), ("the victim selection", victim),
+                        ("the pre-prune chain depth", deepest), ("the record", learn)):
         if piece is None:
             print(f"FAIL: {what} is not in generate.cpp where this guard reads it: the code this guard exists to check "
                   f"is gone or renamed")
@@ -259,6 +271,73 @@ def main():
         print("FAIL: --checkpoint-policy is not parsed: the policy can only be reached through an environment variable, "
               "which is not what the help text says")
         return 1
+    # Ownership is the part a pure victim test cannot see: the learned positions must move with the chain that taught
+    # them, not stay on the server loop and silently change the next independent conversation's victim.
+    cache_h = ROOT / "engine" / "include" / "strata" / "core" / "conversation_cache.hpp"
+    if not cache_h.is_file():
+        print("FAIL: SavedConversation's owner header is missing: parked retention state has nowhere to live")
+        return 1
+    cache_src = cache_h.read_text(encoding="utf-8")
+    lifecycle = [
+        ("the main session's state is established before park_source is built",
+         src.find("checkpoint_policy::Learned ckpt_learn;") < src.find("struct ParkSource")),
+        ("ParkSource carries a value copy of the learned state", "checkpoint_policy::LearnedPlain policy_learned;" in src),
+        ("SavedConversation owns the parked state by value", "checkpoint_policy::LearnedPlain policy_learned;" in cache_src),
+        ("a main-session park takes the current chain's state", "ckpt_learn.to_plain(), loop_key_cached" in src and
+         "ckpt_learn.to_plain(), ss" in src),
+        ("park_source stores the state on the image it captures", "image.policy_learned = src.policy_learned;" in src),
+        ("each batch slot owns its own state", src.count("checkpoint_policy::LearnedPlain policy_learned;") >= 2),
+        ("parking a slot uses that slot's state, not the main session's", "sl.checks, sl.cvec, sl.policy_learned" in src),
+        ("a valid parked restore gives the main session its own targets",
+         "Learned::from_plain(incoming->policy_learned)" in src),
+        ("the host-K/V swap parks the outgoing conversation's state before it is exchanged",
+         "outgoing.policy_learned = ckpt_learn.to_plain();" in src),
+        ("a borrowed prefix from an independent sibling starts empty and leaves the donor's state alone",
+         "This request is a sibling that borrowed only a shared prefix" in src and
+         "ckpt_learn = strata::core::checkpoint_policy::Learned{};\n                cvec_cached = donor->cvec;" in src),
+        ("a slot source installs the state of the chain it returned",
+         "Learned::from_plain(\n                        bs[(size_t) slot_source].policy_learned)" in src),
+        ("a batch admission transfers the current conversation into its new slot",
+         "sl.policy_learned = ckpt_learn.to_plain();   // the learned targets go with the chain put in this slot" in src),
+        ("a cancelled partial prompt read carries its current state into the slot it resumes in",
+         "sl.policy_learned = ckpt_learn.to_plain();\n                        sl.cached = true;\n                        sl.partial = true;" in src),
+        ("a slot read/reassignment preserves the state of the conversation it is continuing",
+         "const auto held_policy = sl.policy_learned;" in src and "sl.policy_learned = held_policy;" in src),
+        ("a cold or incompatible history clears the prior conversation's targets",
+         (lambda a, b: 0 <= a < b and "ckpt_learn = strata::core::checkpoint_policy::Learned{};" in src[a:b])(
+             src.find("if (resume == 0) {\n                // No source supplied compatible conversation state"),
+             src.find("strata::core::session_zero(ss, g, nullptr, main_cs);",
+                      src.find("if (resume == 0) {\n                // No source supplied compatible conversation state")))),
+        ("the old chain's deepest state is captured before off-path checkpoints are dropped, and only for a real resume",
+         (lambda a, b, c: 0 <= a < b < c)(src.find(DEEPEST_START), src.find("auto off_path =", src.find(DEEPEST_START)),
+                                             src.find("checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());",
+                                                      src.find("auto off_path =", src.find(DEEPEST_START)))) and
+         "if (ckpt_adaptive && resume > 0)" in deepest and "deepest_before_resume > resume" in learn),
+        ("a branch prunes targets deeper than the shared prefix it actually resumed from",
+         "ckpt_learn.keep_through(resume);" in src),
+        ("a steering-mode change clears targets learned for the old history",
+         "if (want_cvec != cvec_cached)" in src and "ckpt_learn = strata::core::checkpoint_policy::Learned{};\n                live_ok = false;" in src),
+        ("a disk session restore starts without in-memory learned policy state",
+         "Session files intentionally do not serialize adaptive-retention learning" in src),
+        ("non-finite state flush clears learned targets with the live chain",
+         "ckpt_learn = strata::core::checkpoint_policy::Learned{};\n                checks.clear();\n                tail_ckpt_len = -1;" in src),
+        ("a non-finite batch slot is not kept with its old targets", "sl.policy_learned = {};" in src),
+        ("a running slot flushed for non-finite state drops its targets before it finishes",
+         "sl.tainted = true;\n                        sl.policy_learned = {};" in src),
+        ("a cached slot discarded by the non-finite flush loses its targets",
+         "sl.partial = false;\n                        sl.policy_learned = {};" in src),
+        ("a parked slot invalidated by fixed-graph padding cannot leave stale targets behind",
+         "park_slot((int) b);\n                        bs[b].cached = false;\n                        bs[b].policy_learned = {};" in src),
+    ]
+    for what, ok in lifecycle:
+        if not ok:
+            print(f"FAIL: {what}: the retention state is not attached to the same ownership transition as its checkpoint chain")
+            return 1
+    if "persistent SSD index formats do not serialize it" not in cp.read_text(encoding="utf-8"):
+        print("FAIL: the policy state no longer says session-file and persistent SSD formats do not carry it: a restart "
+              "must not pretend it restored targets it did not save")
+        return 1
+
     if "checkpoint_at(" in learn:
         print("FAIL: the record block saves a checkpoint: this policy chooses which of the existing ones leaves, it does "
               "not create any")
@@ -275,7 +354,7 @@ def main():
             body_head = PREAMBLE.replace("CASE_POLICY_FLAG", defs["CASE_POLICY_FLAG"])
             body = body_head + "\n" + switch + "\n"
             if expect["where"] == "learn":
-                body += LEARN_BODY.replace("{LEARN}", learn)
+                body += LEARN_BODY.replace("{DEEP}", deepest).replace("{LEARN}", learn)
             else:
                 body += BODY.replace("{VICTIM}", victim)
             body = body.replace("o.prompt_cache_spread", "CASE_SPREAD ? true : o.prompt_cache_spread")

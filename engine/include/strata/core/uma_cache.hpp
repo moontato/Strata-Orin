@@ -97,6 +97,53 @@ inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t alre
     return keep > (uint64_t) 0x7fffffff ? (int64_t) 0x7fffffff : (int64_t) keep;
 }
 
+/// ONE OBSERVATION, BOTH FIGURES.  A cache sizing needs two numbers from the same instant: what the board has free to
+/// price against, and what the sizing must keep out of it.  They used to be computed separately - the free figure
+/// falling back to the raw device reading when the shared-RAM reading failed, while the reserve kept the discount a
+/// previous successful reading had earned - and the pair then described no instant at all: raw bytes with a reserve
+/// already lowered by a floor this reading did not confirm, which on the board this cap exists for is a budget bigger
+/// than the pool.  A caller gets both from this function, once per observation, and re-calls it at every re-read.
+struct SharedCacheBudget {
+    uint64_t free_bytes = 0;      ///< what a sizing may price against in this observation
+    uint64_t taken_bytes = 0;     ///< what this observation's shared floor withheld from the device's figure
+    uint64_t floor_bytes = 0;     ///< max(taken, asked): the pool this observation holds for the system
+    int64_t reserve_mib = 0;      ///< what the sizing still has to keep out of `free_bytes` itself
+    bool binds = false;           ///< the shared floor is the binding number in this observation
+};
+
+/// The pair as one shared-RAM observation gives it: `device_free` (what the device reports free), `host_available`
+/// (MemAvailable as this build reads it), `desktop_reserve` (STRATA_UMA_RESERVE_GIB or its default) and
+/// `reserve_asked_mib` (the engine's --vram-reserve-mib).  When the floor does not bind in this observation the pair is
+/// the device's own figure with the reserve asked in full: a cap that binds nothing takes nothing.
+inline SharedCacheBudget shared_cache_budget(uint64_t device_free, uint64_t host_available, uint64_t desktop_reserve,
+                                             int64_t reserve_asked_mib) {
+    SharedCacheBudget b;
+    const uint64_t asked = (uint64_t) (reserve_asked_mib > 0 ? reserve_asked_mib : 0);
+    if (desktop_reserve == 0 || !uma_cap_binds(device_free, host_available, desktop_reserve)) {
+        b.free_bytes = device_free;
+        b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);
+        return b;
+    }
+    const uint64_t capped = uma_cap_free_bytes(device_free, host_available, desktop_reserve);
+    const SharedFloor sf = shared_floor_once(device_free - capped, asked << 20);
+    b.binds = true;
+    b.free_bytes = capped;
+    b.taken_bytes = sf.taken_bytes;
+    b.floor_bytes = sf.floor_bytes;
+    b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, sf.taken_bytes);
+    return b;
+}
+
+/// The pair when the shared-RAM observation could not be made at all: the device's raw figure and its reserve asked in
+/// FULL.  It is the sizing the engine had before this cap existed, and it is the only pair an unconfirmed floor may
+/// produce - the raw figure with the reserve already discounted is a budget that was never observed by anything.
+inline SharedCacheBudget shared_cache_budget_unobserved(uint64_t device_free, int64_t reserve_asked_mib) {
+    SharedCacheBudget b;
+    b.free_bytes = device_free;
+    b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);
+    return b;
+}
+
 /// WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board, and whether the shared pool has it.
 /// `bytes_per_token` is the KV cost of one session's token (the caller's own figure: for the Q4 GGUF engine's INT8 KV
 /// it is 2 * n_head_kv * head_dim bytes plus one fp16 scale per 64 elements, in the QSA layers only - 10,560 B/token

@@ -10108,35 +10108,79 @@ int main(int argc, char** argv) {
     // What the cap took is recorded here, and every later pricing of the cache - and every re-read of "what this device
     // has free" - reads it back, so the same accounting holds from the first sizing to the last.  With
     // STRATA_UMA_CAP_FREE unset nothing is recorded and both helpers below return exactly what they replace.
-    uint64_t shared_floor_taken = 0;
-    bool shared_cap_active = false;
-    auto shared_ram_telemetry = [&](int& dev_out, strata::core::detail::HostMemory& host_out) -> bool {
+    uint64_t shared_floor_taken = 0;      // what the LATEST shared-RAM observation withheld (0 when none confirmed it)
+    bool shared_cap_armed = false;        // STRATA_UMA_CAP_FREE accepted on an integrated device: every sizing re-observes
+    bool budget_note_shown = false;       // the fallback line is said once, not at each of the eight sizings
+    enum class SharedRead { Ok, NotIntegrated, Failed };
+    auto shared_ram_read = [&](strata::core::detail::HostMemory& host_out, std::string& why_out) -> SharedRead {
         int dev = 0, integrated = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess || !integrated) {
-            (void) cudaGetLastError(); return false;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); why_out = "cudaGetDevice failed"; return SharedRead::Failed; }
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+            (void) cudaGetLastError(); why_out = "the device would not answer cudaDevAttrIntegrated"; return SharedRead::Failed;
         }
+        if (!integrated) { (void) cudaGetLastError(); why_out = "the device does not report itself integrated"; return SharedRead::NotIntegrated; }
         strata::core::detail::HostMemory hm{};
-        if (!strata::core::detail::host_available_memory(hm)) { (void) cudaGetLastError(); return false; }
-        dev_out = dev; host_out = hm;
-        return true;
+        if (!strata::core::detail::host_available_memory(hm)) { (void) cudaGetLastError(); why_out = "the host's available memory could not be read"; return SharedRead::Failed; }
+        host_out = hm;
+        return SharedRead::Ok;
     };
-    // What a cache sizing may price against: what the device reports free, lowered the way the cap below lowered it.
-    // A re-read after an allocation is a new reading, so the RAM figure is re-read too; the cap is re-applied to it.
-    auto cache_free_bytes = [&]() -> size_t {
-        const size_t raw = strata::core::device_free_bytes();
-        if (!shared_cap_active) return raw;
-        int dev = 0;
+    // ONE OBSERVATION, BOTH FIGURES (core/uma_cache.hpp, shared_cache_budget).  A sizing prices against what the board
+    // has free AND keeps its reserve out of that same pool.  Read separately - the free figure giving up on a failed
+    // shared-RAM reading while the reserve kept the discount an earlier successful reading had earned - the pair
+    // described no instant at all: raw bytes with a floor already taken out for a board this reading could not see.
+    // Every re-read after an allocation calls this once and takes BOTH numbers from the answer.
+    struct CacheBudget {
+        strata::core::SharedCacheBudget s;   // free_bytes, reserve_mib, taken_bytes, floor_bytes, binds
+        bool observed = false;               // the shared-RAM reading behind these two figures succeeded
+        bool owns_free_figure = false;        // the armed cap supplies raw fallback too when this observation fails
+        bool refused = false;                // STRATA_MEM_ADMIT=strict: the reading this start needs is unavailable
+    };
+    auto cache_budget = [&](bool need_free_figure = true) -> CacheBudget {
+        CacheBudget cb;
+        // The first sizing already has `free_b` from above when the cap is off; do not add a device query to that
+        // unchanged default path just to obtain the reserve. Re-reads and every armed-cap sizing still read their own pair.
+        const size_t raw = (shared_cap_armed || need_free_figure) ? strata::core::device_free_bytes() : 0;
+        if (!shared_cap_armed) {
+            // No cap on this start: the reserve is kept in full. A later re-read asks for `need_free_figure` and gets
+            // the device's own figure; the first sizing already has the unchanged `free_b` from above. Nothing of the host is read here.
+            if (need_free_figure)
+                cb.s = strata::core::shared_cache_budget_unobserved((uint64_t) raw, (int64_t) o.vram_reserve_mib);
+            else
+                cb.s.reserve_mib = strata::core::shared_floor_reserve_mib((int64_t) o.vram_reserve_mib, 0);
+            shared_floor_taken = 0;
+            return cb;
+        }
+        // The cap owns the free figure for this start even when its latest reading fails: in that case the paired
+        // unobserved budget is raw device free plus the full reserve, never the cap-block's earlier capped `free_b`.
+        cb.owns_free_figure = true;
         strata::core::detail::HostMemory hm{};
-        if (!shared_ram_telemetry(dev, hm)) return raw;
-        const uint64_t floor = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
-        return (size_t) strata::core::uma_cap_free_bytes((uint64_t) raw, (uint64_t) hm.available, floor);
-    };
-    // The engine's own keep-free reserve, less the part the shared floor already keeps.  What the engine really
-    // allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - is priced where
-    // it is priced, in full: those are allocations, not a second headroom on a headroom already held.
-    auto reserve_mib_after_floor = [&]() -> int64_t {
-        return strata::core::shared_floor_reserve_mib((int64_t) o.vram_reserve_mib, shared_floor_taken);
+        std::string why;
+        const SharedRead rd = shared_ram_read(hm, why);
+        if (rd != SharedRead::Ok) {
+            // A floor this start armed is not credited here: an observation that could not be made confirms nothing,
+            // and the only pair an unconfirmed floor may produce is the one the engine had before the cap existed.
+            cb.s = strata::core::shared_cache_budget_unobserved((uint64_t) raw, (int64_t) o.vram_reserve_mib);
+            shared_floor_taken = 0;
+            if (rd == SharedRead::Failed && adm == strata::core::admission::Mode::Strict) {
+                (void) strict_keeps_what_was_asked("STRATA_UMA_CAP_FREE armed a shared-RAM floor and this sizing cannot read it: " + why);
+                cb.refused = true;
+                return cb;
+            }
+            if (!budget_note_shown) {
+                budget_note_shown = true;
+                std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: %s, so this sizing prices the "
+                                     "device's raw %.2f GiB and keeps the whole %d MiB reserve: a floor an earlier reading "
+                                     "took is not carried into a reading that cannot confirm it%s\n",
+                             why.c_str(), (double) raw / 1073741824.0, o.vram_reserve_mib,
+                             rd == SharedRead::NotIntegrated ? " (a device that is not integrated has no shared floor to keep)" : "");
+            }
+            return cb;
+        }
+        const uint64_t floor_ask = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
+        cb.s = strata::core::shared_cache_budget((uint64_t) raw, (uint64_t) hm.available, floor_ask, (int64_t) o.vram_reserve_mib);
+        shared_floor_taken = cb.s.taken_bytes;   // re-observed every time: a cap that binds nothing here takes nothing
+        cb.observed = true;
+        return cb;
     };
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
@@ -10238,11 +10282,24 @@ int main(int argc, char** argv) {
             // The AUTO size only, as in the HIP block: --expert-cache N is kept as asked.  Unset or 0: the last release's sizing.
             const char* cap_on = std::getenv("STRATA_UMA_CAP_FREE");
             if (cap_on != nullptr && cap_on[0] == '1') {
-                int cd = 0, integrated = 0;
                 strata::core::detail::HostMemory ch{};
-                if (cudaGetDevice(&cd) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, cd) == cudaSuccess && integrated &&
-                    strata::core::detail::host_available_memory(ch)) {
+                std::string why;
+                const SharedRead rd = shared_ram_read(ch, why);
+                if (rd == SharedRead::Failed) {
+                    // The cap was asked for and the board will not say what it has.  Strict mode does not run the start
+                    // without the reading the cap needs; advisory sizes from the device's figure, as the last release did.
+                    shared_cap_armed = false;
+                    if (!strict_keeps_what_was_asked("STRATA_UMA_CAP_FREE=1 asks for a shared-RAM cap and it cannot be read: " + why))
+                        return 1;
+                    std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: %s: the cap does not run on "
+                                         "this start and the cache is sized from the device's own figure\n", why.c_str());
+                } else if (rd == SharedRead::NotIntegrated) {
+                    shared_cap_armed = false;   // not a shared board: there is no shared floor here to keep
+                } else {
+                    // Armed for the whole start, whether or not the floor binds in THIS reading: every later sizing
+                    // re-observes (shared_cache_budget), so a board that becomes the binding one after an allocation is
+                    // capped then, and a board that stops being it gives the reserve back instead of keeping a discount.
+                    shared_cap_armed = true;
                     const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
                     if (reserve > 0 && strata::core::uma_cap_binds((uint64_t) free_b, (uint64_t) ch.available, reserve)) {
                         const uint64_t capped = strata::core::uma_cap_free_bytes((uint64_t) free_b, (uint64_t) ch.available, reserve);
@@ -10253,7 +10310,6 @@ int main(int argc, char** argv) {
                         const strata::core::SharedFloor sf =
                             strata::core::shared_floor_once((uint64_t) free_b - capped, (uint64_t) o.vram_reserve_mib << 20);
                         shared_floor_taken = sf.taken_bytes;
-                        shared_cap_active = true;
                         std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: this GPU shares the system's "
                                              "memory: %.2f GiB free on the GPU, but the OS has %.2f GiB available and %.2f GiB stay "
                                              "for the system, so the cache is sized from %.2f GiB (STRATA_UMA_RESERVE_GIB changes the "
@@ -10269,8 +10325,6 @@ int main(int argc, char** argv) {
                                      (double) sf.remaining_bytes / 1073741824.0, (double) sf.floor_bytes / 1073741824.0);
                         free_b = (size_t) capped;
                     }
-                } else {
-                    (void) cudaGetLastError();
                 }
             }
         }
@@ -10335,9 +10389,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        // o.vram_reserve_mib less whatever the shared-RAM cap already kept out of free_b (0 when it did not run): the
-        // floor once, and prefill_mib / mtp_bind / pipe_first - real allocations, not headroom - still in full.
-        const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // With the opt-in cap, one cache_budget reading supplies both figures this sizing uses. With the cap off, leave
+        // the last release's initial free_b alone and keep the reserve in full without adding another device read.
+        // o.vram_reserve_mib less whatever the shared floor took in THIS reading (0 when nothing did), and prefill_mib /
+        // mtp_bind / pipe_first - real allocations, not headroom - still in full.
+        const CacheBudget cb0 = cache_budget(shared_cap_armed);
+        if (cb0.refused) return 1;
+        if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;   // including raw fallback when its re-read fails
+        const int64_t reserve = ((cb0.s.reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
         // smaller IQ/K layers. Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -10480,7 +10539,10 @@ int main(int argc, char** argv) {
             const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+                // the NEW reserve, less the part the shared floor already keeps: r replaces the ask, it is not a second
+                // claim on the pool the cap lowered (shared_floor_reserve_mib is the same rule as everywhere else here)
+                const int64_t keep_r = strata::core::shared_floor_reserve_mib((int64_t) r, shared_floor_taken);
+                int64_t s2 = ((int64_t) free_b - ((((int64_t) keep_r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
                 std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
@@ -10528,15 +10590,22 @@ int main(int argc, char** argv) {
             std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
             std::string herr;
             if (native_head.to_host(herr)) {
-                free_b = cache_free_bytes();   // the same floor as every other sizing here, not the raw reading
-                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+                // A fresh reading with the reserve that goes with it.  `reserve` above was computed before the head
+                // moved and before everything allocated since; pricing a new reading against that reserve is the same
+                // two-instants pair, in the other direction.
+                const CacheBudget cb = cache_budget();
+                if (cb.refused) return 1;
+                free_b = (size_t) cb.s.free_bytes;   // the same floor as every other sizing here, not the raw reading
+                const int64_t reserve_now = ((cb.s.reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve_now, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
                 if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
                     const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
                     if (fit_mib >= kSmallReserveMib) {
                         const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                        s4 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+                        const int64_t keep_r = strata::core::shared_floor_reserve_mib((int64_t) r, shared_floor_taken);   // as above
+                        s4 = ((int64_t) free_b - ((((int64_t) keep_r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
                         if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
                         o.vram_reserve_mib = r;
                         reserve_adapted = true;
@@ -10553,7 +10622,9 @@ int main(int argc, char** argv) {
             std::getenv("STRATA_SPILL_OFF") == nullptr) {
             // Track 6A (#525): 4 GB VRAM cap (k_floor = 0). If dense trunk + KV fit and small owned prefill buffers
             // fit in the remaining VRAM, run cleanly with 0 VRAM expert slots (100% experts from host RAM + PCIe share).
-            const size_t fb0 = cache_free_bytes();   // what this board can actually give, as the sizing priced it
+            const CacheBudget cb0f = cache_budget();   // what this board can actually give, as the sizing priced it
+            if (cb0f.refused) return 1;
+            const size_t fb0 = (size_t) cb0f.s.free_bytes;
             int64_t pick_c0 = 0, pick_own0 = 0;
             for (const int64_t c : {(int64_t) 512, (int64_t) 256, (int64_t) 128}) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
@@ -10599,9 +10670,11 @@ int main(int argc, char** argv) {
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
-        free_b = cache_free_bytes(); (void) total_b;
+        const CacheBudget cb = cache_budget(); (void) total_b;
+        if (cb.refused) return 1;
+        free_b = (size_t) cb.s.free_bytes;
         const int64_t prefill_mib = owned_prefill_mib();
-        const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + pipe_first;
+        const int64_t reserve = ((cb.s.reserve_mib + prefill_mib) << 20) + pipe_first;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) nibble_max_slot_bytes(), 0);
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
@@ -10625,8 +10698,10 @@ int main(int argc, char** argv) {
 #else
     if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
 #endif
-        const size_t free_b = cache_free_bytes();
-        const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;
+        const CacheBudget cb = cache_budget();
+        if (cb.refused) return 1;
+        const size_t free_b = (size_t) cb.s.free_bytes;
+        const size_t room_keep = (size_t) cb.s.reserve_mib << 20;
         const size_t free_room = free_b > room_keep ? free_b - room_keep : 0;
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
@@ -10645,11 +10720,13 @@ int main(int argc, char** argv) {
         }
     }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
-        const size_t free_b = cache_free_bytes();   // the same reading - and the same floor - the shared-cache sizing uses
+        const CacheBudget cb = cache_budget();   // the same reading - and the same floor - the shared-cache sizing uses
+        if (cb.refused) return 1;
+        const size_t free_b = (size_t) cb.s.free_bytes;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
-        const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;
+        const size_t room_keep = (size_t) cb.s.reserve_mib << 20;
         size_t free_room = free_b > room_keep ? free_b - room_keep : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
@@ -10672,14 +10749,16 @@ int main(int argc, char** argv) {
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
-        free_b = cache_free_bytes(); (void) total_b;
+        const CacheBudget cb = cache_budget(); (void) total_b;
+        if (cb.refused) return 1;
+        free_b = (size_t) cb.s.free_bytes;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) reserve_mib_after_floor() << 20) + (size_t) pipe_first +
+        const size_t keep_free = ((size_t) cb.s.reserve_mib << 20) + (size_t) pipe_first +
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
@@ -10723,8 +10802,10 @@ int main(int argc, char** argv) {
                 for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
                 const int64_t chunk = std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
                 const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
-                const size_t fb = cache_free_bytes();
-                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - reserve_mib_after_floor() - (int64_t) (pipe_first >> 20) : 0;
+                const CacheBudget cb = cache_budget();
+                if (cb.refused) return 1;
+                const size_t fb = (size_t) cb.s.free_bytes;
+                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - cb.s.reserve_mib - (int64_t) (pipe_first >> 20) : 0;
                 const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
                 std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
                                      "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
@@ -15704,11 +15785,15 @@ int main(int argc, char** argv) {
         };
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
+        // The main session's learned retention targets belong to its current checkpoint chain, not to this server loop.
+        // Batch slots and parked images carry their own copies below; this one moves with the main session.
+        strata::core::checkpoint_policy::Learned ckpt_learn;
         struct ParkSource {
             const std::vector<int32_t>& ids;
             const std::vector<ImgKey>& imgs;
             std::vector<ConvCheckpoint>& checks;          ///< moved apart into stage parts for the capture, put back after
             bool cvec;
+            strata::core::checkpoint_policy::LearnedPlain policy_learned;
 #ifdef STRATA_WITH_LOOP
             uint64_t loop_key;
 #endif
@@ -15983,6 +16068,7 @@ int main(int argc, char** argv) {
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
+                image.policy_learned = src.policy_learned;   // the policy travels with the checkpoint chain it learned from
                 size_t reused_bytes = 0;
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
                 // (the ones this request drops refill the pool right after); what is left goes back
@@ -16064,9 +16150,9 @@ int main(int argc, char** argv) {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
-            ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
+            ParkSource src{live, live_imgs, checks, cvec_cached, ckpt_learn.to_plain(), loop_key_cached, ss, {},
 #else
-            ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
+            ParkSource src{live, live_imgs, checks, cvec_cached, ckpt_learn.to_plain(), ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
@@ -16096,7 +16182,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_CHECKPOINT_POLICY='%s' is neither 'fixed' nor 'adaptive': "
                                      "the checkpoint retention stays fixed\n", kCkptPolicyEnv);
         }
-        strata::core::checkpoint_policy::Learned ckpt_learn;   // where this conversation had to replay from
         if (ckpt_adaptive)
             std::fprintf(stderr, "strata serve: --checkpoint-policy adaptive: nothing is learned yet, so the retention is "
                                  "the plain most-recently-used rule until a request has to replay; the policy chooses only "
@@ -18578,6 +18663,8 @@ int main(int argc, char** argv) {
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
+            // Learned retention targets follow this slot's checkpoint chain across requests and slot reuse.
+            strata::core::checkpoint_policy::LearnedPlain policy_learned;
             uint64_t req_gen = 0;          ///< monotonic request identity for recycled-slot suffix isolation
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP / DFlash2 / Suffix proposal
@@ -19021,9 +19108,9 @@ int main(int argc, char** argv) {
             const size_t n_st = stages.size();
             static const std::vector<ImgKey> no_imgs;
 #ifdef STRATA_WITH_LOOP
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
+            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, sl.policy_learned, 0, *bslot_ss[0][(size_t) b], {},
 #else
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
+            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, sl.policy_learned, *bslot_ss[0][(size_t) b], {},
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
@@ -19064,6 +19151,7 @@ int main(int argc, char** argv) {
             // the conversation cache would not park it; cache-eligible conversations keep their normal fallback.
             if (sl.cached && conversations.enabled() && conversations.wants((int64_t) sl.ids.size())) return;
             sl.cached = false;
+            sl.policy_learned = {};
             strata::kernels::SamplerParams greedy{};
             greedy.temperature = 0.0f;
             ver.set_slot_sampling(b, greedy);  // host-only; no bias allocation/free and no synchronization
@@ -19211,7 +19299,11 @@ int main(int argc, char** argv) {
             // An idle cache is deliberately evicted just as on admission; park is best-effort there too.
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
-                    if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }
+                    if (bs[b].cached) {
+                        park_slot((int) b);
+                        bs[b].cached = false;
+                        bs[b].policy_learned = {};
+                    }
                     if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
                 }
                 S = (int) bs.size();
@@ -19383,6 +19475,7 @@ int main(int argc, char** argv) {
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
+                    sl.policy_learned = {};
                     sl.checks.clear();
                     nan_flush = true;
                     continue;
@@ -19968,6 +20061,7 @@ int main(int argc, char** argv) {
                     sl.active = false;
                     sl.fly = 0;
                     sl.cached = false;
+                    sl.policy_learned = {};
                     sl.draft_ready = false;
                     sl.checks.clear();
                     nan_flush = true;
@@ -20194,6 +20288,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
                         sl.active = false;
                         sl.cached = false;
+                        sl.policy_learned = {};
                         sl.checks.clear();
                         nan_flush = true;
                         continue;
@@ -20423,7 +20518,10 @@ int main(int argc, char** argv) {
                             BSlot& sl = bs[(size_t) (pick * GS + t)];
                             G.tok[t] = sl.active ? sl.x : 0;
                             G.pos[t] = sl.active ? sl.p : 0;
-                            if (!sl.active) sl.cached = false;   // its pad row writes its state
+                            if (!sl.active) {
+                                sl.cached = false;                // its pad row writes its state
+                                sl.policy_learned = {};
+                            }
                         }
                     }
                     G.inflight = true;
@@ -20982,6 +21080,9 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return 1;
                     }
+                    // Session files intentionally do not serialize adaptive-retention learning; a loaded history starts
+                    // with the fixed/LRU behavior until this process learns from its own requests again.
+                    ckpt_learn = strata::core::checkpoint_policy::Learned{};
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
@@ -21494,6 +21595,7 @@ int main(int argc, char** argv) {
                 }
                 const size_t n_checks = checks.size();
                 live_ok = false;
+                ckpt_learn = strata::core::checkpoint_policy::Learned{};
                 checks.clear();
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -21501,6 +21603,7 @@ int main(int argc, char** argv) {
                 for (BSlot& sl : bs)
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
                         sl.tainted = true;
+                        sl.policy_learned = {};
                         ++n_running;
                         // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
                         // they predate the flush, so they go now
@@ -21512,6 +21615,7 @@ int main(int argc, char** argv) {
                     } else if (sl.cached) {
                         sl.cached = false;
                         sl.partial = false;
+                        sl.policy_learned = {};
                         sl.checks.clear();
                         ++n_slots;
                     }
@@ -21698,11 +21802,13 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
+                    const auto held_policy = sl.policy_learned;
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
+                    sl.policy_learned = held_policy;
                     sl.active = true;
                     sl.req_gen = next_batch_gen++;
                     sl.x = (int32_t) ids[(size_t) rd_from];
@@ -22105,6 +22211,7 @@ int main(int argc, char** argv) {
                             }
                             if (result == strata::core::ConversationSwap::swapped) {
                                 swapped_parked = true;
+                                outgoing.policy_learned = ckpt_learn.to_plain();
                                 const size_t snapshot_bytes = outgoing.bytes();
                                 bool stored = false;
                                 try {
@@ -22169,6 +22276,8 @@ int main(int argc, char** argv) {
                     resume = 0;
                     from_live = false;
                 } else {
+                    ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(
+                        bs[(size_t) slot_source].policy_learned);
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
@@ -22281,6 +22390,9 @@ int main(int argc, char** argv) {
                     if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                // This request is a sibling that borrowed only a shared prefix; the donor remains parked and owns
+                // its own targets.  Do not let its later replay positions influence this independent conversation.
+                ckpt_learn = strata::core::checkpoint_policy::Learned{};
                 cvec_cached = donor->cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = donor->loop_key;
@@ -22329,6 +22441,7 @@ int main(int argc, char** argv) {
                                  mtp.kv_state().kv_mode, "ram",
                                  (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
+                ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(incoming->policy_learned);
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
                 if (stages.empty()) {
@@ -22367,6 +22480,7 @@ int main(int argc, char** argv) {
 #else
             if (want_cvec != cvec_cached) {
 #endif
+                ckpt_learn = strata::core::checkpoint_policy::Learned{};
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
@@ -22377,6 +22491,13 @@ int main(int argc, char** argv) {
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
+            // Save how deep the old chain went BEFORE dropping the checkpoints whose state this request will rewrite.
+            // Measuring `checks` after off_path is empty of positions deeper than resume, so it could never teach the
+            // adaptive policy anything.
+            int64_t deepest_before_resume = 0;
+            if (ckpt_adaptive && resume > 0)
+                for (const ConvCheckpoint& k : checks)
+                    deepest_before_resume = std::max(deepest_before_resume, (int64_t) k.ids.size());
             auto off_path = [&](const ConvCheckpoint& c) {
                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
             };
@@ -22399,6 +22520,9 @@ int main(int argc, char** argv) {
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
+                // No source supplied compatible conversation state: do not lend the prior conversation's targets to a
+                // new history.  A valid parked/slot/borrow restore has a positive resume and installed its own state.
+                ckpt_learn = strata::core::checkpoint_policy::Learned{};
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (auto& st : stages) {
@@ -22527,16 +22651,16 @@ int main(int argc, char** argv) {
                 }
             }
             conversations.limit_reuse(read_from);
+            // The selected resume is the prefix this request actually shares.  Targets past it belonged to an incompatible
+            // suffix (an edit, branch, or sibling history), so do not let them rank checkpoints on this conversation's path.
+            if (ckpt_adaptive) ckpt_learn.keep_through(resume);
             // The one fact this policy learns, from figures this request already knows: it resumed at `resume` while the
             // chain held checkpoints deeper than that (they do not cover this prompt's prefix) and must read at least one
             // checkpoint spacing on top of it.  `resume` is then a position worth keeping a checkpoint near: the next
             // request whose history diverges around here replays from here too, and a plain least-recently-used rule
             // drops that checkpoint first because it is the oldest.  Nothing here claims the replay was avoidable.
             if (ckpt_adaptive && o.prompt_cache_every > 0 && o.prompt_cache > 1) {
-                int64_t deepest = 0;
-                for (const ConvCheckpoint& k : checks)
-                    if ((int64_t) k.ids.size() > deepest) deepest = (int64_t) k.ids.size();
-                if (deepest > resume && n - resume >= o.prompt_cache_every) {
+                if (deepest_before_resume > resume && n - resume >= o.prompt_cache_every) {
                     const int64_t before = (int64_t) ckpt_learn.targets.size();
                     ckpt_learn.observe(resume, o.prompt_cache_root);
                     if ((int64_t) ckpt_learn.targets.size() != before) {
@@ -22545,7 +22669,7 @@ int main(int argc, char** argv) {
                                              "this request reads %lld: keeping a checkpoint near %lld is what a later "
                                              "request diverging here reuses (targets now %lld, %lld ignored as too shallow "
                                              "for a slot)\n",
-                                     (long long) resume, (long long) deepest, (long long) (n - resume), (long long) resume,
+                                     (long long) resume, (long long) deepest_before_resume, (long long) (n - resume), (long long) resume,
                                      (long long) ckpt_learn.targets.size(), (long long) ckpt_learn.ignored_shallow);
                     }
                 }
@@ -23227,7 +23351,7 @@ int main(int argc, char** argv) {
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                             cudaDeviceSynchronize();
                         }
-                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done; no history, no targets)
                     }
                     const auto tco = Clock::now();
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
@@ -23381,6 +23505,7 @@ int main(int argc, char** argv) {
                         BSlot& sl = bs[(size_t) ys];
                         sl = BSlot{};
                         sl.ids = std::move(pre);
+                        sl.policy_learned = ckpt_learn.to_plain();
                         sl.cached = true;
                         sl.partial = true;
                         sl.partial_from0 = read_from == 0 || resumed_from0;
@@ -23398,7 +23523,10 @@ int main(int argc, char** argv) {
                         err = "yield";
                         return true;
                     }
-                    if (can) bs[(size_t) ys].cached = false;   // half written
+                    if (can) {                                  // half written
+                        bs[(size_t) ys].cached = false;
+                        bs[(size_t) ys].policy_learned = {};
+                    }
                     std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
@@ -26179,6 +26307,7 @@ int main(int argc, char** argv) {
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
+                    bs[(size_t) admit_slot].policy_learned = {};
                     cont = false;
                 }
                 const auto tc1 = Clock::now();
@@ -26204,6 +26333,7 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.policy_learned = ckpt_learn.to_plain();   // the learned targets go with the chain put in this slot
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;

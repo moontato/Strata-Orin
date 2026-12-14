@@ -45,23 +45,30 @@ GPU, but the OS has 5.40 GiB available and 8.00 GiB stay for the system, so the 
 (The 20.00 GiB and 12.00 GiB in the tests are stand-ins for a device-side figure, not measurements: the point of
 those cases is the rule.)
 
-**What it does not do.** It is opt-in: unset or `0`, the sizing is what the last release did. It is compiled only
-for Linux non-HIP builds. It caps only the automatic size - an explicit `--expert-cache N` is kept as asked. It
-does not refuse a start, it does not change the `--vram-reserve-mib` figure the operator gave (what it changes is how
-much of that figure a sizing is allowed to keep *again*, section 1b below), and it is not inside `device_free_bytes()`
-(that function has twenty-one call sites in four files, and changing it would change all of them at once). The HIP
-block, the WDDM block and every discrete-card path are untouched.
+**Scope and unread readings.** It is opt-in: unset or `0`, the sizing is what the last release did. The uncapped first
+sizing reuses its existing `free_b` and full reserve without adding a device-memory read; later sizings keep the reads
+they already made. It is compiled only for Linux non-HIP builds and caps only the automatic size - an explicit
+`--expert-cache N` is kept as asked. It does not change the operator's `--vram-reserve-mib`; it changes only how much of
+that figure a sizing may keep *again*, section 1b below. It is not inside `device_free_bytes()` (that function has
+twenty-one call sites in four files, and changing it would change all of them at once). The HIP block and WDDM block
+are untouched.
 
-**How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_cap_block_compile.py` slices the block out
-of `generate.cpp` at its own markers and compiles it against the declarations it makes of the runtime, then runs
-seven cases: variable unset and `=0` (figure unchanged); `=1` with 5.4 GiB available and the default reserve
-(sized from 0, the line printed); `=1` with 12 GiB available (sized from 4 GiB); `=1` with
-`STRATA_UMA_RESERVE_GIB=0` (unchanged); `=1` on a discrete card (unchanged); `=1` when the host-memory read fails
-(unchanged, the CUDA error cleared). `tools/check_uma_cap_wiring.py` holds the wiring to the same promises from
-the source, and `tools/check_uma_cap_wiring_negative.py` mutates a copy six ways (cap on by default; lowered
-without the binds test; the cap moved into `device_free_bytes`; the integrated attribute replaced; the reserve-0
-escape removed; the overflow guard of the slot estimate removed) and requires each one named. All three run under
-`ctest` as `uma_cap_wiring_guard`, `uma_cap_wiring_negative`, `uma_cap_block_compile`.
+When the cap is armed, each cache sizing pairs its device-free figure with the reserve adjustment from the same
+shared-RAM observation. If a later observation fails, advisory mode uses that read's raw device-free figure and the full
+reserve - it does not keep credit for a floor an earlier reading took. Strict admission refuses that sizing because it
+cannot confirm the floor it was asked to use. If the initial requested cap cannot be read, strict refuses before sizing;
+advisory continues with the uncapped device figure. A device that reports itself discrete has no shared floor and uses
+the unchanged path.
+
+**How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_cap_block_compile.py` slices the block and
+its state out of `generate.cpp`, compiles against declared runtime stand-ins and the real arithmetic header, and runs
+ten cases. It checks that unset and `=0` add no device read, that an armed cap re-reads the pair once, the capped
+figures for 5.4 GiB and 12 GiB available, reserve `0`, a discrete device, an unreadable initial host figure in advisory
+and strict modes, a cap that binds nothing, and a device that reports itself non-integrated. The cap wiring guard
+checks the source contract, and `tools/check_uma_cap_wiring_negative.py` catches 15 mutations, including the extra
+uncapped read, stale floor credit, stale free figure, strict refusal and the cap leaking into
+`device_free_bytes()`. All three run under `ctest` as `uma_cap_wiring_guard`, `uma_cap_wiring_negative`, and
+`uma_cap_block_compile`.
 
 ### 1b. The floor it shares with `--vram-reserve-mib`: kept once, not twice
 
@@ -85,14 +92,14 @@ prompt path's own buffers (`prefill_mib`), the drafter's bind (`mtp_bind`), `--p
 the late allocations `include/strata/core/auto_cache.hpp` prices (`kLateAllocMib`, 256 MiB). A headroom already held
 is not a second headroom; an allocation that will happen is not a headroom at all.
 
-**Where it is applied, and where it deliberately is not.** Seven cache sizings read the capped figure
-(`cache_free_bytes()`) and six read the reserve after the floor (`reserve_mib_after_floor()`), so a re-read of the
-device after an allocation cannot price against bytes the cap said the system keeps. Two places are left as upstream
-wrote them, and said here rather than left to be discovered: the post-cache shrink loop compares what the device
-*actually* has left after the cache was allocated with the reserve the operator asked to be left - the floor measured
-once on a real figure, not a second budget - and the Linux HIP integrated block (the Strix Halo path) keeps its own
-sizing, whose numbers were measured on that hardware by upstream and are not covered by anything here. Neither is
-changed without its own measurement.
+**Where it is applied, and where it deliberately is not.** Eight cache sizing points call `cache_budget()`. With the
+cap armed, one observation supplies both the free figure and the reserve kept out of it, and every re-read after an
+allocation gets a fresh pair. The first sizing uses the pair from its own read, not the cap block's older figure. A
+failed advisory re-read pairs raw free bytes with the full reserve; strict mode refuses it. With the cap off, the first
+sizing still uses the original `free_b` and full reserve with no added device read. The post-cache shrink loop remains
+upstream's: it compares what the device *actually* has left after allocation with the reserve asked to be left. The
+Linux HIP integrated block (the Strix Halo path) also keeps its own sizing, measured by upstream and not covered here.
+Neither changes without its own measurement.
 
 **How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_reserve_single_count.py` slices the shared-floor
 declarations, the cap block and the sizing's reserve line out of `generate.cpp` at their own markers, compiles them
@@ -103,10 +110,10 @@ the cap on (it comes out at 3,374), the same sizing with the reserve deducted in
 (a check on the harness, so the guard is measuring the reported failure and not its own arithmetic), a re-read must be
 capped, unequal reserves must protect `max` and nothing else, and every case with the cap off - unset, `=0`, a discrete
 card, an unread `MemAvailable`, a board where the GPU's own figure is already the smaller - must be the old sizing.
-`tools/check_uma_reserve_single_count_negative.py` mutates a copy thirteen ways (the header's max rule, its rounding,
-a negative reserve, `uma_cap_free_bytes` inverted, the cap forgetting to record what it took, the helpers never
-activated, the integrated test dropped, two sizings back to the raw reserve, a re-read escaping the cap, the fix
-leaking into the HIP-only block) and requires each named. A guard that skips when the code it checks is gone is
+`tools/check_uma_reserve_single_count_negative.py` mutates a copy twenty ways, including the `max` rule and MiB
+rounding, a reserve charged twice, a failed observation retaining earlier floor credit, the first sizing keeping the
+cap block's stale figure after its own read fails, strict mode pricing an unread figure, a re-read escaping the cap,
+and the one-observation rule leaking into the HIP-only block. Each mutation must be named. A guard that skips when the code it checks is gone is
 reported as a failure, not as a skip.
 
 ## 2. What two long contexts cost, written down

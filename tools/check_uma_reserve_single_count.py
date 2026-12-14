@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_uma_reserve_single_count.py - the shared RAM floor is kept once, on the board's own numbers.
+"""check_uma_reserve_single_count.py - the shared RAM floor is kept once, and both figures come from one reading.
 
 An AGX Orin (61 GiB, CUDA 13.2.86, aarch64), the operator's run of 2026-12-13 against `7816738ee`:
 
@@ -9,19 +9,25 @@ An AGX Orin (61 GiB, CUDA 13.2.86, aarch64), the operator's run of 2026-12-13 ag
                                then the sizing's own 8,192 MiB deducted from that
                                -> 0 resident experts, 48.3% CPU routing, 25.2 tok/s, 13.21 GiB MemAvailable left
 
-Two keep-free figures naming one pool.  `shared_floor_once` (include/strata/core/uma_cache.hpp) protects the larger
-claim and hands the sizing only the part of its reserve the cap did not already keep; `cache_free_bytes()` and
-`reserve_mib_after_floor()` in src/program/generate.cpp apply that at every cache sizing, so a re-read of the device
-after an allocation cannot price against bytes the cap said the system keeps.  What the engine really allocates after
-the cache - the prompt path's buffers, the drafter's bind, the late allocations - stays deducted in full.
+Two keep-free figures naming one pool.  `shared_floor_once` / `shared_cache_budget` (include/strata/core/uma_cache.hpp)
+protect the larger claim and hand the sizing only the part of its reserve the cap did not already keep.  In
+src/program/generate.cpp one call - `cache_budget()` - returns BOTH numbers for one observation: what a sizing may price
+against, and what it keeps out of it.  Read apart, the pair could describe no instant at all - the free figure falling
+back to the raw device reading when a shared-RAM reading failed while the reserve kept the discount an earlier successful
+reading had earned - and that is a budget larger than the pool.  `cache_budget()` re-observes at every re-read, so a cap
+that stops binding gives the reserve back, a cap that starts binding takes it, and a reading that cannot be made credits
+nothing (with STRATA_MEM_ADMIT=strict it refuses instead of pricing what it could not read).  What the engine really
+allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - stays deducted in full.
 
-The text under test is sliced out of generate.cpp between its own markers (the declarations of the two helpers, the
-cap block, and the line that builds the sizing's reserve), compiled against the runtime's own declarations as that
-code sees them, and run against the figures above.  The slot counts are derived from the board's own baseline
-(3,045 slots from 14.17 GiB - 8,192 MiB - 256 MiB gives that pack's blob size), so a "fixed" run is compared with
-what the same board did with no cap at all.  Nothing is allocated, no service is touched, nothing is downloaded.
+The text under test is sliced out of generate.cpp between markers the file itself carries (the shared-floor state and
+`cache_budget`, the `strict_keeps_what_was_asked` it calls, and the cap block), compiled against the runtime's own
+declarations as that code sees them, and run against the figures above plus the transitions the board can produce: a cap
+that armed and then cannot be read, a device that changes what it reports, and a host figure that moves up and down
+between sizings.  The slot counts come from the board's own baseline (3,045 slots from 14.17 GiB - 8,192 MiB - 256 MiB
+gives that pack's blob size), so a capped run is judged against what the same board did with no cap at all.  Nothing is
+allocated, no service is touched, nothing is downloaded.
 
-Exit 0 as documented, 1 for a defect, 77 when the compiler or a marker is missing.
+Exit 0 as documented, 1 for a defect, 77 when the compiler or a file is missing.
 """
 import os
 import re
@@ -36,133 +42,46 @@ GEN = ENGINE / "src" / "program" / "generate.cpp"
 UMA = ENGINE / "include" / "strata" / "core" / "uma_cache.hpp"
 AUTO = ENGINE / "include" / "strata" / "core" / "auto_cache.hpp"
 
+STRICT_START = "auto strict_keeps_what_was_asked = [&](const std::string& what_happens) -> bool {"
+STRICT_END = "return false;\n    };"
 DECL_START = "uint64_t shared_floor_taken = 0;"
-DECL_END = "return strata::core::shared_floor_reserve_mib((int64_t) o.vram_reserve_mib, shared_floor_taken);"
+DECL_END = "shared_floor_taken = cb.s.taken_bytes;"
 CAP_START = "{   // STRATA_UMA_CAP_FREE=1 (opt-in):"
-RESERVE_LINE = "const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + mtp_bind + pipe_first;"
+CAP_END = "\n        }\n#endif"
 
+# The sites, named by their own text: a sizing that goes back to a reserve computed somewhere else, or that reads the
+# device on its own, changes one of these and is reported rather than absorbed into a count.
+SITES = [
+    ("the first auto sizing builds its reserve from its own observation",
+     "const int64_t reserve = ((cb0.s.reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;", 1),
+    ("the first sizing uses the paired free figure even when the cap's own re-read fails",
+     "if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;", 1),
+    ("the head-to-host re-plan builds a reserve from its own reading",
+     "const int64_t reserve_now = ((cb.s.reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;", 1),
+    ("the two per-layer sizings keep room out with the pair they just read",
+     "const size_t room_keep = (size_t) cb.s.reserve_mib << 20;", 2),
+    ("the profile-ordered sizing keeps room out with the pair it just read",
+     "const size_t keep_free = ((size_t) cb.s.reserve_mib << 20)", 1),
+    ("the every-expert-resident check reads the reserve of its own reading",
+     "- cb.s.reserve_mib - (int64_t) (pipe_first >> 20)", 1),
+    ("both reserve-lowering adaptations keep the NEW reserve less the floor already held",
+     "strata::core::shared_floor_reserve_mib((int64_t) r, shared_floor_taken)", 2),
+    ("the head-to-host sizing prices against the reserve it just read, not the one computed above it",
+     "auto_cache_slots((int64_t) free_b, reserve_now, blob, min_slots", 1),
+]
+GONE = ["cache_free_bytes", "reserve_mib_after_floor", "shared_cap_active", "shared_ram_telemetry"]
 
-def skip(why):
-    print(f"SKIPPED: {why}")
-    return 77
+# Measurements of what the device has ACTUALLY left, compared with the reserve asked in full: the floor measured once on
+# a real figure, not a second budget.  Named here so a budget sizing hiding in one of them is a report.
+MEASUREMENTS = [
+    ("free_b = strata::core::device_free_bytes(); (void) total_b;\n            // #6128",
+     "the post-cache shrink loop"),
+    ("const size_t fb = strata::core::device_free_bytes();\n        const int64_t room_mib = fb > cache_b",
+     "the prompt-path-without-a-loan check"),
+]
 
-
-def slice_between(text, start, end, *, include_end_line=True):
-    i = text.find(start)
-    if i < 0:
-        return None
-    j = text.find(end, i)
-    if j < 0:
-        return None
-    j = text.find("\n", j) if include_end_line else j
-    return text[i:j]
-
-
-def main():
-    cc = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
-    if not cc:
-        return skip("no C++ compiler (set CXX)")
-    for f in (GEN, UMA, AUTO):
-        if not f.is_file():
-            return skip(f"{f} is not in this tree")
-    gen = GEN.read_text(encoding="utf-8")
-    decl = slice_between(gen, DECL_START, DECL_END)
-    if decl is not None:
-        tail = gen.find("\n    };", gen.find(DECL_END))       # the lambda's own closing brace
-        if tail > 0:
-            decl = gen[gen.find(DECL_START):tail + len("\n    };")]
-    if decl is None or "cache_free_bytes" not in decl or "reserve_mib_after_floor" not in decl:
-        print("FAIL: the shared-floor helpers are not in generate.cpp where this guard reads them: the code this "
-              "guard exists to check is gone or renamed, and a guard that skips instead of reporting that is a guard "
-              "that is not running")
-        return 1
-        return skip("the shared-floor helper declarations are not where this guard looks for them")
-    cap_at = gen.find(CAP_START)
-    if cap_at < 0 or gen.find("\n        }\n#endif", cap_at) < 0:
-        print("FAIL: the cap block is not where this guard reads it (its marker or its closing brace moved): the "
-              "accounting it does is unchecked")
-        return 1
-    cap_end = gen.find("\n        }\n#endif", cap_at)
-    cap = gen[cap_at:cap_end + len("\n        }")]
-    if "shared_floor_once" not in cap or "shared_cap_active = true" not in cap or "shared_floor_taken = sf.taken_bytes" not in cap:
-        print("FAIL: the cap block no longer records what it took out of the pool: the sizing cannot know the floor "
-              "was already kept")
-        return 1
-    if gen.count(RESERVE_LINE) != 1:
-        print("FAIL: the auto cache sizing no longer builds its reserve from reserve_mib_after_floor(): the reserve is "
-              "being taken from --vram-reserve-mib again, in full, next to a cap that kept it")
-        return 1
-
-    # ---- the wiring half: which sites read the floor, and where the cap may not appear ----
-    problems = []
-    n_cache = gen.count("cache_free_bytes()")
-    n_res = gen.count("reserve_mib_after_floor()")
-    if n_cache < 5:
-        problems.append(f"only {n_cache} cache sizings read cache_free_bytes(): a re-read of the device would price "
-                        f"against the uncapped figure")
-    if n_res < 4:
-        problems.append(f"only {n_res} sizings read reserve_mib_after_floor(): a reserve would be kept twice")
-    # Every site that keeps room out of a cache sizing reads it through the floor.  The sites are named by their own
-    # text, so a sizing going back to the raw reserve is a report and not a count that happens to stay above a limit.
-    sites = [("the two per-layer sizings", "const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;", 2),
-             ("the profile-ordered sizing", "const size_t keep_free = ((size_t) reserve_mib_after_floor() << 20)", 1),
-             ("the prompt path's room figure", "- reserve_mib_after_floor() - (int64_t) (pipe_first >> 20)", 1)]
-    for name, text, want in sites:
-        got = gen.count(text)
-        if got != want:
-            problems.append(f"{name} does not read the reserve after the floor {want} time(s); it reads it {got}")
-    if "free_room = free_b > ((size_t) o.vram_reserve_mib << 20)" in gen:
-        problems.append("a per-layer sizing deducts o.vram_reserve_mib from a re-read free figure directly")
-    # a HIP-only block is upstream's and is measured by nothing here: no helper may appear in one
-    auto_at_first = gen.find("if (o.expert_cache < 0) {")
-    for m in re.finditer(r"#if[^\n]*STRATA_USE_HIP[^\n]*\n", gen):
-        if m.start() < auto_at_first:
-            continue
-        # `#if !defined(STRATA_USE_HIP)` is the CUDA side, which is exactly where this fix lives
-        if "defined(STRATA_USE_HIP)" not in gen[m.start():m.end()] or re.search(r"!\s*defined\(STRATA_USE_HIP\)", gen[m.start():m.end()]):
-            continue
-        end = gen.find("#endif", m.end())
-        if end > 0 and ("reserve_mib_after_floor" in gen[m.end():end] or "cache_free_bytes" in gen[m.end():end]):
-            problems.append(f"the shared-floor helpers were applied inside a HIP-only block (line "
-                            f"{gen[:m.start()].count(chr(10)) + 1}): that path is upstream's and no measurement here covers it")
-    auto_at = gen.find("if (o.expert_cache < 0) {")
-    if auto_at < 0 or auto_at > cap_at:
-        problems.append("the cap is not inside the automatic cache sizing (--expert-cache N reaches it)")
-    # the HIP-only block must stay as upstream wrote it: this fix is opt-in on CUDA Linux
-    hip = gen.find("#if defined(STRATA_USE_HIP) && defined(__linux__)")
-    if hip > 0:
-        seg = gen[hip:hip + 4000]
-        if "reserve_mib_after_floor" in seg or "cache_free_bytes" in seg:
-            problems.append("the shared-floor helpers were applied inside a HIP-only block: that path is upstream's "
-                            "and is not measured here")
-    cap_span = (cap_at, cap_at + len(cap))            # the cap reading the reserve to work out the overlap is not a sizing
-    shrink_at = gen.find("(int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b")
-    for m in re.finditer(r"o\.vram_reserve_mib << 20", gen):
-        line = gen[:m.start()].count(chr(10)) + 1
-        if cap_span[0] <= m.start() <= cap_span[1]:
-            continue
-        if 0 <= shrink_at and abs(m.start() - shrink_at) < 60:
-            continue      # the post-cache shrink loop below, kept on purpose and named below
-        problems.append(f"line {line} keeps `o.vram_reserve_mib << 20` out of a cache sizing next to a cap that already "
-                        f"kept that much of the same pool: {gen[max(0, m.start() - 70):m.start()].strip()[-70:]}")
-    # The named boundary: the post-cache shrink loop compares what the device ACTUALLY has left, after the cache was
-    # allocated, with the reserve the operator asked to be left.  That is the floor measured once on the real figure,
-    # not a second budget, and it is not covered by this fix or by any measurement here - so it stays as upstream wrote it.
-    if "free_b = strata::core::device_free_bytes(); (void) total_b;\n            // #6128" not in gen:
-        problems.append("the post-cache shrink loop's measurement of what the device has left changed: it is upstream's, "
-                        "measured against nothing here, and a change to it needs its own measurement")
-    hdr = UMA.read_text(encoding="utf-8")
-    if "max(taken, asked)" not in hdr:
-        problems.append("the header no longer states the rule as the larger claim")
-
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        (td / "strata" / "core").mkdir(parents=True)
-        shutil.copy2(UMA, td / "strata" / "core" / "uma_cache.hpp")
-        shutil.copy2(AUTO, td / "strata" / "core" / "auto_cache.hpp")
-
-        runner = f"""
-// A stub runtime with exactly what the sliced text asks of it; the arithmetic is the engine's own headers.
+_RUNNER = r"""
+// A stub runtime that answers only what the sliced text asks of it; the arithmetic is the engine's own headers.
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/auto_cache.hpp"
 #include <cstdio>
@@ -170,76 +89,118 @@ def main():
 #include <cstdint>
 #include <string>
 
-enum cudaError_t {{ cudaSuccess = 0, cudaErrorUnknown = 1 }};
-enum cudaDeviceAttr {{ cudaDevAttrIntegrated = 18 }};
+enum cudaError_t { cudaSuccess = 0, cudaErrorUnknown = 1 };
+enum cudaDeviceAttr { cudaDevAttrIntegrated = 18 };
 
 static int g_integrated = 1;
 static uint64_t g_available = 0;
 static bool g_host_read_ok = true;
-static uint64_t g_device_free = 0;          // what device_free_bytes() reports, per read
+static bool g_device_answer_ok = true;    // the device refuses to answer cudaDevAttrIntegrated at all
+static uint64_t g_device_free = 0;        // what device_free_bytes() reports, per read
 static int g_errors_cleared = 0;
 
-cudaError_t cudaGetDevice(int* d) {{ *d = 0; return cudaSuccess; }}
-cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {{ *v = (a == cudaDevAttrIntegrated) ? g_integrated : 0; return cudaSuccess; }}
-cudaError_t cudaGetLastError() {{ ++g_errors_cleared; return cudaSuccess; }}
-namespace strata {{ namespace platform {{ uint64_t total_physical_memory() {{ return 61ull << 30; }} }} }}
-namespace strata {{ namespace core {{ namespace detail {{
-struct HostMemory {{ uint64_t available = 0; const char* why = nullptr; }};
-bool host_available_memory(HostMemory& m) {{ if (!g_host_read_ok) {{ m.why = "the fixture says no"; return false; }} m.available = g_available; return true; }}
-}}
+cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
+cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {
+    if (!g_device_answer_ok) return cudaErrorUnknown;
+    *v = (a == cudaDevAttrIntegrated) ? g_integrated : 0; return cudaSuccess;
+}
+cudaError_t cudaGetLastError() { ++g_errors_cleared; return cudaSuccess; }
+namespace strata { namespace platform { uint64_t total_physical_memory() { return 61ull << 30; } } }
+namespace strata { namespace core { namespace detail {
+struct HostMemory { uint64_t available = 0; const char* why = nullptr; };
+bool host_available_memory(HostMemory& m) { if (!g_host_read_ok) { m.why = "the fixture says no"; return false; } m.available = g_available; return true; }
+}
 // the real device_free_bytes() of src/core/expert_cache.cpp, replaced by the figure the case sets
-inline size_t device_free_bytes() {{ return (size_t) g_device_free; }}
-}} }}
+inline size_t device_free_bytes() { return (size_t) g_device_free; }
+namespace admission { enum class Mode { Off, Advisory, Strict }; }
+} }
 
-struct Opts {{ int vram_reserve_mib; }};
+struct Opts { int vram_reserve_mib; };
 
-struct Result {{
-    uint64_t free_b;          // what the cache is sized from, after the cap
-    int64_t reserve_b;        // what the sizing keeps out of it, after the floor
-    uint64_t taken;           // what the cap took out of the pool
-    int64_t slots_fixed;      // the cache as generate.cpp sizes it now
-    int64_t slots_doubled;    // the same sizing with the reserve deducted in full: the defect the board saw
-    int64_t reread_capped;    // a re-read after an allocation, through cache_free_bytes()
-}};
+// A re-read of the board, in the order the engine meets it: after an allocation, after another process moved, after the
+// driver answered something different.
+struct Step { uint64_t raw; uint64_t avail; int integrated; int device_ok; int host_ok; };
+struct Obs {
+    uint64_t free_b = 0;      // what this observation lets a sizing price against
+    int64_t reserve_mib = 0;  // what that sizing keeps out of it
+    uint64_t taken = 0;       // what the floor withheld, in THIS observation
+    bool observed = false;    // the shared-RAM reading behind both figures succeeded
+    bool owns_free = false;   // an armed cap supplies raw fallback too, not the earlier capped figure
+    bool refused = false;     // strict mode refused rather than price an unread figure
+};
+struct Result {
+    Obs first;
+    Obs reread[4];
+    int n_reread = 0;
+    int start_rc = 0;         // the cap block's own return: 1 is the engine refusing to start
+    uint64_t free_b = 0;
+    int64_t reserve_b = 0;    // the reserve the first sizing builds
+    int64_t slots_fixed = 0, slots_doubled = 0;
+};
 
-// One case, with the sliced text of generate.cpp in the order the engine runs it.
-static Result run_case(const char* cap_env, uint64_t reserve_env_gib, int integrated, uint64_t raw_free,
-                       uint64_t available, bool host_ok, int vram_reserve_mib, int64_t blob, uint64_t reread_raw) {{
+static Result run_case(const char* cap_env, uint64_t reserve_env_gib, int strict, int integrated, uint64_t raw,
+                       uint64_t avail, bool host_ok, bool device_ok, int vram_reserve_mib, int64_t blob,
+                       const Step* steps, int n_steps, bool fail_first_sizing = false) {
     if (cap_env) setenv("STRATA_UMA_CAP_FREE", cap_env, 1); else unsetenv("STRATA_UMA_CAP_FREE");
-    if (reserve_env_gib != (uint64_t) -1) {{
+    if (reserve_env_gib != (uint64_t) -1) {
         char b[32]; std::snprintf(b, sizeof b, "%llu", (unsigned long long) reserve_env_gib);
         setenv("STRATA_UMA_RESERVE_GIB", b, 1);
-    }} else unsetenv("STRATA_UMA_RESERVE_GIB");
-    g_integrated = integrated; g_available = available; g_host_read_ok = host_ok; g_errors_cleared = 0;
-    g_device_free = raw_free;
+    } else unsetenv("STRATA_UMA_RESERVE_GIB");
+    g_integrated = integrated; g_available = avail; g_host_read_ok = host_ok; g_device_answer_ok = device_ok;
+    g_device_free = raw; g_errors_cleared = 0;
 
-    Opts o {{ vram_reserve_mib }};
+    Result out;
+    strata::core::admission::Mode adm = strict ? strata::core::admission::Mode::Strict
+                                               : strata::core::admission::Mode::Advisory;
+    Opts o { vram_reserve_mib };
     const int64_t prefill_mib = 0, mtp_bind = 0, pipe_first = 0;   // the board's start priced none of them here
     size_t free_b = (size_t) strata::core::device_free_bytes();
 
-{decl}
+@STRICT@
 
-{cap}
+@DECL@
 
-    const int64_t re_read = (int64_t) (reread_raw ? (uint64_t) cache_free_bytes() : 0);   // a re-read after an allocation
-    g_device_free = raw_free;   // restore for the assertions below
+    auto cap_block = [&]() -> int {
+@CAP@
+        return 0;
+    };
+    out.start_rc = cap_block();
 
-{RESERVE_LINE}
+    // The cap block's observation and the first cache sizing are separate reads.  Let the first sizing fail after the
+    // cap succeeded to check that it uses the raw fallback, not the earlier cap's stale `free_b`.
+    if (fail_first_sizing) g_host_read_ok = false;
+    { const CacheBudget cb0 = cache_budget(shared_cap_armed);
+      if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;
+      out.first = Obs { (uint64_t) free_b, cb0.s.reserve_mib, shared_floor_taken, cb0.observed,
+                        cb0.owns_free_figure, cb0.refused }; }
+    for (int i = 0; i < n_steps; ++i) {
+        g_device_free = steps[i].raw; g_available = steps[i].avail; g_integrated = steps[i].integrated;
+        g_device_answer_ok = steps[i].device_ok != 0; g_host_read_ok = steps[i].host_ok != 0;
+        const CacheBudget cb = cache_budget();
+        out.reread[out.n_reread++] = Obs { (uint64_t) cb.s.free_bytes, cb.s.reserve_mib, shared_floor_taken,
+                                           cb.observed, cb.owns_free_figure, cb.refused };
+    }
 
-    Result r;
-    r.free_b = free_b; r.reserve_b = reserve; r.taken = shared_floor_taken; r.reread_capped = re_read;
-    r.slots_fixed = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, 1, strata::core::kLateAllocMib).slots;
+    g_device_free = raw; g_available = avail; g_integrated = integrated; g_host_read_ok = host_ok;
+    const CacheBudget cbA = cache_budget();     // the first sizing's own observation, as site A takes it
+    out.free_b = (uint64_t) cbA.s.free_bytes;
+    out.reserve_b = cbA.s.reserve_mib;
+    const int64_t reserve = ((cbA.s.reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+    out.slots_fixed = strata::core::auto_cache_slots((int64_t) cbA.s.free_bytes, reserve, blob, 1,
+                                                     strata::core::kLateAllocMib).slots;
     const int64_t doubled = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
-    r.slots_doubled = strata::core::auto_cache_slots((int64_t) free_b, doubled, blob, 1, strata::core::kLateAllocMib).slots;
-    return r;
-}}
+    out.slots_doubled = strata::core::auto_cache_slots((int64_t) cbA.s.free_bytes, doubled, blob, 1,
+                                                       strata::core::kLateAllocMib).slots;
+    (void) free_b;
+    return out;
+}
 
-int main() {{
+int main() {
     const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
     int fails = 0;
-    auto check = [&](bool ok, const char* what) {{ if (!ok) {{ std::printf("FAIL: %s\\n", what); ++fails; }} }};
+    auto check = [&](bool ok, const char* what) { if (!ok) { std::printf("FAIL: %s\n", what); ++fails; } };
 
-    // The board's own figures, in MiB: 14.81 GiB reported free, 14.83 GiB MemAvailable, the default reserve on 61 GiB.
+    // The board's own figures: 14.81 GiB reported free, 14.83 GiB MemAvailable, the default reserve on 61 GiB.
     const uint64_t raw = 15165 * MiB, avail = 15186 * MiB;
     // The baseline's blob: 3,045 slots from 14.17 GiB less 8,192 MiB reserve less 256 MiB late allowance.
     const int64_t baseline_budget = (int64_t) ((14510ull - 8192ull - 256ull) * MiB);
@@ -247,54 +208,151 @@ int main() {{
     const int64_t baseline_slots = (int64_t) ((14510ll * (int64_t) MiB - (8192ll << 20) - (256ll << 20)) / blob);
 
     // 1. the board's case: the cap binds, and the reserve is not kept a second time.
-    Result a = run_case("1", (uint64_t) -1, 1, raw, avail, true, 8192, blob, 0);
-    check(a.taken == raw - (avail - 8192 * MiB), "the cap took something other than MemAvailable - 8 GiB off the pool");
-    check(a.free_b == avail - 8192 * MiB, "the cache was not sized from MemAvailable minus the reserve (6.83 GiB)");
-    check(a.reserve_b == (int64_t) (8192ll * (int64_t) MiB - (int64_t) a.taken),
-          "the sizing did not keep exactly the part of its reserve the cap had not already kept");
+    Result a = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
+    check(a.start_rc == 0, "the cap block refused a start it had no reason to refuse");
+    check(a.first.taken == raw - (avail - 8192 * MiB), "the cap took something other than MemAvailable - 8 GiB off the pool");
+    check(a.first.free_b == avail - 8192 * MiB, "the cache was not sized from MemAvailable minus the reserve (6.83 GiB)");
+    check(a.first.reserve_mib == 8192 - (int64_t) (a.first.taken / MiB),
+          "the sizing did not keep exactly the part of its 8,192 MiB the floor had not already kept");
     check(a.slots_fixed > 0, "the cache opened with no resident expert: the reserve is still being counted twice");
     check(a.slots_fixed >= baseline_slots,
           "with the cap the cache holds fewer slots than the same board held uncapped - the floor is being charged twice");
     check(a.slots_doubled == 0, "this harness no longer reproduces the board's zero-resident-expert case (14.81/14.83/8192)");
+    check(a.slots_fixed > a.slots_doubled, "the fix changed nothing this harness can see: the two sizings agree");
 
-    // 2. a re-read of the device after an allocation is capped the same way.
-    Result b = run_case("1", (uint64_t) -1, 1, raw, avail, true, 8192, blob, raw + 3 * GiB);
-    check(b.reread_capped == (int64_t) (avail - 8192 * MiB),
-          "a re-read of the device priced against the uncapped figure (the cap must be re-applied to it)");
-
-    // 3. unequal, the engine's reserve larger: the floor is the larger claim, the rest of the reserve is kept.
-    Result c = run_case("1", 2, 1, raw, avail, true, 8192, blob, 0);
-    check(c.taken == raw - (avail - 2048 * MiB), "with STRATA_UMA_RESERVE_GIB=2 the cap took the wrong figure");
-    check(c.reserve_b == (int64_t) (8192ll * (int64_t) MiB - (int64_t) c.taken),
-          "the reserve larger than the floor was not reduced to its own remaining part");
-    check(c.taken + (uint64_t) c.reserve_b == 8192 * MiB,
-          "the two keep-free figures are not one floor: taken + remaining is not max(taken, asked)");
-
-    // 4. unequal the other way: the OS floor larger, the reserve entirely inside it.
-    Result d = run_case("1", 10, 1, raw, avail, true, 3000, blob, 0);
-    check(d.taken == raw - (avail - 10240 * MiB), "with STRATA_UMA_RESERVE_GIB=10 the cap took the wrong figure");
-    check(d.free_b == avail - 10240 * MiB, "with a 10 GiB floor the cache was not sized from 4.83 GiB");
-    check(d.reserve_b == 0, "a reserve entirely inside the floor was deducted a second time");
-    check(d.taken + (uint64_t) d.reserve_b == d.taken, "taken + remaining is not the larger claim");
-
-    // 5. nothing recorded, every default kept: the variable unset, =0, a discrete card, a failed RAM read,
-    //    and a board where the cap does not bind (the GPU's own figure is the smaller one).
-    Result off = run_case(nullptr, (uint64_t) -1, 1, raw, avail, true, 8192, blob, 0);
-    check(off.free_b == raw && off.reserve_b == (int64_t) (8192ll << 20) && off.taken == 0,
-          "STRATA_UMA_CAP_FREE unset changed the free figure or the reserve (the default path must be untouched)");
-    Result zero = run_case("0", (uint64_t) -1, 1, raw, avail, true, 8192, blob, 0);
-    check(zero.free_b == raw && zero.reserve_b == (int64_t) (8192ll << 20), "STRATA_UMA_CAP_FREE=0 changed the sizing");
-    Result disc = run_case("1", (uint64_t) -1, 0, raw, avail, true, 8192, blob, 0);
-    check(disc.free_b == raw && disc.reserve_b == (int64_t) (8192ll << 20), "a discrete card was capped and its reserve reduced");
-    Result noTel = run_case("1", (uint64_t) -1, 1, raw, avail, false, 8192, blob, 0);
-    check(noTel.free_b == raw && noTel.reserve_b == (int64_t) (8192ll << 20),
-          "with no telemetry readable the sizing changed anyway (an unread figure must not invent a floor)");
-    Result nobind = run_case("1", (uint64_t) -1, 1, raw, 30 * GiB, true, 8192, blob, 0);
-    check(nobind.free_b == raw && nobind.reserve_b == (int64_t) (8192ll << 20),
-          "the cap bound where the GPU's own figure was already the smaller one");
-
-    // 6. the header's rule on its own: the larger claim, never the sum, never negative, rounded down.
-    {{
+    // 2. a cap that armed, then cannot be read: the pair is the raw figure with the reserve in FULL, and the credit an
+    //    earlier reading earned is gone.  Advisory continues; strict refuses.  Both name the same pair.
+    {
+        const Step s[] = { { raw, avail, 1, 1, 0 } };      // this sizing cannot read the host figure
+        Result r = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(r.first.taken == raw - (avail - 8192 * MiB), "the case meant to unbind later did not start with the cap binding");
+        check(r.n_reread == 1 && r.reread[0].free_b == raw,
+              "a sizing with no readable host figure priced something other than the device's raw figure");
+        check(r.reread[0].reserve_mib == 8192,
+              "an unread observation still credited the floor an earlier reading took: a raw figure with a discounted "
+              "reserve is a budget nobody observed");
+        check(r.reread[0].taken == 0, "the floor taken by a reading this one cannot confirm is still recorded");
+        check(!r.reread[0].refused && r.start_rc == 0, "advisory mode refused a start it is allowed to continue");
+        Result rs = run_case("1", (uint64_t) -1, 1, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(rs.reread[0].refused,
+              "strict mode did not refuse a required reading it cannot make (it refuses; it does not price the raw figure)");
+        check(rs.reread[0].reserve_mib == 8192 && rs.reread[0].free_b == raw,
+              "the pair strict mode reports must be the uncredited one, not a half-discounted one");
+    }
+    // 2a. the cap succeeds, but the FIRST cache sizing's own re-read fails.  It must throw away the cap block's
+    //     earlier capped `free_b`, price the raw device figure, and keep the reserve in full.  This is the stale-pair
+    //     defect the original guard did not model: sizing from the cap figure plus a full reserve is an overcharge;
+    //     sizing from raw bytes plus the discounted reserve would be an unobserved budget.
+    {
+        Result r = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob,
+                            nullptr, 0, true);
+        check(r.start_rc == 0 && r.first.owns_free && !r.first.observed && !r.first.refused,
+              "the cap block succeeded, the first sizing read failed, and advisory mode did not keep the cap armed "
+              "with an explicit raw fallback");
+        check(r.first.free_b == raw && r.first.reserve_mib == 8192 && r.first.taken == 0,
+              "the first sizing used the cap block's stale capped figure or its stale reserve discount after its own "
+              "reading failed; it must use raw device free plus the full reserve");
+        Result rs = run_case("1", (uint64_t) -1, 1, 1, raw, avail, true, true, 8192, blob,
+                             nullptr, 0, true);
+        check(rs.first.refused,
+              "strict mode let the first cache sizing proceed after the cap block's successful observation became "
+              "unavailable on its own re-read");
+    }
+    // 2b. the device itself stops answering (not the host): the same rule, and in strict mode still a refusal.
+    {
+        const Step s[] = { { raw, avail, 1, 0, 1 } };
+        Result r = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(r.reread[0].free_b == raw && r.reread[0].reserve_mib == 8192 && r.reread[0].taken == 0,
+              "a device that will not answer cudaDevAttrIntegrated left a discounted reserve in place");
+        Result rs = run_case("1", (uint64_t) -1, 1, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(rs.reread[0].refused, "strict mode priced a device reading it could not make");
+    }
+    // 2c. the device changes what it reports (integrated -> not integrated): there is no shared floor on such a device,
+    //     so nothing is kept out of the raw figure and nothing is credited.  Neither mode refuses: that is an answer,
+    //     not a missing reading.
+    {
+        const Step s[] = { { raw, avail, 0, 1, 1 } };
+        Result r = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(r.reread[0].free_b == raw && r.reread[0].reserve_mib == 8192 && r.reread[0].taken == 0,
+              "a device reporting itself not integrated was still capped, or still kept a floor credit");
+        check(!r.reread[0].refused, "a device that answers 'not integrated' gave telemetry: strict mode must not refuse it");
+        Result rs = run_case("1", (uint64_t) -1, 1, 1, raw, avail, true, true, 8192, blob, s, 1);
+        check(!rs.reread[0].refused && !rs.first.refused && rs.start_rc == 0,
+              "strict mode refused a reading the device did answer");
+    }
+    // 3. transitions between binding and nonbinding, in both directions, with the reserve moving with the floor.
+    {
+        const Step up[] = { { 20 * GiB, 30 * GiB, 1, 1, 1 } };    // the host figure grows: the floor stops binding
+        Result g = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, up, 1);
+        check(g.first.taken > 0, "the case was meant to start with the cap binding");
+        check(g.reread[0].free_b == 20 * GiB && g.reread[0].taken == 0 && g.reread[0].reserve_mib == 8192,
+              "a cap that stopped binding kept its discount: the reserve is not given back when no floor is held");
+        const Step down[] = { { 20 * GiB, 9 * GiB, 1, 1, 1 } };   // and the other way round
+        Result d = run_case("1", (uint64_t) -1, 0, 1, 20 * GiB, 30 * GiB, true, true, 8192, blob, down, 1);
+        check(d.first.taken == 0 && d.first.free_b == 20 * GiB && d.first.reserve_mib == 8192,
+              "a cap armed but not binding in the first reading changed the figures anyway");
+        check(d.reread[0].free_b == 1 * GiB && d.reread[0].taken == 19 * GiB && d.reread[0].reserve_mib == 0,
+              "a board that became the binding one after an allocation was not capped at its own new figure");
+    }
+    // 4. a re-read of the device after an allocation: capped the same way, with its own reserve.
+    {
+        const Step after[] = { { 14 * GiB, avail, 1, 1, 1 } };    // 1 GiB allocated, the host figure unchanged
+        Result b = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, after, 1);
+        check(b.reread[0].free_b == avail - 8192 * MiB,
+              "a re-read of the device priced against the uncapped figure (the cap must be re-applied to it)");
+        check(b.reread[0].taken == 14 * GiB - (avail - 8192 * MiB) && b.reread[0].reserve_mib == 850,
+              "the re-read's reserve was not the part of the ask its own floor had not kept (850 MiB of 8,192)");
+    }
+    // 5. unequal, the engine's reserve larger: the floor is the larger claim, the rest of the reserve is kept.
+    {
+        Result c = run_case("1", 2, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
+        check(c.first.taken == raw - (avail - 2048 * MiB), "with STRATA_UMA_RESERVE_GIB=2 the cap took the wrong figure");
+        check(c.first.reserve_mib == 8192 - (int64_t) (c.first.taken / MiB),
+              "a reserve larger than the floor was not reduced to its own remaining part");
+        check(c.first.taken + ((uint64_t) c.first.reserve_mib << 20) == 8192 * MiB,
+              "the two keep-free figures are not one floor: taken + remaining is not max(taken, asked)");
+    }
+    // 6. unequal the other way: the OS floor larger, the reserve entirely inside it.
+    {
+        Result e = run_case("1", 10, 0, 1, raw, avail, true, true, 3000, blob, nullptr, 0);
+        check(e.first.taken == raw - (avail - 10240 * MiB), "with STRATA_UMA_RESERVE_GIB=10 the cap took the wrong figure");
+        check(e.first.free_b == avail - 10240 * MiB, "with a 10 GiB floor the cache was not sized from 4.83 GiB");
+        check(e.first.reserve_mib == 0, "a reserve entirely inside the floor was deducted a second time");
+    }
+    // 7. nothing recorded, every default kept: unset, =0, a discrete card, a reading that fails at the arming itself
+    //    (advisory sizes as the last release did; strict refuses the start), and a board the cap does not bind.
+    {
+        Result off = run_case(nullptr, (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
+        check(off.free_b == raw && off.reserve_b == 8192 && off.first.taken == 0,
+              "STRATA_UMA_CAP_FREE unset changed the free figure or the reserve (the default path must be untouched)");
+        check(off.start_rc == 0 && !off.first.refused, "the default path reported a refusal");
+        Result zero = run_case("0", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
+        check(zero.free_b == raw && zero.reserve_b == 8192, "STRATA_UMA_CAP_FREE=0 changed the sizing");
+        Result disc = run_case("1", (uint64_t) -1, 0, 0, raw, avail, true, true, 8192, blob, nullptr, 0);
+        check(disc.free_b == raw && disc.reserve_b == 8192 && disc.start_rc == 0,
+              "a discrete card was capped and its reserve reduced");
+        Result noTel = run_case("1", (uint64_t) -1, 0, 1, raw, avail, false, true, 8192, blob, nullptr, 0);
+        check(noTel.free_b == raw && noTel.reserve_b == 8192 && noTel.start_rc == 0,
+              "with no telemetry readable at the cap's own arming the advisory start changed anyway");
+        Result noTelStrict = run_case("1", (uint64_t) -1, 1, 1, raw, avail, false, true, 8192, blob, nullptr, 0);
+        check(noTelStrict.start_rc == 1,
+              "strict mode ran a start whose cap it could not read: the cap asked for is not the cap applied");
+        Result noBind = run_case("1", (uint64_t) -1, 0, 1, raw, 30 * GiB, true, true, 8192, blob, nullptr, 0);
+        check(noBind.free_b == raw && noBind.reserve_b == 8192 && noBind.first.taken == 0,
+              "the cap bound where the GPU's own figure was already the smaller one");
+    }
+    // 8. the reserve-lowering adaptations (both of them): the new reserve is the ask LESS the floor already held.
+    {
+        const uint64_t taken = 8000 * MiB;
+        check(strata::core::shared_floor_reserve_mib(3000, taken) == 0,
+              "a 3,000 MiB reserve inside an 8,000 MiB floor was deducted again");
+        check(strata::core::shared_floor_reserve_mib(12000, taken) == 4000,
+              "a reserve larger than the floor did not keep only its own remaining part");
+        check(strata::core::shared_floor_reserve_mib(3000, 0) == 3000,
+              "with no floor held the lowered reserve was discounted for nothing");
+    }
+    // 9. the header's rule on its own: the larger claim, never the sum, never negative, rounded down.
+    {
         using strata::core::shared_floor_once;
         const uint64_t Gi = GiB;
         auto s1 = shared_floor_once(8 * Gi, 8 * Gi);
@@ -307,7 +365,7 @@ int main() {{
         check(s3.overlap_bytes == 3 * Gi && s3.remaining_bytes == 0 && s3.floor_bytes == 10 * Gi,
               "floor larger than the reserve: the reserve was kept again");
         auto s4 = shared_floor_once(0, 8 * Gi);
-        check(s4.overlap_bytes == 0 && s4.remaining_bytes == 8 * Gi, "with nothing protected the reserve must stand as asked");
+        check(s4.overlap_bytes == 0 && s4.remaining_bytes == 8 * Gi, "with nothing protected the reserve stands as asked");
         auto s5 = shared_floor_once(8 * Gi, 0);
         check(s5.overlap_bytes == 0 && s5.remaining_bytes == 0 && s5.floor_bytes == 8 * Gi, "no reserve asked: nothing to keep");
         check(strata::core::shared_floor_reserve_mib(8192, 8192 * MiB) == 0, "MiB form: equal figures left a reserve");
@@ -315,35 +373,192 @@ int main() {{
         check(strata::core::shared_floor_reserve_mib(8192, 8192 * MiB - 1024) == 0,
               "MiB form: a partial MiB of overlap rounded the floor up, charging the pool a second time");
         check(strata::core::shared_floor_reserve_mib(-1, 0) == 0, "a negative reserve became a negative budget");
-    }}
+    }
+    // 10. the pair as the header forms it: one call, both figures, and the unobserved form credited by nothing.
+    {
+        using strata::core::shared_cache_budget;
+        using strata::core::shared_cache_budget_unobserved;
+        auto b1 = shared_cache_budget(15165 * MiB, 15186 * MiB, 8192 * MiB, 8192);
+        check(b1.binds && b1.free_bytes == 15186 * MiB - 8192 * MiB && b1.taken_bytes > 0 && b1.reserve_mib == 21,
+              "shared_cache_budget did not give the sizing both of its figures in one answer");
+        auto b2 = shared_cache_budget(20 * GiB, 30 * GiB, 8192 * MiB, 8192);
+        check(!b2.binds && b2.free_bytes == 20 * GiB && b2.taken_bytes == 0 && b2.reserve_mib == 8192,
+              "a nonbinding observation kept a discount it took nothing for");
+        auto b3 = shared_cache_budget(20 * GiB, 30 * GiB, 0, 8192);
+        check(!b3.binds && b3.reserve_mib == 8192, "STRATA_UMA_RESERVE_GIB=0 was not the old sizing");
+        auto u = shared_cache_budget_unobserved(15165 * MiB, 8192);
+        check(!u.binds && u.free_bytes == 15165 * MiB && u.taken_bytes == 0 && u.floor_bytes == 0 && u.reserve_mib == 8192,
+              "the unobserved pair is not the sizing the engine had before this cap existed");
+    }
 
-    if (fails) {{ std::printf("check_uma_reserve_single_count: %d problem(s)\\n", fails); return 1; }}
-    std::printf("check_uma_reserve_single_count: on the board's own figures the shared floor is kept once (6.83 GiB sized, "
-                "%lld slots against %lld uncapped) and the late/prefill/drafter allowances are still priced; "
-                "with the cap off every figure is what it was\\n", (long long) a.slots_fixed, (long long) baseline_slots);
+    if (fails) { std::printf("check_uma_reserve_single_count: %d problem(s)\n", fails); return 1; }
+    std::printf("check_uma_reserve_single_count: cases on the board's own figures (14.81 GiB free, 14.83 GiB "
+                "available, 8,192 MiB kept, 3,045 resident slots uncapped): the floor is one claim, both figures come "
+                "from one observation, a failed first re-read uses raw free with the full reserve, and strict mode "
+                "refuses a required reading it cannot make\n");
     return 0;
-}}
+}
 """
-        (td / "main.cpp").write_text(runner, encoding="utf-8")
-        exe = td / "probe"
-        r = subprocess.run([cc, "-std=c++17", "-Wall", "-Wextra", f"-I{td}", "-o", str(exe), str(td / "main.cpp")],
-                           capture_output=True, text=True)
+
+
+def skip(why):
+    print(f"SKIPPED: {why}")
+    return 77
+
+
+def fail(why):
+    print(f"FAIL: {why}")
+    return 1
+
+
+def main():
+    cc = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
+    if not cc:
+        return skip("no C++ compiler (set CXX)")
+    for f in (GEN, UMA, AUTO):
+        if not f.is_file():
+            return skip(f"{f} is not in this tree")
+    gen = GEN.read_text(encoding="utf-8")
+
+    # ---- the slices: what is compiled is the file's own text, between markers the file carries ----
+    si = gen.find(STRICT_START)
+    if si < 0:
+        return fail("strict_keeps_what_was_asked is not in generate.cpp where this guard reads it: cache_budget's "
+                    "refusal path cannot be checked without it")
+    sj = gen.find(STRICT_END, si)
+    if sj < 0:
+        return fail("strict_keeps_what_was_asked does not close where this guard expects")
+    strict = gen[si:sj + len(STRICT_END)]
+
+    di = gen.find(DECL_START)
+    if di < 0:
+        return fail("the shared-floor state is not in generate.cpp where this guard reads it: the code this guard "
+                    "exists to check is gone or renamed, and a guard that skips instead of reporting that is a guard "
+                    "that is not running")
+    dj = gen.find(DECL_END, di)
+    if dj < 0:
+        return fail("cache_budget does not record what its observation took where this guard expects it: a re-read "
+                    "would inherit an earlier reading's credit")
+    dk = gen.find("\n    };", dj)
+    if dk < 0:
+        return fail("the shared-floor state does not close where this guard expects")
+    decl = gen[di:dk + len("\n    };")]
+    for need in ("shared_cache_budget_unobserved", "cache_budget", "SharedRead", "shared_floor_taken = 0",
+                 "strict_keeps_what_was_asked", "CacheBudget", "owns_free_figure = true"):
+        if need not in decl:
+            return fail(f"the sliced shared-floor state no longer holds `{need}`: this guard would be compiling "
+                        f"something other than what the engine runs")
+
+    cap_at = gen.find(CAP_START)
+    if cap_at < 0 or gen.find(CAP_END, cap_at) < 0:
+        return fail("the cap block is not where this guard reads it (its marker or its closing brace moved): the "
+                    "accounting it does is unchecked")
+    cap = gen[cap_at:gen.find(CAP_END, cap_at) + len("\n        }")]
+    for need in ("shared_ram_read(", "shared_cap_armed = true", "shared_floor_taken = sf.taken_bytes",
+                 "shared_cap_armed = false", "return 1"):
+        if need not in cap:
+            return fail(f"the cap block no longer contains `{need}`: the floor is armed, refused or recorded somewhere "
+                        f"this guard cannot see")
+
+    for name, text, want in SITES:
+        got = gen.count(text)
+        if got != want:
+            return fail(f"{name}: expected {want} occurrence(s) of `{text}`, found {got}")
+    n_budget = gen.count("cache_budget()") + gen.count("cache_budget(shared_cap_armed)")
+    if n_budget != 8:
+        return fail(f"{n_budget} sizings call cache_budget(); the eight that price a cache are the ones this guard "
+                    f"tracks - a sizing reading the device on its own was added, or one of them stopped asking")
+    n_refuse = gen.count("if (cb.refused) return 1;") + gen.count("if (cb0.refused) return 1;") + \
+        gen.count("if (cb0f.refused) return 1;")
+    if n_refuse != n_budget:
+        return fail(f"{n_refuse} of the {n_budget} sizings honour a strict-mode refusal: a refused reading would be "
+                    f"priced anyway")
+    for gone in GONE:
+        if gone in gen:
+            return fail(f"`{gone}` is back in generate.cpp: the two figures are being read apart again, which is what "
+                        f"let a reserve stay credited after a reading that could not confirm it")
+    if gen.count("if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;") != 1:
+        return fail("the first sizing leaves the cap block's earlier free figure in place after its own telemetry "
+                    "re-read fails: the returned raw+full-reserve pair is not the pair actually priced")
+    if gen.count("auto_cache_slots((int64_t) free_b, reserve, blob, min_slots") != 1:
+        return fail("a cache sizing prices a freshly read free figure against a reserve computed earlier: the pair is "
+                    "being taken from two instants again")
+
+    # The fix is opt-in on CUDA Linux: the HIP blocks stay as upstream wrote them, and nothing here measures them.
+    cap_span = (cap_at, cap_at + len(cap))
+    for m in re.finditer(r"#if[^\n]*STRATA_USE_HIP[^\n]*\n", gen):
+        head = gen[m.start():m.end()]
+        if not re.search(r"defined\(STRATA_USE_HIP\)", head) or re.search(r"!\s*defined\(STRATA_USE_HIP\)", head):
+            continue          # `!defined(STRATA_USE_HIP)` is the CUDA side, where this fix lives
+        end = gen.find("#endif", m.end())
+        if end < 0:
+            continue
+        seg = gen[m.end():end]
+        if "cache_budget" in seg or "shared_floor_reserve_mib" in seg or "shared_cache_budget" in seg:
+            return fail(f"the shared-RAM pairing was applied inside a HIP-only block (line "
+                        f"{gen[:m.start()].count(chr(10)) + 1}): that path is upstream's, measured on Strix Halo, and "
+                        f"nothing here measures it")
+    auto_at = gen.find("if (o.expert_cache < 0) {")
+    if auto_at < 0 or auto_at > cap_at:
+        return fail("the cap is not inside the automatic cache sizing (--expert-cache N reaches it)")
+    for text, who in MEASUREMENTS:
+        if text not in gen:
+            return fail(f"{who} is not where this guard reads it: it measures what the device has left and is kept as "
+                        f"upstream wrote it, so a budget sizing hiding there would go unnoticed")
+    shrink_at = gen.find("(int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b")
+    nolend_at = gen.find(MEASUREMENTS[1][0])
+    for m in re.finditer(r"o\.vram_reserve_mib << 20", gen):
+        line = gen[:m.start()].count(chr(10)) + 1
+        if cap_span[0] <= m.start() <= cap_span[1]:
+            continue
+        if 0 <= shrink_at and abs(m.start() - shrink_at) < 60:
+            continue          # the shrink loop named above
+        if 0 <= nolend_at and abs(m.start() - nolend_at) < 400:
+            continue          # the no-loan check named above: a fresh figure and the reserve in full, once
+        return fail(f"line {line} keeps `o.vram_reserve_mib << 20` out of a cache sizing next to a cap that already "
+                    f"kept that much of the same pool: {gen[max(0, m.start() - 70):m.start()].strip()[-70:]}")
+    hdr = " ".join(re.sub(r"/+", " ", UMA.read_text(encoding="utf-8")).split())   # comments wrap: match the words
+    for need in ("max(taken, asked)", "ONE OBSERVATION, BOTH FIGURES", "shared_cache_budget_unobserved",
+                 "the only pair an unconfirmed floor may produce"):
+        if need not in hdr:
+            return fail(f"include/strata/core/uma_cache.hpp no longer states `{need}`: the arithmetic this guard "
+                        f"checks would have no stated meaning")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "strata" / "core").mkdir(parents=True)
+        shutil.copy2(UMA, td / "strata" / "core" / "uma_cache.hpp")
+        shutil.copy2(AUTO, td / "strata" / "core" / "auto_cache.hpp")
+        runner = _RUNNER.replace("@STRICT@", strict).replace("@DECL@", decl).replace("@CAP@", cap)
+        src = td / "runner.cpp"
+        src.write_text(runner, encoding="utf-8")
+        cmd = [cc, "-std=c++17", "-O1", "-Wall", "-Wextra", f"-I{td}", str(src), "-o", str(td / "runner")]
+        r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
-            print("FAIL: the sliced reservation code does not compile")
-            print(r.stderr[-6000:])
+            print("FAIL: the sliced text does not compile:\n" + r.stderr[-4000:])
             return 1
-        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        run = subprocess.run([str(td / "runner")], capture_output=True, text=True)
         sys.stdout.write(run.stdout)
-        sys.stdout.write(run.stderr)
         if run.returncode != 0:
-            return run.returncode
-        if problems:
-            for p in problems:
-                print("FAIL:", p)
-            print(f"check_uma_reserve_single_count: {len(problems)} wiring problem(s)")
+            sys.stdout.write(run.stderr[-1500:])
+            print(f"(the harness exited {run.returncode})")
             return 1
-        print(f"check_uma_reserve_single_count: {n_cache} cache sizings read the capped figure, {n_res} read the "
-              f"reserve after the floor")
+        # The strict cases above must have SAID why they refused, in the engine's own words.  A strict case can refuse
+        # more than once (its later sizings meet the same unread board), so the count is a floor, not an equality; what
+        # must not appear is a strict case that refused silently, or an advisory one that refused at all.
+        refusals = run.stderr.count("refusing to start")
+        if refusals < 4:
+            print(f"FAIL: the strict path printed {refusals} refusal line(s) where the four strict cases here need at "
+                  f"least 4 - a refusal that is not explained is indistinguishable from a crash")
+            return 1
+        if "does not let the engine start something other than what was asked" not in run.stderr:
+            print("FAIL: the refusals did not name the mode that required them: a person reading the log cannot tell "
+                  "a strict refusal from any other failure")
+            return 1
+        if "the cap does not run on this start" not in run.stderr:
+            print("FAIL: the advisory cap block did not say the cap did not run when its reading failed: a start sized "
+                  "from the device's figure with no cap is a different start, and the log has to say so")
+            return 1
         return 0
 
 

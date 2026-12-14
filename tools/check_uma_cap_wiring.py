@@ -103,12 +103,72 @@ check("if (reserve > 0 && strata::core::uma_cap_binds(" in gate_block,
       "the cap ignores STRATA_UMA_RESERVE_GIB=0: no reserve is the old sizing, here and in the HIP block")
 check("uma_desktop_reserve_bytes" in gate_block, "the cap does not use the same reserve as the HIP block")
 
-# ---- 5. the queries: the runtime's integrated attribute, the cgroup-aware host read, the error taken off ----
-check("cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, cd)" in gate_block,
+# ---- 5. the queries, and the one reading both figures come from ----
+# The cap and every later cache sizing ask the same question of the board, so they read it through one helper
+# (shared_ram_read) and take their pair from one answer (cache_budget).  Read apart, a sizing could price the raw
+# device figure while its reserve kept the discount an earlier, successful reading had earned.
+read_at = gen.find("auto shared_ram_read = [&](")
+check(read_at > 0, "there is no single shared-RAM reading (shared_ram_read): the cap and the sizings are asking the "
+                   "board separately again")
+read_block = ""
+if read_at > 0:
+    read_block, _, _ = block_after(gen[read_at:], "-> SharedRead {")
+check(read_block != "", "shared_ram_read does not close where this guard expects")
+check("cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev)" in read_block,
       "the integrated test is not the runtime's cudaDevAttrIntegrated")
-check("strata::core::detail::host_available_memory(ch)" in gate_block,
+check("strata::core::detail::host_available_memory(hm)" in read_block,
       "the host RAM is not read through the cgroup-aware host_available_memory")
-check("cudaGetLastError();" in gate_block, "a failed query is not taken off the thread's last-error state")
+check(read_block.count("cudaGetLastError()") >= 3,
+      "a failed query is not taken off the thread's last-error state on every path that fails")
+check("if (!integrated)" in read_block,
+      "the integrated attribute is read but never decides anything: a discrete card would be capped as a shared board")
+check("SharedRead::NotIntegrated" in read_block and "SharedRead::Failed" in read_block,
+      "a device that answers 'not integrated' and a device that answers nothing are the same outcome: one is telemetry, "
+      "the other is a missing reading, and they must not be treated alike")
+check("shared_ram_read(ch, why)" in gate_block, "the cap block does not read the board through shared_ram_read")
+check(gate_block.count("shared_ram_read(") == 1, "the cap block asks the board more than once")
+check("if (rd == SharedRead::Failed)" in gate_block, "the cap does not separate an unreadable board from a non-shared one")
+check("strict_keeps_what_was_asked" in gate_block and "return 1" in gate_block,
+      "with the cap asked for and the board unreadable, strict mode does not refuse the start it cannot honour")
+check("the cap does not run on " in gate_block,
+      "the advisory fallback does not say the cap was not applied: a start sized from the device's figure is a "
+      "different start, and the log has to name it")
+check("shared_cap_armed = true" in gate_block and "shared_cap_armed = false" in gate_block,
+      "the cap does not record whether later sizings must re-observe this board")
+budget_at = gen.find("auto cache_budget = [&](bool need_free_figure = true) -> CacheBudget {")
+check(budget_at > 0, "there is no single cache_budget() answering both figures of one observation")
+budget_block = ""
+if budget_at > 0:
+    budget_block, _, _ = block_after(gen[budget_at:], "-> CacheBudget {")
+check("shared_cache_budget_unobserved" in budget_block and "shared_cache_budget(" in budget_block,
+      "cache_budget does not use the header's pair for both the observed and the unconfirmed case")
+check("shared_floor_taken = cb.s.taken_bytes" in budget_block,
+      "a re-read does not re-record what the floor took: an earlier reading's credit is carried into a later one")
+check("cb.owns_free_figure = true" in budget_block,
+      "an armed cap does not own its raw fallback: a failed first sizing re-read could keep the cap block's stale "
+      "capped figure beside the full reserve")
+check("(shared_cap_armed || need_free_figure) ? strata::core::device_free_bytes() : 0" in budget_block and
+      "cache_budget(shared_cap_armed)" in gen,
+      "the uncapped first sizing adds a device-memory re-read to the old default path")
+check("if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;" in gen,
+      "the first sizing does not use the paired free figure when its own re-read fails: it could price a stale cap-block "
+      "figure with the full reserve")
+check(budget_block.count("shared_floor_taken = 0") == 2,
+      f"only {budget_block.count('shared_floor_taken = 0')} of cache_budget's two no-floor paths clear the credit: an "
+      f"observation that could not be made, or a start with no cap armed, must leave nothing held against the pool")
+check(gen.count("auto_cache_slots((int64_t) free_b, reserve_now, blob, min_slots") == 1 and
+      gen.count("auto_cache_slots((int64_t) free_b, reserve, blob, min_slots") == 1,
+      "a cache sizing prices a freshly read free figure against a reserve computed earlier: the pair comes from two "
+      "instants again")
+check("adm == strata::core::admission::Mode::Strict" in budget_block,
+      "a sizing with no readable board does not consult the admission mode: strict mode would price an unread figure")
+check(gen.count("if (cb.refused) return 1;") + gen.count("if (cb0.refused) return 1;") + gen.count("if (cb0f.refused) return 1;") == 8,
+      f"only {gen.count('if (cb.refused) return 1;') + gen.count('if (cb0.refused) return 1;') + gen.count('if (cb0f.refused) return 1;')} "
+      f"of the eight sizings honour a strict refusal")
+budget_calls = gen.count("cache_budget()") + gen.count("cache_budget(shared_cap_armed)")
+check(budget_calls == 8, f"{budget_calls} sizings ask cache_budget(); this guard tracks eight")
+check(gen.count("cache_free_bytes") == 0 and gen.count("reserve_mib_after_floor") == 0,
+      "the free figure and the reserve are being computed apart again")
 check("std::exit" not in gate_block and "abort(" not in gate_block and "o.expert_cache =" not in gate_block,
       "the cap does more than size the auto cache (it must not exit, abort, or set --expert-cache)")
 check("--expert-cache N sets the cache" in gate_block,

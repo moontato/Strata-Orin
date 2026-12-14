@@ -280,6 +280,9 @@ public:
         uint64_t loop_key = 0;
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        // Process-local retention metadata travels with this entry while it is spilled; the session file and persistent
+        // index do not serialize it, so an entry adopted after restart correctly starts with the plain rule.
+        checkpoint_policy::LearnedPlain policy_learned;
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
@@ -351,6 +354,7 @@ public:
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
+            e.policy_learned = image.policy_learned;
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
@@ -407,11 +411,13 @@ public:
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
+        checkpoint_policy::LearnedPlain policy_learned;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
+            policy_learned = entries_[i].policy_learned;
             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
                 std::error_code ec;
@@ -431,7 +437,10 @@ public:
         } else if (!ok) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
-        if (ok) out = std::move(image);
+        if (ok) {
+            image.policy_learned = policy_learned;   // process-local metadata kept beside the spilled session file
+            out = std::move(image);
+        }
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {

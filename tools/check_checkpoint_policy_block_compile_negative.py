@@ -2,12 +2,14 @@
 """check_checkpoint_policy_block_compile.py's own teeth: each way the checkpoint retention policy could stop being what
 its documentation says, applied to a copy of the tree in a temporary directory, must be reported.
 
-Eleven mutations: the default flipped to adaptive; the adaptive branch switched off; the "nothing learned yet" gate
+Twenty-seven mutations: the default flipped to adaptive; the adaptive branch switched off; the "nothing learned yet" gate
 removed; `adaptive_victim`'s fallback to the plain rule removed; its newest-item exemption removed; its pinned exemption
 removed; its two-target cap raised; its shallow floor dropped; the floor ignored in the record; the record firing
-without deeper state held; and the documentation's untested-scope paragraph removed.  Six are caught by running the
-sliced code, four by the guard's own rules, and the header ones by compiling and running the pure tests of the copy.
-The repository is not touched.  Exit 0 when all eleven are caught.
+without deeper state held; the documentation's untested-scope paragraph removed; eleven ownership changes that drop or
+mix slot, parked, restored, swapped, borrowed, cancelled, or reset policy state; two mutations that keep targets from an
+incompatible suffix; and three that stop checking the right chain depth before pruning or on a cold start.  The guard, the sliced code and the copy's pure tests must name
+each defect.
+The repository is not touched.  Exit 0 when all twenty-seven are caught.
 """
 import os
 import shutil
@@ -23,6 +25,8 @@ GUARD = ROOT / "tools" / "check_checkpoint_policy_block_compile.py"
 FILES = ["src/program/generate.cpp",
          "include/strata/program/conv_cache.hpp",
          "include/strata/core/checkpoint_policy.hpp",
+         "include/strata/core/conversation_cache.hpp",
+         "include/strata/core/conversation_spill.hpp",
          "src/core/checkpoint_policy_test.cpp",
          "src/program/conv_cache_test.cpp",
          "CMakeLists.txt"]
@@ -40,7 +44,7 @@ MUTATIONS = [
     ("the 'nothing learned yet' gate dropped", GEN,
      ": (ckpt_adaptive && !ckpt_learn.empty())", ": (ckpt_adaptive)"),
     ("the record fires without deeper state held than the resume", GEN,
-     "if (deepest > resume && n - resume >= o.prompt_cache_every) {",
+     "if (deepest_before_resume > resume && n - resume >= o.prompt_cache_every) {",
      "if (n - resume >= o.prompt_cache_every) {"),
     ("adaptive_victim no longer answers the plain rule when nothing was learned", CV,
      "if (targets == nullptr || n_targets == 0)\n        return eviction_victim(stamps, n, cap, tail, pinned);",
@@ -54,9 +58,63 @@ MUTATIONS = [
     ("the shallow floor dropped", CP,
      "constexpr int64_t kMinTarget = 2048;", "constexpr int64_t kMinTarget = 0;"),
     ("the caller's floor ignored: a resume at 1,024 tokens becomes a target", CP,
-     "const int64_t floor = min_target > 0 ? min_target : kMinTarget;", "const int64_t floor = 0;"),
+     "void observe(int64_t resume, int64_t min_target) {\n        ++observed;\n"
+     "        const int64_t floor = min_target > 0 ? min_target : kMinTarget;",
+     "void observe(int64_t resume, int64_t min_target) {\n        ++observed;\n"
+     "        const int64_t floor = 0;"),
     ("the documentation stops saying this was never measured on a board", "docs/CHECKPOINT_RETENTION.md",
      "No board, no model, no server.", "This policy is well understood."),
+    ("the batch slot stops owning its conversation's learned targets", GEN,
+     "            // Learned retention targets follow this slot's checkpoint chain across requests and slot reuse.\n"
+     "            strata::core::checkpoint_policy::LearnedPlain policy_learned;",
+     "            // no per-slot policy state"),
+    ("a parked image stops owning the state learned from its checkpoint chain",
+     "include/strata/core/conversation_cache.hpp",
+     "    checkpoint_policy::LearnedPlain policy_learned;",
+     "    // no parked policy state"),
+    ("a park no longer stores the source conversation's learned targets", GEN,
+     "                image.policy_learned = src.policy_learned;   // the policy travels with the checkpoint chain it learned from",
+     "                // no policy state copied into this image"),
+    ("a parked restore no longer returns the parked conversation's targets", GEN,
+     "ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(incoming->policy_learned);",
+     "ckpt_learn = strata::core::checkpoint_policy::Learned{};"),
+    ("slot reassignment stops preserving the slot's own conversation state", GEN,
+     "                    sl.policy_learned = held_policy;",
+     "                    // no learned state restored after slot reset"),
+    ("a cancelled partial prompt stops carrying its learned state into the resuming slot", GEN,
+     "                        sl.policy_learned = ckpt_learn.to_plain();\n                        sl.cached = true;\n                        sl.partial = true;",
+     "                        sl.cached = true;\n                        sl.partial = true;"),
+    ("a cold incompatible history no longer invalidates the old targets", GEN,
+     "                ckpt_learn = strata::core::checkpoint_policy::Learned{};\n                strata::core::session_zero(ss, g, nullptr, main_cs);",
+     "                strata::core::session_zero(ss, g, nullptr, main_cs);"),
+    ("an independent borrowed sibling inherits the donor's later replay targets", GEN,
+     "ckpt_learn = strata::core::checkpoint_policy::Learned{};\n                cvec_cached = donor->cvec;",
+     "ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(donor->policy_learned);\n                cvec_cached = donor->cvec;"),
+    ("the conversation swap drops the outgoing owner's learned targets", GEN,
+     "outgoing.policy_learned = ckpt_learn.to_plain();",
+     "// outgoing policy state omitted"),
+    ("a branch no longer drops targets past the prefix it actually shares", GEN,
+     "if (ckpt_adaptive) ckpt_learn.keep_through(resume);",
+     "// no pruning for an incompatible branch"),
+    ("Learned keeps targets from a suffix the request did not share", CP,
+     "targets.erase(std::remove_if(targets.begin(), targets.end(), [resume](int64_t t) { return t > resume; }),",
+     "targets.erase(std::remove_if(targets.begin(), targets.end(), [resume](int64_t t) { return false; }),"),
+    ("the adaptive policy reads chain depth only after off-path checkpoints were dropped", GEN,
+     "int64_t deepest_before_resume = 0;\n            if (ckpt_adaptive && resume > 0)\n                for (const ConvCheckpoint& k : checks)\n"
+     "                    deepest_before_resume = std::max(deepest_before_resume, (int64_t) k.ids.size());",
+     "// no pre-prune checkpoint depth is kept"),
+    ("the adaptive policy gates on a depth other than the captured old chain", GEN,
+     "if (deepest_before_resume > resume && n - resume >= o.prompt_cache_every) {",
+     "if (deepest > resume && n - resume >= o.prompt_cache_every) {"),
+    ("a cold token-zero request learns from the old conversation's chain depth", GEN,
+     "if (ckpt_adaptive && resume > 0)\n                for (const ConvCheckpoint& k : checks)",
+     "if (ckpt_adaptive)\n                for (const ConvCheckpoint& k : checks)"),
+    ("a running slot survives the non-finite flush with learned targets", GEN,
+     "sl.tainted = true;\n                        sl.policy_learned = {};",
+     "sl.tainted = true;"),
+    ("a fixed-graph parked slot keeps targets after its backing state is overwritten", GEN,
+     "park_slot((int) b);\n                        bs[b].cached = false;\n                        bs[b].policy_learned = {};",
+     "park_slot((int) b);\n                        bs[b].cached = false;"),
 ]
 
 

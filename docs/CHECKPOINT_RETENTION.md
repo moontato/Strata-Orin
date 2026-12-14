@@ -26,10 +26,26 @@ here changes it.
 
 One rule, at one place: the index that leaves when the chain exceeds `--prompt-cache`.
 
-It learns positions the engine already knows it needed. A request resumed at `resume` tokens while this conversation's
-chain held checkpoints deeper than that (they do not cover this prompt's prefix), and had to read at least
-`--prompt-cache-every` tokens on top of it: `resume` is then a position a later request diverging around here will
-reuse from, and the plain rule drops it first, because the checkpoint at it is the oldest. Adaptive keeps a checkpoint
+The learned positions belong to the checkpoint chain that taught them. The active main session keeps its own state; each
+batch slot keeps a separate fixed-size copy; a RAM-parked conversation carries its copy in `SavedConversation`, and the
+process-local SSD entry carries it beside the session file while the process is running. A valid slot or whole parked
+restore installs that owner's state before the next request can teach it anything; the host-K/V exchange saves the
+outgoing owner's state too. A borrowed prefix from a sibling starts empty because its donor
+remains a different conversation and keeps its own targets. At each request, targets deeper than the selected shared
+prefix are pruned because that suffix did not belong to this prompt's history. A cancelled partial prompt read carries
+the updated state into the slot that resumes it. A new/cold history, a steering-mode change, non-finite flush, slot reset,
+or eviction drops the state with its owner. This avoids using one conversation's replay positions to choose another
+conversation's victim.
+
+The session-file and persistent SSD index formats do not serialize the policy state. A session read or an SSD entry
+adopted after restart therefore starts empty and uses the plain rule until that process learns again. Fixed-size state
+in a running SSD entry is not part of the file format or a promise of persistence.
+
+It learns positions the engine already knows it needed. Before the request drops the checkpoints past its resume, it
+records how deep the old chain went, but only when this request has a positive resume. If the chain held checkpoints
+deeper than the selected `resume` (they do not cover this prompt's prefix) and the request had to read at least
+`--prompt-cache-every` tokens on top of it, `resume` is then a position a later request diverging around here will reuse
+from. The plain rule drops it first, because the checkpoint at it is the oldest. Adaptive keeps a checkpoint
 at or near each such position and drops the one **furthest from all of them** instead (`conv_cache.hpp`'s
 `adaptive_victim`).
 
@@ -59,20 +75,24 @@ than silently running something else.
   the plain rule drops index 5; a pinned checkpoint at a target is not the victim under either; a tail checkpoint
   leaves first under both; with no targets adaptive is `eviction_victim` item for item; everything-but-the-root pinned
   falls back to upstream's backstop; a one-slot budget keeps no policy.
-- `src/core/checkpoint_policy_test.cpp` checks the learning itself: the switch (unset, `fixed`, `adaptive`, an
-  unrecognised value reported), at most two targets ascending with repeats counted, positions below the floor refused
-  and counted, and the distance a checkpoint is judged by being the distance to the *nearest* target.
-- `tools/check_checkpoint_policy_block_compile.py` slices the policy switch, the recorded position and the retention
-  choice out of `src/program/generate.cpp` at their own markers, compiles them against the real
-  `conv_cache.hpp` and `checkpoint_policy.hpp`, and runs 13 cases: policy off with a target already learned (the plain
-  rule), `--prompt-cache-spread` keeping its rule when both are asked for, adaptive with nothing learned, adaptive with
+- `src/core/checkpoint_policy_test.cpp` checks the learning itself and its value ownership: the switch (unset, `fixed`,
+  `adaptive`, an unrecognised value reported), at most two targets ascending with repeats counted, positions below the
+  floor refused and counted, distance to the *nearest* target, alternating conversations with different targets, a slot
+  reassignment, a parked restore, a cancelled partial request, pruning after an earlier divergence, and a reset that
+  cannot inherit the previous owner's state.
+- `tools/check_checkpoint_policy_block_compile.py` slices the policy switch, the pre-prune chain-depth check, the recorded
+  position and the retention choice out of `src/program/generate.cpp` at their own markers, compiles them against the real
+  `conv_cache.hpp` and `checkpoint_policy.hpp`, checks that the main session, batch slots and parked images transfer or
+  clear their owner state at the lifecycle boundaries, and runs 15 cases: policy off with a target already learned (the
+  plain rule), `--prompt-cache-spread` keeping its rule when both are asked for, adaptive with nothing learned, adaptive with
   one and with two targets, a pinned one, a tail one, a one-slot budget, `STRATA_CHECKPOINT_POLICY` (including a value
-  it does not understand), and the four shapes of the record (nothing deeper than the resume, a re-read shorter than
-  one spacing, a resume below the floor, and the case that is recorded).
-- `tools/check_checkpoint_policy_block_compile_negative.py` mutates a copy eleven ways (the default flipped to
-  adaptive, the adaptive branch switched off, the "nothing learned" gate removed, `adaptive_victim`'s own fallback
-  removed, its newest-item and pinned exemptions dropped, its target cap raised, its shallow floor dropped, the record
-  firing without deeper state, and the documentation's untested-scope paragraph removed) and requires each named.
+  it does not understand), and five shapes of the record: nothing deeper than the resume, a re-read shorter than one
+  spacing, a resume below the floor, the case that is recorded, and a cold token-zero read that must not learn from the old chain.
+- `tools/check_checkpoint_policy_block_compile_negative.py` mutates a copy twenty-seven ways: the default or branch, the
+  no-learning fallback, victim exemptions, target cap and floor, the record conditions, the untested-scope paragraph,
+  ownership transfers and invalidations for slots, parks, restoration, exchange, borrowing, cancellation and reset,
+  pruning a suffix the current request did not share, and retaining only the old chain's depth before pruning and on a
+  non-cold resume. Each mutation must be named.
 
 ## What is not measured
 

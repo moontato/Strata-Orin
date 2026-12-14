@@ -89,6 +89,17 @@ int main() {
         CHECK(uma_cap_free_bytes(gpu, 0, 8 * GiB) == 0);                                             // nothing readable: none free, never negative
         CHECK(uma_cap_free_bytes(0, 40 * GiB, 8 * GiB) == 0);
         CHECK(uma_cap_free_bytes(~0ull, ~0ull, 0) == ~0ull);                                         // the largest inputs do not wrap
+
+        const SharedCacheBudget paired = shared_cache_budget(20 * GiB, 12 * GiB, 8 * GiB, 8192);
+        CHECK(paired.binds && paired.free_bytes == 4 * GiB && paired.taken_bytes == 16 * GiB);
+        CHECK(paired.floor_bytes == 16 * GiB && paired.reserve_mib == 0);                            // one observation, max(taken, asked)
+        const SharedCacheBudget larger_ask = shared_cache_budget(20 * GiB, 12 * GiB, 8 * GiB, 20480);
+        CHECK(larger_ask.floor_bytes == 20 * GiB && larger_ask.reserve_mib == 4096);                 // only the 4 GiB not yet kept
+        const SharedCacheBudget not_binding = shared_cache_budget(3 * GiB, 12 * GiB, 8 * GiB, 8192);
+        CHECK(!not_binding.binds && not_binding.free_bytes == 3 * GiB && not_binding.taken_bytes == 0 &&
+              not_binding.reserve_mib == 8192);                                                      // full reserve, no cap credit
+        const SharedCacheBudget unobserved = shared_cache_budget_unobserved(20 * GiB, 8192);
+        CHECK(unobserved.free_bytes == 20 * GiB && unobserved.taken_bytes == 0 && unobserved.reserve_mib == 8192);
     }
     // WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board (the requirement of two independent 262,144-token
     // sessions).  INT8 KV on q4_lite: 10 of its 40 layers are attention (ModelGeometry::n_qsa_layers = n_layers / qsa_interval),

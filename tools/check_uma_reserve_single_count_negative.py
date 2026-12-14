@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""check_uma_reserve_single_count.py's own teeth: each way the reserve accounting could go back to counting the
-same floor twice, applied to a copy of the tree, must be reported.
+"""check_uma_reserve_single_count.py's own teeth: the arithmetic and the one-observation pair must be guarded.
 
-Thirteen mutations.  Nine of them are the arithmetic or the bookkeeping (the header's max rule, its rounding, the cap
-forgetting to record what it took, the re-read of the device escaping the cap); three are sites going back to the raw
-reserve or the raw reading; one is the fix leaking into a HIP-only block that nothing here measured.  The repository is
-not touched: the copies live in a temporary directory.  Exit 0 when all thirteen are caught.
+Twenty mutations of copies of the three files the guard reads.  They cover the header's max/overlap/rounding rules,
+the unobserved and nonbinding budgets, the armed cap, integrated-device detection, strict refusal, first-sizing raw
+fallback, both reserve/floor re-reads, the sizing's reserve, and the unchanged HIP path.  Each mutation has to make the
+positive guard fail; the repository is not touched.  Exit 0 when all twenty are caught.
 """
 import shutil
 import subprocess
@@ -17,15 +16,12 @@ ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "engine"
 GUARD = ROOT / "tools" / "check_uma_reserve_single_count.py"
 FILES = ["src/program/generate.cpp", "include/strata/core/uma_cache.hpp", "include/strata/core/auto_cache.hpp"]
-
 GEN = "src/program/generate.cpp"
 HDR = "include/strata/core/uma_cache.hpp"
 
 MUTATIONS = [
-    # ---- the header's rule ----
     ("the sizing's whole reserve counted as overlap-free on top of the floor", HDR,
-     "s.overlap_bytes = already_taken < reserve_asked ? already_taken : reserve_asked;",
-     "s.overlap_bytes = 0;"),
+     "s.overlap_bytes = already_taken < reserve_asked ? already_taken : reserve_asked;", "s.overlap_bytes = 0;"),
     ("the reserve kept in full even where the floor already keeps it", HDR,
      "s.remaining_bytes = reserve_asked > already_taken ? reserve_asked - already_taken : 0;",
      "s.remaining_bytes = reserve_asked;"),
@@ -35,37 +31,59 @@ MUTATIONS = [
     ("a partial MiB of overlap rounded up, charging the pool again", HDR,
      "const uint64_t keep = s.remaining_bytes >> 20;",
      "const uint64_t keep = (s.remaining_bytes + (1ull << 20) - 1) >> 20;"),
-    ("a negative reserve accepted (it becomes an enormous budget)", HDR,
-     "const uint64_t asked = reserve_asked_mib > 0 ? (uint64_t) reserve_asked_mib : 0ull;",
-     "const uint64_t asked = (uint64_t) reserve_asked_mib;"),
+    ("the unobserved pair gives credit for a floor that was not read", HDR,
+     "b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);\n    return b;",
+     "b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 1);\n    return b;"),
+    ("a nonbinding observation keeps a floor discount it did not take", HDR,
+     "b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);\n        return b;",
+     "b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 1);\n        return b;"),
     ("uma_cap_free_bytes taking the larger figure instead of the smaller", HDR,
-     "return gpu_free < room ? gpu_free : room;",
-     "return gpu_free > room ? gpu_free : room;"),
-
-    # ---- the cap block forgetting what it took ----
-    ("the cap lowers the figure but records nothing, so the sizing deducts the reserve again", GEN,
-     "shared_floor_taken = sf.taken_bytes;",
-     "shared_floor_taken = 0;"),
-    ("the cap block never activates the shared-floor helpers", GEN,
-     "shared_cap_active = true;",
-     "shared_cap_active = false;"),
-    ("the integrated test dropped in the cap block: a discrete card gets a shared-RAM floor and a reduced reserve", GEN,
-     "cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, cd) == cudaSuccess && integrated",
-     "cd == 0"),
-
-    # ---- the sizings ----
-    ("the main cache sizing back to the raw reserve", GEN,
-     "const int64_t reserve = ((reserve_mib_after_floor() + prefill_mib) << 20) + mtp_bind + pipe_first;",
-     "const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;"),
-    ("a per-layer sizing back to the raw reserve", GEN,
-     "        const size_t room_keep = (size_t) reserve_mib_after_floor() << 20;\n        const size_t free_room = free_b > room_keep ? free_b - room_keep : 0;\n        const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();",
-     "        const size_t room_keep = (size_t) o.vram_reserve_mib << 20;\n        const size_t free_room = free_b > room_keep ? free_b - room_keep : 0;\n        const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();"),
-    ("a re-read of the device escaping the cap (it prices against bytes the floor already holds)", GEN,
-     "        const size_t raw = strata::core::device_free_bytes();\n        if (!shared_cap_active) return raw;",
-     "        const size_t raw = strata::core::device_free_bytes();\n        if (true) return raw;"),
-    ("the fix applied inside the HIP-only block that nothing here measured", GEN,
-     "        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;\n        const size_t fb = strata::core::device_free_bytes();\n        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;",
-     "        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;\n        const size_t fb = cache_free_bytes();\n        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - reserve_mib_after_floor() - (int64_t) (pipe_first >> 20) : 0;"),
+     "return gpu_free < room ? gpu_free : room;", "return gpu_free > room ? gpu_free : room;"),
+    ("the cap lowers the figure but records nothing", GEN,
+     "shared_floor_taken = sf.taken_bytes;", "shared_floor_taken = 0;"),
+    ("the cap's paired raw fallback is not marked as the figure it owns", GEN,
+     "cb.owns_free_figure = true;", "cb.owns_free_figure = false;"),
+    ("the first sizing ignores an unread fallback and keeps the earlier capped figure", GEN,
+     "if (cb0.owns_free_figure) free_b = (size_t) cb0.s.free_bytes;",
+     "if (cb0.observed) free_b = (size_t) cb0.s.free_bytes;"),
+    ("an unread re-read carries a floor credit from its earlier observation", GEN,
+     """            cb.s = strata::core::shared_cache_budget_unobserved((uint64_t) raw, (int64_t) o.vram_reserve_mib);
+            shared_floor_taken = 0;
+            if (rd == SharedRead::Failed""",
+     """            cb.s = strata::core::shared_cache_budget_unobserved((uint64_t) raw, (int64_t) o.vram_reserve_mib);
+            if (rd == SharedRead::Failed"""),
+    ("the cap never arms later sizings to re-read the same board", GEN,
+     "shared_cap_armed = true;\n                    const uint64_t reserve =",
+     "shared_cap_armed = false;\n                    const uint64_t reserve ="),
+    ("the integrated attribute is read but no longer rules out a discrete card", GEN,
+     "if (!integrated) { (void) cudaGetLastError(); why_out = \"the device does not report itself integrated\"; return SharedRead::NotIntegrated; }",
+     "if (false) { (void) cudaGetLastError(); why_out = \"the device does not report itself integrated\"; return SharedRead::NotIntegrated; }"),
+    ("strict mode no longer refuses an unread shared-RAM observation", GEN,
+     "if (rd == SharedRead::Failed && adm == strata::core::admission::Mode::Strict) {",
+     "if (rd == SharedRead::Failed && false) {"),
+    ("a sizing no longer takes its free figure and reserve from cache_budget", GEN,
+     "const CacheBudget cb0 = cache_budget(shared_cap_armed);", "const CacheBudget cb0{};"),
+    ("a freshly read free figure is priced against an older reserve", GEN,
+     "auto_cache_slots((int64_t) free_b, reserve_now, blob, min_slots",
+     "auto_cache_slots((int64_t) free_b, reserve, blob, min_slots"),
+    ("the reserve-lowering adaptation charges the floor twice again", GEN,
+     "if (fit_mib >= kSmallReserveMib) {\n                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);\n"
+     "                // the NEW reserve, less the part the shared floor already keeps: r replaces the ask, it is not a second\n"
+     "                // claim on the pool the cap lowered (shared_floor_reserve_mib is the same rule as everywhere else here)\n"
+     "                const int64_t keep_r = strata::core::shared_floor_reserve_mib((int64_t) r, shared_floor_taken);",
+     "if (fit_mib >= kSmallReserveMib) {\n                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);\n"
+     "                // the NEW reserve, less the part the shared floor already keeps: r replaces the ask, it is not a second\n"
+     "                // claim on the pool the cap lowered (shared_floor_reserve_mib is the same rule as everywhere else here)\n"
+     "                const int64_t keep_r = (int64_t) r;"),
+    ("the fixed-size no-loan check uses the reserve from a different reading", GEN,
+     "const CacheBudget cb = cache_budget();   // the same reading - and the same floor - the shared-cache sizing uses",
+     "const CacheBudget cb{};   // no paired board observation"),
+    ("a re-read prices against a constant instead of the device's current figure", GEN,
+     "const size_t raw = (shared_cap_armed || need_free_figure) ? strata::core::device_free_bytes() : 0;",
+     "const size_t raw = 0;"),
+    ("the CUDA one-observation rule leaks into the HIP-only block", GEN,
+     "free_b = (size_t) room;\n                }\n            } else {\n                (void) cudaGetLastError();\n            }\n        }\n#endif\n#if defined(__linux__) && !defined(STRATA_USE_HIP)",
+     "free_b = (size_t) room; // cache_budget\n                }\n            } else {\n                (void) cudaGetLastError();\n            }\n        }\n#endif\n#if defined(__linux__) && !defined(STRATA_USE_HIP)"),
 ]
 
 
@@ -81,7 +99,6 @@ def main():
     problems = 0
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        root.mkdir(exist_ok=True)
         for rel in FILES:
             src = ENGINE / rel
             if not src.is_file():
