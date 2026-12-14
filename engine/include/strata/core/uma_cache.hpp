@@ -71,28 +71,28 @@ inline bool uma_cap_binds(uint64_t gpu_free, uint64_t host_available, uint64_t r
 /// allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - is a different
 /// kind of claim and stays deducted in full; this function is given only the keep-free figures.
 struct SharedFloor {
-    uint64_t taken_bytes = 0;       ///< what the shared-RAM cap already kept out of this pool
+    uint64_t taken_bytes = 0;       ///< the observed UMA reserve already applied to the host-available budget (not the CUDA/host gap)
     uint64_t asked_bytes = 0;       ///< what the sizing's own reserve asks to keep out
     uint64_t overlap_bytes = 0;     ///< the part of the sizing's reserve that is the same claim
     uint64_t remaining_bytes = 0;   ///< what the sizing must still keep out, of its own
     uint64_t floor_bytes = 0;       ///< max(taken, asked): the pool protected, once
 };
 
-inline SharedFloor shared_floor_once(uint64_t already_taken, uint64_t reserve_asked) {
+inline SharedFloor shared_floor_once(uint64_t already_protected, uint64_t reserve_asked) {
     SharedFloor s;
-    s.taken_bytes = already_taken;
+    s.taken_bytes = already_protected;
     s.asked_bytes = reserve_asked;
-    s.overlap_bytes = already_taken < reserve_asked ? already_taken : reserve_asked;
-    s.remaining_bytes = reserve_asked > already_taken ? reserve_asked - already_taken : 0;
-    s.floor_bytes = already_taken > reserve_asked ? already_taken : reserve_asked;
+    s.overlap_bytes = already_protected < reserve_asked ? already_protected : reserve_asked;
+    s.remaining_bytes = reserve_asked > already_protected ? reserve_asked - already_protected : 0;
+    s.floor_bytes = already_protected > reserve_asked ? already_protected : reserve_asked;
     return s;
 }
 
 /// The reserve, in the MiB the sizing works in, after the floor the cap already protected.  With nothing protected it
 /// is the reserve as asked, which is every path that does not opt into the cap.
-inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t already_taken) {
+inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t already_protected) {
     const uint64_t asked = reserve_asked_mib > 0 ? (uint64_t) reserve_asked_mib : 0ull;
-    const SharedFloor s = shared_floor_once(already_taken, asked << 20);
+    const SharedFloor s = shared_floor_once(already_protected, asked << 20);
     const uint64_t keep = s.remaining_bytes >> 20;   // a partial MiB is rounded down: the floor is never rounded up
     return keep > (uint64_t) 0x7fffffff ? (int64_t) 0x7fffffff : (int64_t) keep;
 }
@@ -105,7 +105,7 @@ inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t alre
 /// than the pool.  A caller gets both from this function, once per observation, and re-calls it at every re-read.
 struct SharedCacheBudget {
     uint64_t free_bytes = 0;      ///< what a sizing may price against in this observation
-    uint64_t taken_bytes = 0;     ///< what this observation's shared floor withheld from the device's figure
+    uint64_t taken_bytes = 0;     ///< actual shared reserve already applied (not the delta from the raw device figure)
     uint64_t floor_bytes = 0;     ///< max(taken, asked): the pool this observation holds for the system
     int64_t reserve_mib = 0;      ///< what the sizing still has to keep out of `free_bytes` itself
     bool binds = false;           ///< the shared floor is the binding number in this observation
@@ -125,7 +125,9 @@ inline SharedCacheBudget shared_cache_budget(uint64_t device_free, uint64_t host
         return b;
     }
     const uint64_t capped = uma_cap_free_bytes(device_free, host_available, desktop_reserve);
-    const SharedFloor sf = shared_floor_once(device_free - capped, asked << 20);
+    // Only the actual UMA reserve is already protected by the host-available cap. The difference between CUDA free
+    // and `capped` can also include a stale aperture/host-availability gap; it is not reserve credit for the VRAM ask.
+    const SharedFloor sf = shared_floor_once(desktop_reserve, asked << 20);
     b.binds = true;
     b.free_bytes = capped;
     b.taken_bytes = sf.taken_bytes;

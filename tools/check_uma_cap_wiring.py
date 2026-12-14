@@ -102,6 +102,8 @@ check("uma_cap_free_bytes" in gate_block, "the cap does not come from uma_cap_fr
 check("if (reserve > 0 && strata::core::uma_cap_binds(" in gate_block,
       "the cap ignores STRATA_UMA_RESERVE_GIB=0: no reserve is the old sizing, here and in the HIP block")
 check("uma_desktop_reserve_bytes" in gate_block, "the cap does not use the same reserve as the HIP block")
+check("shared_floor_once(reserve," in gate_block,
+      "the cap credits the raw-to-capped CUDA gap instead of the actual UMA reserve already applied to MemAvailable")
 
 # ---- 5. the queries, and the one reading both figures come from ----
 # The cap and every later cache sizing ask the same question of the board, so they read it through one helper

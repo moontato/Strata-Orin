@@ -210,22 +210,30 @@ int main() {
     // 1. the board's case: the cap binds, and the reserve is not kept a second time.
     Result a = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
     check(a.start_rc == 0, "the cap block refused a start it had no reason to refuse");
-    check(a.first.taken == raw - (avail - 8192 * MiB), "the cap took something other than MemAvailable - 8 GiB off the pool");
+    check(a.first.taken == 8192 * MiB, "the confirmed UMA reserve was not recorded as the floor already applied");
     check(a.first.free_b == avail - 8192 * MiB, "the cache was not sized from MemAvailable minus the reserve (6.83 GiB)");
-    check(a.first.reserve_mib == 8192 - (int64_t) (a.first.taken / MiB),
-          "the sizing did not keep exactly the part of its 8,192 MiB the floor had not already kept");
+    check(a.first.reserve_mib == 0,
+          "the sizing did not keep exactly the part of its 8,192 MiB the UMA floor had not already kept");
     check(a.slots_fixed > 0, "the cache opened with no resident expert: the reserve is still being counted twice");
     check(a.slots_fixed >= baseline_slots,
           "with the cap the cache holds fewer slots than the same board held uncapped - the floor is being charged twice");
     check(a.slots_doubled == 0, "this harness no longer reproduces the board's zero-resident-expert case (14.81/14.83/8192)");
     check(a.slots_fixed > a.slots_doubled, "the fix changed nothing this harness can see: the two sizings agree");
 
+    // 1a. The CUDA aperture may overstate the RAM actually available. Only the 8 GiB UMA reserve is already
+    //      protected; the 10 GiB CUDA/host gap is not reserve credit for a 12 GiB VRAM reserve.
+    Result unequal = run_case("1", (uint64_t) -1, 0, 1, 20 * GiB, 10 * GiB, true, true, 12288, blob, nullptr, 0);
+    check(unequal.first.free_b == 2 * GiB && unequal.first.taken == 8 * GiB && unequal.first.reserve_mib == 4096,
+          "an unequal CUDA-free / host-available pair credited the aperture gap as an already-protected reserve");
+    check(unequal.slots_fixed == 0,
+          "20 GiB CUDA free, 10 GiB MemAvailable, 8 GiB UMA and 12 GiB VRAM reserves must leave no cache allocation");
+
     // 2. a cap that armed, then cannot be read: the pair is the raw figure with the reserve in FULL, and the credit an
     //    earlier reading earned is gone.  Advisory continues; strict refuses.  Both name the same pair.
     {
         const Step s[] = { { raw, avail, 1, 1, 0 } };      // this sizing cannot read the host figure
         Result r = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, s, 1);
-        check(r.first.taken == raw - (avail - 8192 * MiB), "the case meant to unbind later did not start with the cap binding");
+        check(r.first.taken == 8192 * MiB, "the case meant to unbind later did not start with the cap binding");
         check(r.n_reread == 1 && r.reread[0].free_b == raw,
               "a sizing with no readable host figure priced something other than the device's raw figure");
         check(r.reread[0].reserve_mib == 8192,
@@ -291,7 +299,7 @@ int main() {
         Result d = run_case("1", (uint64_t) -1, 0, 1, 20 * GiB, 30 * GiB, true, true, 8192, blob, down, 1);
         check(d.first.taken == 0 && d.first.free_b == 20 * GiB && d.first.reserve_mib == 8192,
               "a cap armed but not binding in the first reading changed the figures anyway");
-        check(d.reread[0].free_b == 1 * GiB && d.reread[0].taken == 19 * GiB && d.reread[0].reserve_mib == 0,
+        check(d.reread[0].free_b == 1 * GiB && d.reread[0].taken == 8 * GiB && d.reread[0].reserve_mib == 0,
               "a board that became the binding one after an allocation was not capped at its own new figure");
     }
     // 4. a re-read of the device after an allocation: capped the same way, with its own reserve.
@@ -300,22 +308,22 @@ int main() {
         Result b = run_case("1", (uint64_t) -1, 0, 1, raw, avail, true, true, 8192, blob, after, 1);
         check(b.reread[0].free_b == avail - 8192 * MiB,
               "a re-read of the device priced against the uncapped figure (the cap must be re-applied to it)");
-        check(b.reread[0].taken == 14 * GiB - (avail - 8192 * MiB) && b.reread[0].reserve_mib == 850,
-              "the re-read's reserve was not the part of the ask its own floor had not kept (850 MiB of 8,192)");
+        check(b.reread[0].taken == 8192 * MiB && b.reread[0].reserve_mib == 0,
+              "the re-read did not credit only its actual 8 GiB UMA reserve floor");
     }
     // 5. unequal, the engine's reserve larger: the floor is the larger claim, the rest of the reserve is kept.
     {
         Result c = run_case("1", 2, 0, 1, raw, avail, true, true, 8192, blob, nullptr, 0);
-        check(c.first.taken == raw - (avail - 2048 * MiB), "with STRATA_UMA_RESERVE_GIB=2 the cap took the wrong figure");
-        check(c.first.reserve_mib == 8192 - (int64_t) (c.first.taken / MiB),
-              "a reserve larger than the floor was not reduced to its own remaining part");
+        check(c.first.taken == 2048 * MiB, "with STRATA_UMA_RESERVE_GIB=2 the actual floor was not recorded");
+        check(c.first.reserve_mib == 6144,
+              "a reserve larger than the UMA floor was not reduced to its own remaining part");
         check(c.first.taken + ((uint64_t) c.first.reserve_mib << 20) == 8192 * MiB,
               "the two keep-free figures are not one floor: taken + remaining is not max(taken, asked)");
     }
     // 6. unequal the other way: the OS floor larger, the reserve entirely inside it.
     {
         Result e = run_case("1", 10, 0, 1, raw, avail, true, true, 3000, blob, nullptr, 0);
-        check(e.first.taken == raw - (avail - 10240 * MiB), "with STRATA_UMA_RESERVE_GIB=10 the cap took the wrong figure");
+        check(e.first.taken == 10240 * MiB, "with STRATA_UMA_RESERVE_GIB=10 the actual floor was not recorded");
         check(e.first.free_b == avail - 10240 * MiB, "with a 10 GiB floor the cache was not sized from 4.83 GiB");
         check(e.first.reserve_mib == 0, "a reserve entirely inside the floor was deducted a second time");
     }
@@ -379,13 +387,21 @@ int main() {
         using strata::core::shared_cache_budget;
         using strata::core::shared_cache_budget_unobserved;
         auto b1 = shared_cache_budget(15165 * MiB, 15186 * MiB, 8192 * MiB, 8192);
-        check(b1.binds && b1.free_bytes == 15186 * MiB - 8192 * MiB && b1.taken_bytes > 0 && b1.reserve_mib == 21,
+        check(b1.binds && b1.free_bytes == 15186 * MiB - 8192 * MiB && b1.taken_bytes == 8192 * MiB && b1.reserve_mib == 0,
               "shared_cache_budget did not give the sizing both of its figures in one answer");
         auto b2 = shared_cache_budget(20 * GiB, 30 * GiB, 8192 * MiB, 8192);
         check(!b2.binds && b2.free_bytes == 20 * GiB && b2.taken_bytes == 0 && b2.reserve_mib == 8192,
               "a nonbinding observation kept a discount it took nothing for");
         auto b3 = shared_cache_budget(20 * GiB, 30 * GiB, 0, 8192);
         check(!b3.binds && b3.reserve_mib == 8192, "STRATA_UMA_RESERVE_GIB=0 was not the old sizing");
+        auto unequal = shared_cache_budget(20 * GiB, 10 * GiB, 8 * GiB, 12288);
+        check(unequal.binds && unequal.free_bytes == 2 * GiB && unequal.taken_bytes == 8 * GiB &&
+              unequal.floor_bytes == 12 * GiB && unequal.reserve_mib == 4096,
+              "the CUDA/host gap was incorrectly credited as reserve already applied");
+        check(strata::core::auto_cache_slots((int64_t) unequal.free_bytes,
+                                             (int64_t) unequal.reserve_mib * (int64_t) MiB,
+                                             (int64_t) MiB, 1, 0).slots == 0,
+              "20/10/8/12 GiB leaves a cache slot when the actual shared reserve says it must not");
         auto u = shared_cache_budget_unobserved(15165 * MiB, 8192);
         check(!u.binds && u.free_bytes == 15165 * MiB && u.taken_bytes == 0 && u.floor_bytes == 0 && u.reserve_mib == 8192,
               "the unobserved pair is not the sizing the engine had before this cap existed");
@@ -455,7 +471,7 @@ def main():
                     "accounting it does is unchecked")
     cap = gen[cap_at:gen.find(CAP_END, cap_at) + len("\n        }")]
     for need in ("shared_ram_read(", "shared_cap_armed = true", "shared_floor_taken = sf.taken_bytes",
-                 "shared_cap_armed = false", "return 1"):
+                 "shared_floor_once(reserve,", "shared_cap_armed = false", "return 1"):
         if need not in cap:
             return fail(f"the cap block no longer contains `{need}`: the floor is armed, refused or recorded somewhere "
                         f"this guard cannot see")
@@ -519,7 +535,7 @@ def main():
                     f"kept that much of the same pool: {gen[max(0, m.start() - 70):m.start()].strip()[-70:]}")
     hdr = " ".join(re.sub(r"/+", " ", UMA.read_text(encoding="utf-8")).split())   # comments wrap: match the words
     for need in ("max(taken, asked)", "ONE OBSERVATION, BOTH FIGURES", "shared_cache_budget_unobserved",
-                 "the only pair an unconfirmed floor may produce"):
+                 "not the CUDA host gap", "the only pair an unconfirmed floor may produce"):
         if need not in hdr:
             return fail(f"include/strata/core/uma_cache.hpp no longer states `{need}`: the arithmetic this guard "
                         f"checks would have no stated meaning")

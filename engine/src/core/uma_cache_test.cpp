@@ -1,5 +1,6 @@
 // src/core/uma_cache_test.cpp - the RAM reserve of an integrated GPU's auto expert cache, the cap on the free figure,
 // and what several long sessions cost on a board whose graphics memory is the system RAM (no GPU needed).
+#include "strata/core/auto_cache.hpp"
 #include "strata/core/uma_cache.hpp"
 
 #include <cstdio>
@@ -91,15 +92,23 @@ int main() {
         CHECK(uma_cap_free_bytes(~0ull, ~0ull, 0) == ~0ull);                                         // the largest inputs do not wrap
 
         const SharedCacheBudget paired = shared_cache_budget(20 * GiB, 12 * GiB, 8 * GiB, 8192);
-        CHECK(paired.binds && paired.free_bytes == 4 * GiB && paired.taken_bytes == 16 * GiB);
-        CHECK(paired.floor_bytes == 16 * GiB && paired.reserve_mib == 0);                            // one observation, max(taken, asked)
+        CHECK(paired.binds && paired.free_bytes == 4 * GiB && paired.taken_bytes == 8 * GiB);
+        CHECK(paired.floor_bytes == 8 * GiB && paired.reserve_mib == 0);                             // actual UMA reserve, max(taken, asked)
         const SharedCacheBudget larger_ask = shared_cache_budget(20 * GiB, 12 * GiB, 8 * GiB, 20480);
-        CHECK(larger_ask.floor_bytes == 20 * GiB && larger_ask.reserve_mib == 4096);                 // only the 4 GiB not yet kept
+        CHECK(larger_ask.floor_bytes == 20 * GiB && larger_ask.reserve_mib == 12288);              // only the 8 GiB actual UMA floor overlaps
         const SharedCacheBudget not_binding = shared_cache_budget(3 * GiB, 12 * GiB, 8 * GiB, 8192);
         CHECK(!not_binding.binds && not_binding.free_bytes == 3 * GiB && not_binding.taken_bytes == 0 &&
               not_binding.reserve_mib == 8192);                                                      // full reserve, no cap credit
         const SharedCacheBudget unobserved = shared_cache_budget_unobserved(20 * GiB, 8192);
         CHECK(unobserved.free_bytes == 20 * GiB && unobserved.taken_bytes == 0 && unobserved.reserve_mib == 8192);
+        // The CUDA aperture can report more free bytes than the host has available. The cap applies its 8 GiB
+        // desktop floor to the host figure (10 - 8 = 2 GiB); that 10 GiB driver/host discrepancy is not reserve
+        // already taken. A 12 GiB VRAM reserve therefore still leaves 4 GiB to subtract, and no cache slot fits.
+        const SharedCacheBudget unequal = shared_cache_budget(20 * GiB, 10 * GiB, 8 * GiB, 12288);
+        CHECK(unequal.binds && unequal.free_bytes == 2 * GiB);
+        CHECK(unequal.taken_bytes == 8 * GiB && unequal.floor_bytes == 12 * GiB && unequal.reserve_mib == 4096);
+        CHECK(auto_cache_slots((int64_t) unequal.free_bytes, (int64_t) unequal.reserve_mib * (1 << 20),
+                               1 << 20, 1, 0).slots == 0);
     }
     // WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board (the requirement of two independent 262,144-token
     // sessions).  INT8 KV on q4_lite: 10 of its 40 layers are attention (ModelGeometry::n_qsa_layers = n_layers / qsa_interval),

@@ -10108,7 +10108,7 @@ int main(int argc, char** argv) {
     // What the cap took is recorded here, and every later pricing of the cache - and every re-read of "what this device
     // has free" - reads it back, so the same accounting holds from the first sizing to the last.  With
     // STRATA_UMA_CAP_FREE unset nothing is recorded and both helpers below return exactly what they replace.
-    uint64_t shared_floor_taken = 0;      // what the LATEST shared-RAM observation withheld (0 when none confirmed it)
+    uint64_t shared_floor_taken = 0;      // the latest observation's UMA reserve already applied (0 when none confirmed it)
     bool shared_cap_armed = false;        // STRATA_UMA_CAP_FREE accepted on an integrated device: every sizing re-observes
     bool budget_note_shown = false;       // the fallback line is said once, not at each of the eight sizings
     enum class SharedRead { Ok, NotIntegrated, Failed };
@@ -10303,12 +10303,12 @@ int main(int argc, char** argv) {
                     const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
                     if (reserve > 0 && strata::core::uma_cap_binds((uint64_t) free_b, (uint64_t) ch.available, reserve)) {
                         const uint64_t capped = strata::core::uma_cap_free_bytes((uint64_t) free_b, (uint64_t) ch.available, reserve);
-                        // What this cap takes out of the pool is recorded, and the sizing's own reserve is reduced by the
-                        // part of it that is the same claim: the floor is protected once, the rest of the reserve (and
-                        // every allocation the engine makes after the cache) is still priced.  Without this the Orin's
+                        // The UMA reserve actually applied to MemAvailable is recorded; the raw-CUDA-to-capped delta
+                        // can also include a driver/host aperture gap and is not reserve credit. The sizing's own reserve
+                        // is reduced only by its overlap with that confirmed UMA floor. Without this the Orin's
                         // 6.83 GiB became a negative budget and the cache opened with no resident expert at all.
                         const strata::core::SharedFloor sf =
-                            strata::core::shared_floor_once((uint64_t) free_b - capped, (uint64_t) o.vram_reserve_mib << 20);
+                            strata::core::shared_floor_once(reserve, (uint64_t) o.vram_reserve_mib << 20);
                         shared_floor_taken = sf.taken_bytes;
                         std::fprintf(stderr, "strata generate: expert cache auto: STRATA_UMA_CAP_FREE: this GPU shares the system's "
                                              "memory: %.2f GiB free on the GPU, but the OS has %.2f GiB available and %.2f GiB stay "
@@ -10317,7 +10317,7 @@ int main(int argc, char** argv) {
                                      (double) free_b / 1073741824.0, (double) ch.available / 1073741824.0,
                                      (double) reserve / 1073741824.0, (double) capped / 1073741824.0);
                         std::fprintf(stderr, "strata generate: expert cache auto: the --vram-reserve-mib %d MiB is kept once, not twice: "
-                                             "%.2f GiB of it is the shared floor already taken off the figure above, so the cache sizing "
+                                             "%.2f GiB of it overlaps the UMA reserve already applied to MemAvailable, so the cache sizing "
                                              "keeps %.2f GiB more of it and %.2f GiB of this pool is held for the system in total "
                                              "(the prompt path's buffers, the drafter's bind and the late allocations are priced "
                                              "separately, in full)\n",

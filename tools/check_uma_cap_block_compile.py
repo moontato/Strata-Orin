@@ -7,7 +7,7 @@ is not retyped here: it is sliced out of generate.cpp between its own comment ma
 build would compile.  The stubs answer only what the block asks of the runtime (the integrated attribute, the host-memory
 read, the last-error clearing) and of the admission mode; the arithmetic is the real include/strata/core/uma_cache.hpp.
 
-Ten cases: the variable unset; =0; =1 with an integrated device and the RAM nearly gone; =1 with a partial cap; =1 with
+Eleven cases: the variable unset; =0; =1 with an integrated device and the RAM nearly gone; =1 with a partial cap; =1 with
 STRATA_UMA_RESERVE_GIB=0; =1 on a discrete card; =1 when the host read fails (advisory sizes as the last release did,
 strict refuses the start it cannot honour); =1 where the cap arms but binds nothing; and =1 when the device answers that
 it is not integrated.  Nothing is allocated, no service is touched, nothing is downloaded.
@@ -69,8 +69,8 @@ static bool g_armed = false;          // the sizings after this one must re-obse
 static uint64_t g_taken = 0;          // what the floor withheld, in the block's own reading
 static int64_t g_reserve_mib = 0;     // and the reserve that goes with that same reading
 
-static void run_block(uint64_t free_b, int strict) {
-    Opts o { vram_reserve_fix };
+static void run_block(uint64_t free_b, int strict, int vram_reserve_mib) {
+    Opts o { vram_reserve_mib };
     strata::core::admission::Mode adm = strict ? strata::core::admission::Mode::Strict
                                                : strata::core::admission::Mode::Advisory;
     g_device_free = free_b;
@@ -91,14 +91,14 @@ static void run_block(uint64_t free_b, int strict) {
 }
 
 static void run_case(const char* env, int integrated, uint64_t available, bool host_ok, uint64_t reserve_env,
-                     int strict, uint64_t free_in) {
+                     int strict, uint64_t free_in, int vram_reserve_mib = 8192) {
     if (env) setenv("STRATA_UMA_CAP_FREE", env, 1); else unsetenv("STRATA_UMA_CAP_FREE");
     if (reserve_env != (uint64_t) -1) {
         char b[32]; std::snprintf(b, sizeof b, "%llu", (unsigned long long) reserve_env);
         setenv("STRATA_UMA_RESERVE_GIB", b, 1);
     } else unsetenv("STRATA_UMA_RESERVE_GIB");
     g_integrated = integrated; g_available = available; g_host_read_ok = host_ok; g_errors_cleared = 0; g_device_reads = 0;
-    run_block(free_in, strict);
+    run_block(free_in, strict, vram_reserve_mib);
 }
 
 int main() {
@@ -119,13 +119,17 @@ int main() {
     run_case("1", 1, avail_low, true, (uint64_t) -1, 0, free_in);
     check(g_rc == 0 && g_armed && g_free_after == 0 && g_device_reads == 1,
           "an integrated device with 5.4 GiB left and the 8 GiB reserve was not capped to 0 by one paired sizing read");
-    check(g_taken == free_in && g_reserve_mib == 0,
+    check(g_taken == 8 * GiB && g_reserve_mib == 0,
           "with the whole figure capped the sizing still kept a reserve out of nothing");
 
     run_case("1", 1, 12 * GiB, true, (uint64_t) -1, 0, free_in);
-    check(g_free_after == 4 * GiB && g_taken == 16 * GiB && g_reserve_mib == 0,
-          "12 GiB available with an 8 GiB reserve should size the cache from 4 GiB; the cap withheld the other 16 GiB, "
-          "of which 8 GiB overlaps the reserve");
+    check(g_free_after == 4 * GiB && g_taken == 8 * GiB && g_reserve_mib == 0,
+          "12 GiB available with an 8 GiB reserve should size the cache from 4 GiB and credit only the actual UMA reserve");
+
+    run_case("1", 1, 10 * GiB, true, (uint64_t) -1, 0, free_in, 12288);
+    check(g_free_after == 2 * GiB && g_taken == 8 * GiB && g_reserve_mib == 4096 &&
+          g_free_after <= (uint64_t) g_reserve_mib * MiB,
+          "20 GiB CUDA free, 10 GiB available, 8 GiB UMA and 12 GiB VRAM reserves must leave no cache room");
 
     run_case("1", 1, 12 * GiB, true, 0, 0, free_in);
     check(g_free_after == 20 * GiB && g_taken == 0 && g_reserve_mib == 8192,
@@ -211,8 +215,7 @@ def main():
         td = Path(td)
         (td / "strata" / "core").mkdir(parents=True)
         shutil.copy2(HDR, td / "strata" / "core" / "uma_cache.hpp")
-        runner = (_RUNNER.replace("@STRICT@", strict).replace("@DECL@", decl).replace("@BLOCK@", block)
-                  .replace("vram_reserve_fix", "8192"))
+        runner = _RUNNER.replace("@STRICT@", strict).replace("@DECL@", decl).replace("@BLOCK@", block)
         (td / "runner.cpp").write_text(runner, encoding="utf-8")
         r = subprocess.run([cc, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Wpedantic", f"-I{td}",
                             str(td / "runner.cpp"), "-o", str(td / "runner")], capture_output=True, text=True)

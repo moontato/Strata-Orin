@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """check_uma_reserve_single_count.py's own teeth: the arithmetic and the one-observation pair must be guarded.
 
-Twenty mutations of copies of the three files the guard reads.  They cover the header's max/overlap/rounding rules,
-the unobserved and nonbinding budgets, the armed cap, integrated-device detection, strict refusal, first-sizing raw
-fallback, both reserve/floor re-reads, the sizing's reserve, and the unchanged HIP path.  Each mutation has to make the
-positive guard fail; the repository is not touched.  Exit 0 when all twenty are caught.
+Twenty-two mutations of copies of the three files the guard reads. They cover the header's max/overlap/rounding rules,
+the unequal CUDA/host aperture gap, the unobserved and nonbinding budgets, the armed cap, integrated-device detection,
+strict refusal, first-sizing raw fallback, both reserve/floor re-reads, the sizing's reserve, and the unchanged HIP path.
+Each mutation has to make the positive guard fail; the repository is not touched. Exit 0 when all twenty-two are caught.
 """
 import shutil
 import subprocess
@@ -21,13 +21,13 @@ HDR = "include/strata/core/uma_cache.hpp"
 
 MUTATIONS = [
     ("the sizing's whole reserve counted as overlap-free on top of the floor", HDR,
-     "s.overlap_bytes = already_taken < reserve_asked ? already_taken : reserve_asked;", "s.overlap_bytes = 0;"),
+     "s.overlap_bytes = already_protected < reserve_asked ? already_protected : reserve_asked;", "s.overlap_bytes = 0;"),
     ("the reserve kept in full even where the floor already keeps it", HDR,
-     "s.remaining_bytes = reserve_asked > already_taken ? reserve_asked - already_taken : 0;",
+     "s.remaining_bytes = reserve_asked > already_protected ? reserve_asked - already_protected : 0;",
      "s.remaining_bytes = reserve_asked;"),
     ("the two keep-free figures summed instead of maxed", HDR,
-     "s.floor_bytes = already_taken > reserve_asked ? already_taken : reserve_asked;",
-     "s.floor_bytes = already_taken + reserve_asked;"),
+     "s.floor_bytes = already_protected > reserve_asked ? already_protected : reserve_asked;",
+     "s.floor_bytes = already_protected + reserve_asked;"),
     ("a partial MiB of overlap rounded up, charging the pool again", HDR,
      "const uint64_t keep = s.remaining_bytes >> 20;",
      "const uint64_t keep = (s.remaining_bytes + (1ull << 20) - 1) >> 20;"),
@@ -39,6 +39,12 @@ MUTATIONS = [
      "b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 1);\n        return b;"),
     ("uma_cap_free_bytes taking the larger figure instead of the smaller", HDR,
      "return gpu_free < room ? gpu_free : room;", "return gpu_free > room ? gpu_free : room;"),
+    ("the CUDA/host aperture gap is mistaken for reserve already applied", HDR,
+     "const SharedFloor sf = shared_floor_once(desktop_reserve, asked << 20);",
+     "const SharedFloor sf = shared_floor_once(device_free - capped, asked << 20);"),
+    ("the initial cap block credits the raw-to-cap gap as reserve overlap", GEN,
+     "strata::core::shared_floor_once(reserve, (uint64_t) o.vram_reserve_mib << 20);",
+     "strata::core::shared_floor_once((uint64_t) free_b - capped, (uint64_t) o.vram_reserve_mib << 20);"),
     ("the cap lowers the figure but records nothing", GEN,
      "shared_floor_taken = sf.taken_bytes;", "shared_floor_taken = 0;"),
     ("the cap's paired raw fallback is not marked as the figure it owns", GEN,

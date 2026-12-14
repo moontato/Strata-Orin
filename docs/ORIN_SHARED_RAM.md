@@ -82,10 +82,16 @@ it took the cache to nothing:
 | uncapped baseline | 14.17 GiB read free, 8,192 MiB reserve, 256 MiB late allowance -> **3,045 resident expert slots**, 75.8% GPU routing / 12.9% CPU, **33.0 tok/s** aggregate, 7.19 GiB `MemAvailable` after startup |
 | `STRATA_UMA_CAP_FREE=1`, before this fix | 14.81 GiB raw CUDA free, 14.83 GiB `MemAvailable`, the cap's 8 GiB -> 6.83 GiB, then 8,192 MiB deducted from that -> **0 resident experts**, 48.3% CPU routing, **25.2 tok/s**, 13.21 GiB `MemAvailable` after startup |
 
-The rule is now the larger claim, not the sum (`shared_floor_once`, `include/strata/core/uma_cache.hpp`): the floor is
-`max(already taken, asked)`, and the sizing keeps only the part of its own reserve the cap did not already keep. The
-part of the reserve that overlaps is named in the log, so a reader can see 8,192 MiB of `--vram-reserve-mib` become
-"7.98 GiB already held, 0.02 GiB more kept, 8.00 GiB of this pool held for the system in total".
+The reserve is one claim, not a sum (`shared_floor_once`, `include/strata/core/uma_cache.hpp`): the cap applies the
+UMA reserve to `MemAvailable`, and sizing keeps only the part of `--vram-reserve-mib` that exceeds that actual reserve.
+The CUDA-to-capped-free difference is not used as reserve credit: it can also include RAM already consumed or an
+aperture/host-availability mismatch. In the figures above, all 8,192 MiB of the sizing reserve overlaps the confirmed
+8 GiB UMA floor, so no additional reserve is deducted from the 6.83 GiB cache budget.
+
+This distinction matters when the CUDA free figure is much larger than host availability. For example, 20 GiB CUDA
+free, 10 GiB `MemAvailable`, an 8 GiB UMA reserve, and a 12 GiB `--vram-reserve-mib` produce 2 GiB after the UMA
+floor, but still leave 4 GiB of the VRAM reserve to subtract: zero bytes for the expert cache. This is an arithmetic
+regression case, not a new Orin measurement.
 
 That is everything the engine really allocates after the cache and is still deducted in full at every sizing: the
 prompt path's own buffers (`prefill_mib`), the drafter's bind (`mtp_bind`), `--pipeline-windows` (`pipe_first`) and
@@ -104,13 +110,13 @@ Neither changes without its own measurement.
 **How it was checked (host, no GPU, no CUDA toolkit).** `tools/check_uma_reserve_single_count.py` slices the shared-floor
 declarations, the cap block and the sizing's reserve line out of `generate.cpp` at their own markers, compiles them
 against the runtime's own declarations, and runs them against the figures in the table: the capped budget must be
-`MemAvailable - 8 GiB`, the sizing's own keep-free figure must be exactly the un-overlapped part, the slot count
+`MemAvailable - 8 GiB`, the sizing's own keep-free figure must be exactly the part above the actual UMA floor, the slot count
 derived from the board's baseline (3,045 slots from 14.17 GiB - 8,192 MiB - 256 MiB) must be *matched or beaten* with
 the cap on (it comes out at 3,374), the same sizing with the reserve deducted in full must reproduce the board's zero
 (a check on the harness, so the guard is measuring the reported failure and not its own arithmetic), a re-read must be
 capped, unequal reserves must protect `max` and nothing else, and every case with the cap off - unset, `=0`, a discrete
 card, an unread `MemAvailable`, a board where the GPU's own figure is already the smaller - must be the old sizing.
-`tools/check_uma_reserve_single_count_negative.py` mutates a copy twenty ways, including the `max` rule and MiB
+`tools/check_uma_reserve_single_count_negative.py` mutates a copy twenty-two ways, including the `max` rule and MiB
 rounding, a reserve charged twice, a failed observation retaining earlier floor credit, the first sizing keeping the
 cap block's stale figure after its own read fails, strict mode pricing an unread figure, a re-read escaping the cap,
 and the one-observation rule leaking into the HIP-only block. Each mutation must be named. A guard that skips when the code it checks is gone is
