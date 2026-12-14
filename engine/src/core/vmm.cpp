@@ -1,4 +1,5 @@
 #include "strata/core/vmm.hpp"
+#include <limits>
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda.h>
@@ -88,24 +89,33 @@ void vmm_chunk_free(VmmChunk h) {
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
-    release();
+    if (!release()) return false;
     const Api& a = api();
-    if (!a.ok || bytes == 0) return false;
+    if (!a.ok || bytes == 0 || bytes > std::numeric_limits<uint64_t>::max() - (a.gran - 1)) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
+    if (n > std::numeric_limits<size_t>::max() / a.gran) return false;
+    // Allocate bookkeeping first: a host allocation exception must not leak VA.
+    std::vector<VmmChunk> handles((size_t) n, 0);
     CUdeviceptr p = 0;
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
     base_ = (unsigned long long) p;
-    h_.assign((size_t) n, 0);
+    h_.swap(handles);
     return true;
 }
 
-void VmmRange::release() {
-    if (base_ == 0) return;
+bool VmmRange::release() {
+    if (base_ == 0) return true;
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    bool unmapped = true;
+    for (int64_t i = 0; i < chunks(); ++i) if (mapped(i)) {
+        const VmmChunk h = unmap(i);
+        if (h) vmm_chunk_free(h); else unmapped = false;
+    }
+    if (!unmapped || a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran)) != CUDA_SUCCESS) return false;
     base_ = 0;
     h_.clear();
+    poisoned_ = false;
+    return true;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -136,7 +146,10 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
     if (set_access(lo, hi)) return true;
-    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
+    for (int64_t c = lo; c < hi; ++c) {
+        const VmmChunk h = unmap(c);
+        if (h) vmm_chunk_free(h); else poisoned_ = true;
+    }
     return false;
 }
 
@@ -229,24 +242,32 @@ void vmm_chunk_free(VmmChunk h) {
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
-    release();
+    if (!release()) return false;
     const Api& a = api();
-    if (!a.ok || bytes == 0) return false;
+    if (!a.ok || bytes == 0 || bytes > std::numeric_limits<uint64_t>::max() - (a.gran - 1)) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
+    if (n > std::numeric_limits<size_t>::max() / a.gran) return false;
+    std::vector<VmmChunk> handles((size_t) n, 0);
     void* p = nullptr;
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
-    h_.assign((size_t) n, 0);
+    h_.swap(handles);
     return true;
 }
 
-void VmmRange::release() {
-    if (base_ == 0) return;
+bool VmmRange::release() {
+    if (base_ == 0) return true;
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    bool unmapped = true;
+    for (int64_t i = 0; i < chunks(); ++i) if (mapped(i)) {
+        const VmmChunk h = unmap(i);
+        if (h) vmm_chunk_free(h); else unmapped = false;
+    }
+    if (!unmapped || hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran)) != hipSuccess) return false;
     base_ = 0;
     h_.clear();
+    poisoned_ = false;
+    return true;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -283,7 +304,10 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
     if (set_access(lo, hi)) return true;
-    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
+    for (int64_t c = lo; c < hi; ++c) {
+        const VmmChunk h = unmap(c);
+        if (h) vmm_chunk_free(h); else poisoned_ = true;
+    }
     return false;
 }
 
@@ -305,7 +329,7 @@ uint64_t vmm_granularity() { return 0; }
 VmmChunk vmm_chunk_new() { return 0; }
 void vmm_chunk_free(VmmChunk) {}
 bool VmmRange::reserve(uint64_t) { return false; }
-void VmmRange::release() {}
+bool VmmRange::release() { return true; }
 int64_t VmmRange::mapped_count() const { return 0; }
 bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }

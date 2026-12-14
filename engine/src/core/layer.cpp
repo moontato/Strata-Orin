@@ -700,6 +700,8 @@ std::vector<KvHostAllocation>& kv_host_owners() {
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
+// Sole owner of the reservation and of every mapped physical handle in it.
+// QsaState stores only an index and borrowed addresses, never this owner.
 struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
@@ -933,6 +935,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
+    std::unique_ptr<ElasticPool> pending_pool;
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         // bytes per page slot of each array, in the order they are assigned below - and the same table a start is
@@ -940,7 +943,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // the estimate an admission decision makes cannot drift apart.
         const strata::core::KvArrayBytes ka = strata::core::kv_elastic_arrays(s, qsa_kv_format(st));
         std::vector<uint64_t> per(ka.per, ka.per + ka.n);
-        auto pool = std::make_unique<ElasticPool>();
+        pending_pool = std::make_unique<ElasticPool>();
+        auto& pool = pending_pool;
         const uint64_t G = strata::core::vmm_granularity();
         uint64_t at = 0;
         for (const uint64_t b : per) {
@@ -964,8 +968,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.k_scale = (uint16_t*) (b + o[2]);
             st.v_scale = (uint16_t*) (b + o[3]);
         } else { st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]); }
-        st.kv_elastic = (int32_t) g_pools.size();
-        g_pools.push_back(std::move(pool));
+        // Keep the owner local until this state succeeds; a later init failure
+        // then releases its mapped chunks and virtual reservation.
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -1095,7 +1099,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // Publish only after checked initialization steps, so failed init cannot
     // replace the previous device registration. MTP borrows the main table.
     st.owns_rope = (share_rope == nullptr);
+    // Reserve bookkeeping before publishing RoPE; moving the pool below then
+    // cannot allocate after the registration has changed.
+    if (pending_pool) g_pools.reserve(g_pools.size() + 1);
     if (publish_rope && !qsa_rope_publish_registration(g, st)) return 0;
+    if (pending_pool) {
+        st.kv_elastic = (int32_t) g_pools.size();
+        g_pools.push_back(std::move(pending_pool));
+    }
     return c.used;
 }
 
