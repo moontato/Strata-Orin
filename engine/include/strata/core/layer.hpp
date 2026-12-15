@@ -213,6 +213,7 @@ struct QsaState {
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
     bool kv_int8 = false;
+    bool kv_shared_q8 = false;  ///< borrowed startup-only payload; never cleared by a session
     int8_t* k_q = nullptr;
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
@@ -335,6 +336,10 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0, bool publish_rope = true);
+// Internal session carve: payload points at this layer's four native-smoke arrays.
+uint64_t qsa_shared_q8_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope);
+uint64_t qsa_shared_q8_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                                  const QsaState* share_rope, void* payload);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

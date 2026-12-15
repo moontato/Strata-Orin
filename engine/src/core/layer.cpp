@@ -897,11 +897,16 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+static uint64_t qsa_state_bytes_impl(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool shared) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    KvPlan p;
+    if (shared) {
+        p.pages = (max_cells + s.page_size - 1) / s.page_size;
+        p.slots = 524288 / s.page_size;
+        p.pooled_rows = max_cells / s.idx_block + 2;
+    } else p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+    if (!shared && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -916,30 +921,51 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     return align_up16(n) + 256;
 }
 
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells, bool publish_rope) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+    return qsa_state_bytes_impl(g, max_cells, with_rope, ring_cells, false);
+}
+uint64_t qsa_shared_q8_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope) {
+    return qsa_state_bytes_impl(g, max_cells, with_rope, 0, true);
+}
+
+static uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells, bool publish_rope, void* shared_payload) {
     std::lock_guard<std::recursive_mutex> init_lock(qsa_init_mutex());
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    KvPlan p;
+    if (shared_payload) {
+        p.pages = (max_cells + s.page_size - 1) / s.page_size;
+        p.slots = 524288 / s.page_size;
+        p.pooled_rows = max_cells / s.idx_block + 2;
+    } else p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
-    st.kv_int8 = g_kv_int8 && !g_kv_q4;
-    st.kv_q4 = g_kv_q4;
+    st.kv_shared_q8 = shared_payload != nullptr;
+    st.kv_int8 = shared_payload || (g_kv_int8 && !g_kv_q4);
+    st.kv_q4 = !shared_payload && g_kv_q4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
     // mtp.cpp). A streamed one keeps its host copy in the same three runs (kv_stream.cu, kKvHybrid).
-    if (g_kv_hybrid && ring_cells <= 0) {
+    if (!shared_payload && g_kv_hybrid && ring_cells <= 0) {
         st.kv_hybrid = true;
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+    st.kv_rot = !shared_payload && (st.kv_q4 || (st.kv_int8 && g_kv_int8_rot));   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
     std::unique_ptr<ElasticPool> pending_pool;
-    if (g_kv_elastic && p.mode == 0) {
+    if (shared_payload) {
+        auto* b = static_cast<uint8_t*>(shared_payload);
+        const uint64_t codes = rows * s.head_dim;
+        const uint64_t scales = codes / strata::kernels::KV_Q8_GROUP * sizeof(uint16_t);
+        st.k_q = reinterpret_cast<int8_t*>(b);
+        st.v_q = reinterpret_cast<int8_t*>(b + codes);
+        st.k_scale = reinterpret_cast<uint16_t*>(b + 2 * codes);
+        st.v_scale = reinterpret_cast<uint16_t*>(b + 2 * codes + scales);
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         // bytes per page slot of each array, in the order they are assigned below - and the same table a start is
         // priced with before anything is allocated (include/strata/core/kv_backing.hpp), so the layout built here and
@@ -1081,21 +1107,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
-        if (cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+        cudaError_t e = cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            if (shared_payload) cleanup_failstop("shared Q8 rope upload", (uintptr_t) base, (long long) e);
+            return 0;
+        }
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
-        std::vector<int32_t> tab((size_t) pages);
-        for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+        std::vector<int32_t> tab((size_t) pages, -1);
+        if (!shared_payload) for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
+        const cudaError_t e = cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            if (shared_payload) cleanup_failstop("shared Q8 map upload", (uintptr_t) base, (long long) e);
+            return 0;
+        }
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        if (shared_payload) cleanup_failstop("shared Q8 initialization fence", (uintptr_t) base, -1);
+        return 0;
+    }
     // Publish only after checked initialization steps, so failed init cannot
     // replace the previous device registration. MTP borrows the main table.
     st.owns_rope = (share_rope == nullptr);
@@ -1115,6 +1152,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         g_pools.push_back(std::move(pending_pool));
     }
     return c.used;
+}
+
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells, bool publish_rope) {
+    return qsa_state_init(g, max_cells, base, st, share_rope, ring_cells, publish_rope, nullptr);
+}
+uint64_t qsa_shared_q8_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                                  const QsaState* share_rope, void* payload) {
+    return qsa_state_init(g, max_cells, base, st, share_rope, 0, false, payload);
 }
 
 std::recursive_mutex& qsa_init_mutex() {
@@ -1154,7 +1200,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
-    if (st.kv_hybrid) {
+    if (st.kv_shared_q8) {
+        // The pages can belong to other sessions; only private indexer state is reset.
+    } else if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
