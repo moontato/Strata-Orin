@@ -244,7 +244,8 @@ bool orin_q4_lite(const ModelGeometry& g) {
         SAME(ssm_conv_channels) && SAME(ssm_value_dim) && SAME(n_head) && SAME(n_head_kv) &&
         SAME(head_dim) && SAME(n_rot) && SAME(idx_q_heads) && SAME(idx_key_dim) && SAME(idx_block) &&
         SAME(idx_top_k) && SAME(hc) && SAME(hc_lr) && SAME(n_expert) && SAME(n_expert_used) &&
-        SAME(n_ff) && SAME(n_ff_shexp) && SAME(family) && SAME(n_mtp_layers);
+        SAME(n_ff) && SAME(n_ff_shexp) && SAME(family) &&
+        (g.n_mtp_layers == 0 || g.n_mtp_layers == expected.n_mtp_layers);
 #undef SAME
 }
 bool orin_shared_compatible(const ModelGeometry& g, int64_t max_cells, int64_t k) {

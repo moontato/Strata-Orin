@@ -7,6 +7,14 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent
 src = (root / 'engine/src/core/session.cpp').read_text()
+generate = (root / 'engine/src/program/generate.cpp').read_text()
+# The sizing refusal must name the failure before the admission ledger can render.
+start = generate.index('if (!arena_each || !payload) {')
+end = generate.index('add("four private session arenas"', start)
+refusal = generate[start:end]
+assert 'unsupported shared Q8 geometry or sizing' in refusal
+assert 'no admission ledger was evaluated' in refusal
+assert refusal.index('std::fprintf(stderr') < refusal.index('return false;')
 
 def segment(a, b):
     start = src.index(a)
@@ -24,7 +32,14 @@ head = r'''
 #include <limits>
 #include <mutex>
 #include <vector>
-namespace strata::kernels { constexpr int NG_HIST=3, NG_HC_DIM=64; }
+namespace strata::kernels {
+constexpr int NG_HIST=3, NG_HC_DIM=64;
+#ifdef STRATA_WITH_LOOP
+int extra_qsa=0, extra_gdn=0;
+int loop_extra_qsa_slots(int64_t,int64_t,int64_t) { return extra_qsa; }
+int loop_extra_gdn_slots(int64_t,int64_t,int64_t) { return extra_gdn; }
+#endif
+}
 namespace strata::core {
 struct QsaState { void* arena=nullptr; void* payload=nullptr; };
 struct QsaInitMark { size_t staging, streaming, pools; };
@@ -122,14 +137,26 @@ int main() {
   ModelGeometry lite; lite.n_embd=2048; lite.n_layers=40; lite.n_head=16;
   lite.ssm_v_heads=32; lite.ssm_conv_channels=8192; lite.ssm_value_dim=4096;
   lite.hc_lr=256; lite.n_expert=256; lite.n_expert_used=8; lite.n_ff=512;
-  lite.n_ff_shexp=512; lite.n_mtp_layers=1;
+  lite.n_ff_shexp=512; lite.n_mtp_layers=0; // prepared trunk has no in-file MTP tail
   assert(orin_shared_q8_payload_bytes(lite)==5536481280ull);
+  auto tail=lite; tail.n_mtp_layers=1;
+  assert(orin_shared_q8_payload_bytes(tail)==5536481280ull);
+  auto bad_shape=lite; bad_shape.n_head_kv++;
+  assert(!orin_shared_q8_payload_bytes(bad_shape));
+  assert(!session_shared_q8_bytes(bad_shape,100,8));
+  auto bad_tail=lite; bad_tail.n_mtp_layers=2;
+  assert(!orin_shared_q8_payload_bytes(bad_tail));
   assert(!orin_shared_q8_payload_bytes(g));
   assert(!session_shared_q8_bytes(lite,0,8));
   assert(!session_shared_q8_bytes(lite,262145,8));
   assert(!session_shared_q8_bytes(lite,100,0));
   auto size=session_shared_q8_bytes(lite,100,8);
   assert(size>0);
+#ifdef STRATA_WITH_LOOP
+  strata::kernels::extra_qsa=1; assert(!session_shared_q8_bytes(lite,100,8));
+  strata::kernels::extra_qsa=0; strata::kernels::extra_gdn=1;
+  assert(!session_shared_q8_bytes(lite,100,8)); strata::kernels::extra_gdn=0;
+#endif
   void* private_base=nullptr; assert(posix_memalign(&private_base,256,size)==0);
   // Simulated non-dereferenced device range, separated from the host arena.
   OrinSharedQ8Backing backing{reinterpret_cast<void*>(uintptr_t(0x1000000000ull)),5536481280ull};
@@ -172,7 +199,8 @@ int main() {
 with tempfile.TemporaryDirectory() as td:
     cpp = Path(td) / 'carve.cpp'; exe = Path(td) / 'carve'
     cpp.write_text(head + state_math + carve + tail)
-    subprocess.run([os.environ.get('CXX','g++'), '-std=c++17', '-Wall', '-Wextra',
-                    '-I'+str(root/'engine/include'), str(cpp), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    for flags in ([], ['-DSTRATA_WITH_LOOP']):
+        subprocess.run([os.environ.get('CXX','g++'), '-std=c++17', '-Wall', '-Wextra', *flags,
+                        '-I'+str(root/'engine/include'), str(cpp), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
 print('actual session carve source passed host stand-in tests; no device allocation or graph tested')

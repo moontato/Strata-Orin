@@ -8618,7 +8618,15 @@ int main(int argc, char** argv) {
         if (o.orin_four_slot_probe) {
             arena_each = strata::core::session_shared_q8_bytes(g, o.max_context, K);
             const auto payload = strata::core::orin_shared_q8_payload_bytes(g);
-            if (!arena_each || !payload) return false;
+            if (!arena_each || !payload) {
+                std::fprintf(stderr, "strata: four-slot probe: unsupported shared Q8 geometry or sizing "
+                                     "(private=%llu, payload=%llu, trunk layers=%lld, MTP tail=%lld, "
+                                     "context=%lld, experts used=%lld); no admission ledger was evaluated\n",
+                             (unsigned long long) arena_each, (unsigned long long) payload,
+                             (long long) g.n_layers, (long long) g.n_mtp_layers,
+                             (long long) o.max_context, (long long) K);
+                return false;
+            }
             add("four private session arenas", sat_mul(arena_each, 4), 0, 0, false);
             add("one preallocated resident INT8 payload", payload, 0, 0, false);
         } else
