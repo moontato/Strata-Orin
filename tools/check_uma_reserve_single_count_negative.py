@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """check_uma_reserve_single_count.py's own teeth: the arithmetic and the one-observation pair must be guarded.
 
-Twenty-two mutations of copies of the three files the guard reads. They cover the header's max/overlap/rounding rules,
+Twenty-six mutations of copies of the three files the guard reads. They cover the header's max/overlap/rounding rules,
 the unequal CUDA/host aperture gap, the unobserved and nonbinding budgets, the armed cap, integrated-device detection,
-strict refusal, first-sizing raw fallback, both reserve/floor re-reads, the sizing's reserve, and the unchanged HIP path.
-Each mutation has to make the positive guard fail; the repository is not touched. Exit 0 when all twenty-two are caught.
+strict refusal, first-sizing raw fallback, both reserve/floor re-reads, the sizing's reserve, the unchanged HIP path,
+and the Orin probe's three single-count keep-free figures. Each mutation has to make the positive guard fail; the
+repository is not touched. Exit 0 when all twenty-six are caught.
 """
 import shutil
 import subprocess
@@ -90,6 +91,22 @@ MUTATIONS = [
     ("the CUDA one-observation rule leaks into the HIP-only block", GEN,
      "free_b = (size_t) room;\n                }\n            } else {\n                (void) cudaGetLastError();\n            }\n        }\n#endif\n#if defined(__linux__) && !defined(STRATA_USE_HIP)",
      "free_b = (size_t) room; // cache_budget\n                }\n            } else {\n                (void) cudaGetLastError();\n            }\n        }\n#endif\n#if defined(__linux__) && !defined(STRATA_USE_HIP)"),
+    ("the Orin probe's ask_admission no longer raises facts.reserve to the full VRAM reserve", GEN,
+     "facts.reserve = std::max(facts.reserve, (uint64_t) o.vram_reserve_mib << 20);\n", ""),
+    ("the four-slot probe's memory lambda prices f.reserve alone, dropping the probe floor", GEN,
+     "            const uint64_t reserve = std::max(floor, f.reserve);\n"
+     "            if (sample || extra || !f.ok || !f.unified || !two::has_room(f.ram_available, f.device_free, reserve, extra))",
+     "            const uint64_t reserve = f.reserve;\n"
+     "            if (sample || extra || !f.ok || !f.unified || !two::has_room(f.ram_available, f.device_free, reserve, extra))"),
+    ("the two-owner probe's memory lambda counts the reserve twice (floor plus f.reserve)", GEN,
+     "            const uint64_t reserve = std::max(floor, f.reserve);\n"
+     "            std::fprintf(stderr, \"strata: two-owner memory %s:",
+     "            const uint64_t reserve = floor + f.reserve;\n"
+     "            std::fprintf(stderr, \"strata: two-owner memory %s:"),
+    ("the four-slot probe loses its keep-free floor line", GEN,
+     "        const uint64_t floor = (uint64_t) o.vram_reserve_mib << 20;\n"
+     "        auto memory = [&](const char* point, uint64_t extra, Facts* sample = nullptr) {",
+     "        auto memory = [&](const char* point, uint64_t extra, Facts* sample = nullptr) {"),
 ]
 
 

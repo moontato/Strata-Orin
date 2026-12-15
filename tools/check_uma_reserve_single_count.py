@@ -411,7 +411,7 @@ int main() {
     std::printf("check_uma_reserve_single_count: cases on the board's own figures (14.81 GiB free, 14.83 GiB "
                 "available, 8,192 MiB kept, 3,045 resident slots uncapped): the floor is one claim, both figures come "
                 "from one observation, a failed first re-read uses raw free with the full reserve, and strict mode "
-                "refuses a required reading it cannot make\n");
+                "refuses a required reading it cannot make@PROBE_NOTE@\n");
     return 0;
 }
 """
@@ -523,16 +523,76 @@ def main():
                         f"upstream wrote it, so a budget sizing hiding there would go unnoticed")
     shrink_at = gen.find("(int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b")
     nolend_at = gen.find(MEASUREMENTS[1][0])
+
+    # The Orin probe enumerates the reserve three more times, all single counts: one figure kept free for the
+    # probe's own admission, never a cache sizing that kept it and then keeps it again.  Each allowance proves
+    # its shape instead of skipping it, so a probe that drifts to a second keep-free figure fails with a named
+    # reason.  The guard also runs against trees older than the probe: with no probe accessor in the file the
+    # allowances are skipped and the pass line says so.
+    probe_spans = []
+    probe_name = ""
+    # The probe has been spelled two ways in this chain: `o.orin_two_owner_probe` (the field, from `f7543b8b8` to
+    # `ea836511d`) and `o.orin_probe()` (the accessor both probes share, from `d4f1dedef` on).  Both are the same
+    # keep-free rule, so the guard recognises either and refuses a tree that holds neither only when the probe is
+    # genuinely absent.
+    probe_here = "o.orin_probe()" in gen or "o.orin_two_owner_probe" in gen
+    if probe_here:
+        m_raise = re.search(r"if \(o\.orin_(?:probe\(\)|two_owner_probe)\)\s*\{\s*"
+                            r"facts\.reserve = std::max\(facts\.reserve, \(uint64_t\) o\.vram_reserve_mib << 20\);", gen)
+        if not m_raise:
+            return fail("the Orin probe's ask_admission branch no longer raises facts.reserve with "
+                        "`std::max(facts.reserve, (uint64_t) o.vram_reserve_mib << 20)`: the probe stopped keeping "
+                        "the full reserve free in its admission reading, and this guard cannot tell that apart from "
+                        "a keep-free figure made twice")
+        probe_spans.append(m_raise.span())
+        floors = list(re.finditer(r"const uint64_t floor = \(uint64_t\) o\.vram_reserve_mib << 20;", gen))
+        # One keep-free figure per probe gate, counted from the gates themselves rather than from a hardcoded
+        # branch list: the two-owner probe came first, the four-slot probe is newer, and the guard has to read
+        # honestly on a tree that holds only one of them (for example the hardware-qualified `5f56aff8`).
+        gates = list(re.finditer(r"auto memory = \[&\]\(const char\* point, uint64_t extra, Facts\* sample = nullptr\)", gen))
+        if len(floors) != len(gates) or not gates:
+            return fail(f"the probe branches hold {len(floors)} `const uint64_t floor = (uint64_t) o.vram_reserve_mib "
+                        f"<< 20;` lines for {len(gates)} probe `memory` gate(s): a probe branch lost the figure it "
+                        f"keeps free, or a gate appeared without one")
+        for fm in floors:
+            room_at = gen.find("two::has_room(f.ram_available, f.device_free, reserve, extra", fm.end())
+            if room_at < 0:
+                return fail(f"line {gen[:fm.start()].count(chr(10)) + 1}: the probe's `floor` is no longer the figure "
+                            f"handed to two::has_room(f.ram_available, f.device_free, reserve, extra): the probe's "
+                            f"one keep-free figure stopped being what admission prices")
+            if "std::max(floor, f.reserve)" not in gen[fm.end():room_at]:
+                return fail(f"line {gen[:fm.start()].count(chr(10)) + 1}: a probe memory lambda no longer takes "
+                            f"`std::max(floor, f.reserve)` as the figure handed to two::has_room: the reserve kept "
+                            f"free must be the larger of the probe floor and the fresh reading, never a second "
+                            f"figure beside it")
+            probe_spans.append(fm.span())
+        probe_name = (f"Orin probe (ask_admission raise, {len(floors)} probe floor"
+                      f"{'s' if len(floors) > 1 else ''}, one keep-free figure per gate)")
+
+    used = []
     for m in re.finditer(r"o\.vram_reserve_mib << 20", gen):
         line = gen[:m.start()].count(chr(10)) + 1
         if cap_span[0] <= m.start() <= cap_span[1]:
+            used.append("cap span")
             continue
         if 0 <= shrink_at and abs(m.start() - shrink_at) < 60:
+            used.append("shrink loop")
             continue          # the shrink loop named above
         if 0 <= nolend_at and abs(m.start() - nolend_at) < 400:
+            used.append("no-loan check")
             continue          # the no-loan check named above: a fresh figure and the reserve in full, once
+        if any(s <= m.start() < e for s, e in probe_spans):
+            used.append(probe_name)
+            continue          # the probe's single-count occurrence named above
         return fail(f"line {line} keeps `o.vram_reserve_mib << 20` out of a cache sizing next to a cap that already "
                     f"kept that much of the same pool: {gen[max(0, m.start() - 70):m.start()].strip()[-70:]}")
+    seen = []
+    for name in used:
+        if name not in seen:
+            seen.append(name)
+    probe_note = "; allowances used: " + ", ".join(seen)
+    if not probe_here:
+        probe_note += "; no Orin probe in this tree: probe allowances skipped"
     hdr = " ".join(re.sub(r"/+", " ", UMA.read_text(encoding="utf-8")).split())   # comments wrap: match the words
     for need in ("max(taken, asked)", "ONE OBSERVATION, BOTH FIGURES", "shared_cache_budget_unobserved",
                  "not the CUDA host gap", "the only pair an unconfirmed floor may produce"):
@@ -546,6 +606,7 @@ def main():
         shutil.copy2(UMA, td / "strata" / "core" / "uma_cache.hpp")
         shutil.copy2(AUTO, td / "strata" / "core" / "auto_cache.hpp")
         runner = _RUNNER.replace("@STRICT@", strict).replace("@DECL@", decl).replace("@CAP@", cap)
+        runner = runner.replace("@PROBE_NOTE@", probe_note)
         src = td / "runner.cpp"
         src.write_text(runner, encoding="utf-8")
         cmd = [cc, "-std=c++17", "-O1", "-Wall", "-Wextra", f"-I{td}", str(src), "-o", str(td / "runner")]
