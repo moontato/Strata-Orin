@@ -24,10 +24,30 @@ inline bool environment_entry_allowed(std::string_view entry) {
     return true;
 }
 
-// The CUDA driver provides no hard bound for streams, graph instantiation or
-// lazy backend initialization. Reserve an explicit policy allowance for each
-// phase and reject an observed overrun before serving any request.
+// The CUDA driver gives no hard bound for streams, graph instantiation or
+// lazy backend initialization. The four 256 MiB phase allowances form one
+// conserved pool; a phase may use another phase's unused opaque budget.
 inline constexpr uint64_t kBackendAllowance = 256ull << 20;
+inline constexpr uint64_t kTotalBackendAllowance = 4 * kBackendAllowance;
+
+struct BackendSpend {
+    uint64_t remaining = kTotalBackendAllowance;
+
+    // Never credit a rise in free memory, or carry unused explicit prices to
+    // another phase. Charge the larger host/device excess, not their sum:
+    // these are two observations of the same integrated memory pool.
+    bool charge(uint64_t host_before, uint64_t host_after, uint64_t device_before,
+                uint64_t device_after, uint64_t priced) {
+        const auto drop = [](uint64_t before, uint64_t after) {
+            return before > after ? before - after : uint64_t{0};
+        };
+        const uint64_t observed = std::max(drop(host_before, host_after), drop(device_before, device_after));
+        const uint64_t excess = observed > priced ? observed - priced : 0;
+        if (excess > remaining) return false;
+        remaining -= excess;
+        return true;
+    }
+};
 inline bool has_room(uint64_t host, uint64_t device, uint64_t floor, uint64_t planned) {
     const auto room = std::min(host, device);
     return room >= floor && planned <= room - floor;

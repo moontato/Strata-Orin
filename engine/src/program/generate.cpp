@@ -14036,22 +14036,33 @@ int main(int argc, char** argv) {
             return false;
         };
         const auto* head = native_head.loaded() ? &native_head : nullptr;
-        uint64_t pf_bytes[2], vf_bytes[2], pf_budget[2], vf_budget[2], owner_budget[2];
+        uint64_t pf_bytes[2], vf_bytes[2], owner_bytes[2];
         for (int b = 0; b < 2; ++b) {
             pf_bytes[b] = Prefill::bytes_needed_owned(g, *owners[b], o.prefill_chunk, true);
             if (!vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err)) {
                 std::fprintf(stderr, "strata: two-owner verifier pricing: %s\n", err.c_str()); return 1;
             }
-            pf_budget[b] = sat_add(pf_bytes[b], two::kBackendAllowance);
-            vf_budget[b] = sat_add(vf_bytes[b], two::kBackendAllowance);
-            owner_budget[b] = sat_add(pf_budget[b], vf_budget[b]);
+            owner_bytes[b] = sat_add(pf_bytes[b], vf_bytes[b]);
         }
         // Round the two private device allocations to cover ordinary allocator granularity.
         const uint64_t ple_emb = (uint64_t) strata::kernels::NG_N_EMBD * sizeof(float);
         const uint64_t ple_scratch = strata::core::ple_run_scratch_bytes();
         auto rounded = [](uint64_t n) { constexpr uint64_t G = 2ull << 20; return (n + G - 1) & ~(G - 1); };
         const uint64_t ple_budget = ple_emb + rounded(ple_emb) + rounded(ple_scratch);
-        const uint64_t execution_budget = sat_add(sat_add(owner_budget[0], owner_budget[1]), ple_budget);
+        const uint64_t execution_budget = sat_add(sat_add(sat_add(owner_bytes[0], owner_bytes[1]), ple_budget),
+                                                  two::kTotalBackendAllowance);
+        two::BackendSpend backend_spend;
+        auto charge = [&](const char* phase, const Facts& start, const Facts& end, uint64_t priced) {
+            const bool ok = backend_spend.charge(start.ram_available, end.ram_available,
+                                                 start.device_free, end.device_free, priced);
+            std::fprintf(stderr, "strata: two-owner spend %s: priced=%llu host_drop=%llu device_drop=%llu "
+                                 "backend_remaining=%llu%s\n", phase, (unsigned long long) priced,
+                (unsigned long long) (start.ram_available > end.ram_available ? start.ram_available - end.ram_available : 0),
+                (unsigned long long) (start.device_free > end.device_free ? start.device_free - end.device_free : 0),
+                (unsigned long long) backend_spend.remaining, ok ? "" : " EXCEEDED");
+            if (!ok) err = std::string("two-owner backend allowance exceeded at ") + phase;
+            return ok;
+        };
         Facts before, after;
         if (!memory("before execution objects", execution_budget, &before)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         owner1_ple_host.resize((size_t) strata::kernels::NG_N_EMBD);
@@ -14093,17 +14104,25 @@ int main(int argc, char** argv) {
             // bindings or let the other owner execute after an uncertain GPU failure.
             std::fflush(stderr); std::fflush(stdout); std::_Exit(1);
         };
+        Facts ple_done;
+        if (!sync() || !memory("after private PLE", 0, &ple_done) ||
+            !charge("private PLE", before, ple_done, ple_budget)) return fatal();
+        Facts phase_start = ple_done;
         for (int b = 0; b < 2; ++b) {
-            const uint64_t future = b == 0 ? owner_budget[1] : 0;
-            Facts prefill_start, verifier_start, owner_done;
-            if (!sync() || !memory("before prefill", sat_add(owner_budget[b], future), &prefill_start) ||
+            const uint64_t future = b == 0 ? owner_bytes[1] : 0;
+            Facts verifier_start, verifier_init_done, owner_done;
+            if (!sync() || !memory("before prefill", sat_add(sat_add(owner_bytes[b], future), backend_spend.remaining)) ||
                 !pf[b].init(wt, g, *owners[b], srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err)) return fatal();
             // Warm a full prefill chunk, then the actual one-row and commit graphs before READY.
             std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.front());
             if (!pf[b].run(warm.data(), o.prefill_chunk, 0, err) || !sync() ||
-                !memory("before verifier", sat_add(vf_budget[b], future), &verifier_start) ||
-                !spent("prefill init/warmup", prefill_start, verifier_start, pf_budget[b]) ||
-                !vf[b].init(wt, g, *owners[b], vh, head, 2, err)) return fatal();
+                !memory("after prefill", 0, &verifier_start) ||
+                !charge("prefill init/warmup", phase_start, verifier_start, pf_bytes[b]) ||
+                !memory("before verifier", sat_add(sat_add(vf_bytes[b], future), backend_spend.remaining)) ||
+                !vf[b].init(wt, g, *owners[b], vh, head, 2, err) || !sync() ||
+                !memory("after verifier init", 0, &verifier_init_done) ||
+                !charge("verifier init", verifier_start, verifier_init_done, vf_bytes[b]) ||
+                !memory("before verifier warmup", sat_add(future, backend_spend.remaining))) return fatal();
             strata::kernels::SamplerParams greedy;
             greedy.greedy = true; greedy.temperature = 0.0f;
             vf[b].set_sampling(greedy);
@@ -14111,17 +14130,21 @@ int main(int argc, char** argv) {
             int32_t next = -1;
             history[b].committed.reserve((size_t) o.max_context);
             if (!step(b, (int32_t) warm.back(), o.prefill_chunk, next) || !reset_owner(b) ||
-                !memory("after owner warmup", future, &owner_done) ||
-                !spent("verifier init/graph warmup", verifier_start, owner_done, vf_budget[b])) return fatal();
+                !memory("after owner warmup", 0, &owner_done) ||
+                !charge("verifier warmup", verifier_init_done, owner_done, 0) ||
+                !memory("after owner accounting", sat_add(future, backend_spend.remaining))) return fatal();
+            phase_start = owner_done;
         }
-        if (!memory("READY", 0, &after) || !spent("both owners", before, after, execution_budget)) return fatal();
+        if (!memory("READY", backend_spend.remaining, &after) ||
+            !charge("final boundary", phase_start, after, 0) ||
+            !spent("both owners", before, after, execution_budget)) return fatal();
         std::fprintf(stderr, "strata: two-owner probe: owners=2 total_cells=%lld kv_payload_bytes=%llu qsa_bytes=%llu arena_bytes=%llu "
                      "prefill_priced_bytes=%llu verifier_priced_bytes=%llu backend_allowance_bytes=%llu execution_device_free_delta=%lld "
                      "(includes both prefill/verifier/graph sets, not graph-only)\n",
             (long long) (2 * o.max_context), (unsigned long long) kv_payload_bytes,
             (unsigned long long) (2 * qsa_bytes), (unsigned long long) (2 * arena_bytes),
             (unsigned long long) (pf_bytes[0] + pf_bytes[1]), (unsigned long long) (vf_bytes[0] + vf_bytes[1]),
-            (unsigned long long) (4 * two::kBackendAllowance), (long long) before.device_free - (long long) after.device_free);
+            (unsigned long long) two::kTotalBackendAllowance, (long long) before.device_free - (long long) after.device_free);
         std::printf("OWNER_READY 2 %lld\n", (long long) o.max_context);
         std::string line;
         while (std::getline(std::cin, line)) {

@@ -29,12 +29,16 @@ normal CLI/server path is unchanged unless `--orin-two-owner-probe` is supplied.
   prefill estimates, and both verifiers' device arenas and mapped staging
   (counted using their initialization layout). It also charges 256 MiB per
   prefill and 256 MiB per verifier for driver/stream, graph and other backend
-  startup overhead, 1 GiB in total. Phase checks preserve the floor plus
-  unfinished commitments, and an observed host-available or device-free drop
-  above the planned allowance plus priced allocations aborts before READY.
-  The allowance is policy, not a measured or hard CUDA allocation bound;
-  the external active abort guard is mandatory. Logs give the prices and
-  a combined observed free-device-memory delta, not graph memory in isolation.
+  startup overhead, 1 GiB in total. This is one conserved pool: an observed
+  phase drop above its explicit price uses the pool, and unused explicit prices
+  and increases in free memory do not refill it. The larger host or device drop
+  is charged, since these are observations of the same integrated pool. The
+  prospectively admitted total is unchanged. Before each phase, admission
+  requires the floor plus all unfinished explicit prices and the remaining
+  pool; a shortfall or an observed overrun aborts before READY. PLE, prefill, verifier initialization and
+  verifier warmup have separate spend logs. Warmup has no explicit price and
+  may include non-graph work. The allowance is policy, not a measured or hard
+  CUDA allocation bound; the external active abort guard is mandatory.
 - Runtime reserve checks at request, prefill chunk and periodic decode
   boundaries; external memory/timeout/owned-unit guards remain mandatory.
   A backend failure terminates the process rather than trying the other owner.

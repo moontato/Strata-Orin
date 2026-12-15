@@ -41,6 +41,43 @@ int main() {
     assert(within_spend(floor + two_verifiers, floor, two_verifiers));
     assert(!within_spend(floor + two_verifiers + 1, floor, two_verifiers));
     assert(within_spend(floor, floor + 1, 0));
+    // Board trace: phase endpoints from the 8192-cell owner-0 evidence. The
+    // original trace did not sample between verifier init and warmup, so it
+    // cannot establish their individual costs or predict the new split charges.
+    constexpr uint64_t pf_price = 1608515584ull - kBackendAllowance;
+    constexpr uint64_t vf_price = 316014592ull - kBackendAllowance;
+    BackendSpend trace;
+    assert(trace.charge(25027612672ull, 24081334272ull, 25002487808ull, 24057155584ull, pf_price));
+    assert(trace.charge(24081334272ull, 24015155200ull, 24057155584ull, 23991050240ull, vf_price));
+    assert(trace.charge(24015155200ull, 22507298816ull, 23991050240ull, 22485041152ull, pf_price));
+    assert(trace.charge(22507298816ull, 21984735232ull, 22485041152ull, 21961981952ull, vf_price));
+    assert(22485041152ull - 21961981952ull == 523059200ull);
+    assert(trace.remaining > 0 && trace.remaining < kTotalBackendAllowance);
+    // The decode boundary is later than pure init: it includes setup, history
+    // reserve and entry to step. It is not an isolated graph measurement.
+    BackendSpend split;
+    assert(split.charge(25027612672ull, 24081334272ull, 25002487808ull, 24057155584ull, pf_price));
+    assert(split.charge(24081334272ull, 24015155200ull, 24057155584ull, 23991050240ull, vf_price));
+    assert(split.charge(24015155200ull, 22507298816ull, 23991050240ull, 22485041152ull, pf_price));
+    assert(split.remaining == 887365632ull);
+    assert(split.charge(22507298816ull, 22190194688ull, 22485041152ull, 22166904832ull, vf_price));
+    assert(split.remaining == 616808448ull);
+    assert(split.charge(22190194688ull, 21984735232ull, 22166904832ull, 21961981952ull, 0));
+    assert(split.remaining == 411348992ull);
+    const uint64_t unfinished = pf_price + vf_price + split.remaining;
+    assert(has_room(floor + unfinished, floor + unfinished, floor, unfinished));
+    assert(!has_room(floor + unfinished, floor + unfinished - 1, floor, unfinished));
+    assert(!has_room(floor + unfinished - 1, floor + unfinished, floor, unfinished));
+    BackendSpend limit;
+    assert(limit.charge(100, 90, 100, 90, 0));
+    const uint64_t left = limit.remaining;
+    assert(!limit.charge(left + 1, 0, left + 1, 0, 0));
+    assert(limit.remaining == left);
+    assert(limit.charge(left, 0, left, 0, 0) && limit.remaining == 0);
+    assert(!limit.charge(1, 0, 1, 0, 0));
+    // A rise or unused explicit price never replenishes the pool.
+    assert(limit.charge(0, 1000, 0, 1000, 1000) && limit.remaining == 0);
+    assert(!has_room(floor + 100, floor + 99, floor, 100));
     // Overflow is rejected by the wire parser, before execute() can touch state.
     Request r;
     assert(!parse("OWN 0 1 1,2,3,4", 4, 1000, r));
