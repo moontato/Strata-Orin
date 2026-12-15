@@ -78,7 +78,14 @@ int main() {
         self.assertIn('!st.owns_rope || qsa_shapes(g).n_rot != 64', init)
         self.assertIn('st.cos_tab = share_rope->cos_tab', init)
         session = (ROOT / 'engine/src/core/session.cpp').read_text()
-        self.assertIn('s.qsa_states[s.qsa_ord0], 0, false)', session)
+        # `session_init` names the borrowed rope table once, in `rope`: ordinal 0 owns it (nullptr), every
+        # later QSA state borrows ordinal 0's table, and both initialization paths (private and shared-KV)
+        # pass that same `rope`.  A shared-KV carve that dropped the borrowing would not match these lines.
+        self.assertIn('const QsaState* rope = j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0];', session)
+        self.assertIn('qsa_shared_q8_state_init(g, max_cells, state_base, s.qsa_states[s.qsa_ord0 + j], rope,',
+                      session)
+        self.assertIn('qsa_state_init(g, max_cells, state_base, s.qsa_states[s.qsa_ord0 + j], rope, 0, false);',
+                      session)
         self.assertIn('qsa_rope_publish_registration(g, s.qsa_states[s.qsa_ord0])', session)
         self.assertIn('if (entry.first == &st)', layer)
         self.assertNotIn('QsaRopeRegistration', (ROOT / 'engine/include/strata/core/layer.hpp').read_text())
