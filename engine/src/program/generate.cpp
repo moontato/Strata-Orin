@@ -16087,7 +16087,6 @@ int main(int argc, char** argv) {
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
-                image.policy_learned = src.policy_learned;   // the policy travels with the checkpoint chain it learned from
                 size_t reused_bytes = 0;
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
                 // (the ones this request drops refill the pool right after); what is left goes back
@@ -16114,6 +16113,9 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+                // snapshot_save publishes by replacing image with a newly built object.
+                // Attach this chain's learning only after that replacement succeeds.
+                image.policy_learned = src.policy_learned;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
