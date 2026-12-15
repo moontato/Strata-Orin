@@ -1113,18 +1113,47 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
-    g_diag_verifier.store(this);
-    diag_verify_fn().store(&diag_active_verifier);
-    for (auto& slot : g_live) {
-        Verifier* none = nullptr;
-        if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
+    return init_impl(wt, g, ss, hits, head, max_t, err, nullptr);
+}
+
+bool Verifier::price_serial_init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss,
+                                const VerifyHits& hits, const NativeHead* head, int max_t,
+                                uint64_t& bytes, std::string& err) {
+    bytes = 0;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) wt; (void) g; (void) ss; (void) hits; (void) head; (void) max_t;
+    err = "verify: serial init pricing is CUDA-only";
+    return false;
+#else
+    if (ss_ != nullptr || lb_ != 0 || le_ >= 0 || hits.n_slots != 0 || next_ || bal_ ||
+        !tap_req_.empty() || std::getenv("STRATA_TAP_FILE") || g_trace || g_megakernel()) {
+        err = "verify: serial init pricing requires a fresh, cache-free verifier without taps or tracing";
+        return false;
     }
-    release_gpu_fn().store(&release_live_verifiers);
-    release_gpu_within_fn().store(&release_live_verifiers_within);
-    cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-    rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
-    strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
-    strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
+    const bool ok = init_impl(wt, g, ss, hits, head, max_t, err, &bytes);
+    // The count pass records dimensions only; actual initialization registers live resources.
+    ss_ = nullptr;
+    le_ = -1;
+    return ok;
+#endif
+}
+
+bool Verifier::init_impl(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+                         const NativeHead* head, int max_t, std::string& err, uint64_t* bytes_only) {
+    if (!bytes_only) {
+        g_diag_verifier.store(this);
+        diag_verify_fn().store(&diag_active_verifier);
+        for (auto& slot : g_live) {
+            Verifier* none = nullptr;
+            if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
+        }
+        release_gpu_fn().store(&release_live_verifiers);
+        release_gpu_within_fn().store(&release_live_verifiers_within);
+        cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+        rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+        strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+        strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
+    }
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -1212,32 +1241,37 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
-    // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(2 * strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
-              mapped(strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
-              mapped(16 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
-                     (void**) &m_nf_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    // ---- mapped staging (charge a whole 64 KiB page per allocation on the pricing path)
+    auto stage = [&](size_t size, void** h, void** d) {
+        if (!bytes_only) return mapped(size, h, d);
+        *bytes_only += (size + 65535ull) & ~65535ull;
+        return true;
+    };
+    bool ok = stage(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+              stage(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
+              stage(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
+              stage((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
+              stage(2 * strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
+              stage(strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
+              stage(16 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
+              stage(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+              stage(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+              stage((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
+                    (void**) &m_nf_) &&
+              stage(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
+              stage(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
+              stage(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
+              stage(64, (void**) &h_seq_, (void**) &m_seq_) &&
+              stage(64, (void**) &h_flag_, (void**) &m_flag_) &&
+              stage(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
+              stage(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              stage(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+              stage(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
+              stage(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
-        ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
+        ok = stage(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
     }
 #endif
@@ -1357,22 +1391,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
         plan_i32_ = dst2_off_ + 2 * kStagingBlobs;
-        if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
+        if (!stage((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
         }
-        sink_.counts = h_plan_;
-        sink_.start = h_plan_ + 4;
-        sink_.dst = sink_.start + cap + 1;
-        sink_.tok = sink_.dst + cap;
-        sink_.ptr = (unsigned long long*) (h_plan_ + ptr_off);
-        sink_.ptr2 = sink_.ptr + cap;
-        sink_.start2 = h_plan_ + ptr_off + 4 * cap;
-        sink_.dst2 = (unsigned long long*) (h_plan_ + dst2_off_);
-        sink_.cap = cap;
-        sink_.publish = &Verifier::publish_plan;
-        sink_.fetch = &Verifier::fetch_dma;
-        sink_.ctx = this;
+        if (!bytes_only) {
+            sink_.counts = h_plan_;
+            sink_.start = h_plan_ + 4;
+            sink_.dst = sink_.start + cap + 1;
+            sink_.tok = sink_.dst + cap;
+            sink_.ptr = (unsigned long long*) (h_plan_ + ptr_off);
+            sink_.ptr2 = sink_.ptr + cap;
+            sink_.start2 = h_plan_ + ptr_off + 4 * cap;
+            sink_.dst2 = (unsigned long long*) (h_plan_ + dst2_off_);
+            sink_.cap = cap;
+            sink_.publish = &Verifier::publish_plan;
+            sink_.fetch = &Verifier::fetch_dma;
+            sink_.ctx = this;
+        }
     }
 
 #if defined(STRATA_HAVE_Q4S)
@@ -1392,7 +1428,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     // Pre-capture warmup: upload Q4S E8P / S1.5 device tables before any CUDA/HIP graph capture begins.
-    if (q4s_any && !strata::kernels::q4s_init(device_)) {
+    if (!bytes_only && q4s_any && !strata::kernels::q4s_init(device_)) {
         err = "verify: Q4S device table initialization failed";
         return false;
 #else
@@ -1474,6 +1510,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     Bump count;
     carve(count);
+    if (bytes_only) {
+        constexpr uint64_t granule = 2ull << 20;   // as in Prefill::bytes_needed_owned
+        *bytes_only += (count.used + granule - 1) & ~(granule - 1);
+        return true;
+    }
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;

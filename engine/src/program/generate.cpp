@@ -48,6 +48,7 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
+#include "strata/program/orin_two_owner_probe.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -1115,6 +1116,7 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    bool orin_two_owner_probe = false;  // explicit diagnostic protocol, not the normal server
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
@@ -1515,6 +1517,7 @@ void usage() {
                  "                       with --expert-cache-per-layer: 54.4%% hits, CPU pool drain 19.1 -> 10.3\n"
                  "                       ms/token, -2.7 ms/token end to end.\n"
                  "  --expert-cache-zero   force zero dedicated expert-cache slots (single GPU); profile still loads\n"
+                 "  --orin-two-owner-probe  experimental serial native text owners; see docs/ORIN_TWO_OWNER_PROBE.md\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -3844,6 +3847,25 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+#if defined(__linux__)
+    // Reject overrides before startup can use backend configuration cached from the environment.
+    bool early_owner_probe = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0) early_owner_probe = true;
+    if (early_owner_probe) {
+        for (char** e = environ; *e; ++e) {
+            if (!strata::program::orin_two_owner::environment_entry_allowed(*e)) {
+                const std::string_view entry(*e);
+                const std::string name(entry.substr(0, entry.find('=')));
+                // Own-only builds record switches inserted by their static initializer;
+                // a user-supplied value is never in that record.
+                if (strata::prefill::own_only_set_by_build(name.c_str())) continue;
+                std::fprintf(stderr, "strata: two-owner probe refuses environment variable %s\n", name.c_str());
+                return 2;
+            }
+        }
+    }
+#endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -4027,6 +4049,9 @@ int main(int argc, char** argv) {
         }
     }
     // Dispatch models with dedicated engines before entering the Flash-Next path.
+    bool owner_probe_requested = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0) owner_probe_requested = true;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         strata::ModelFamily family = strata::ModelFamily::Unknown;
@@ -4037,6 +4062,9 @@ int main(int argc, char** argv) {
             family = strata::model_family(meta);
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
+        }
+        if (owner_probe_requested && family != strata::ModelFamily::Qwen4Exp) {
+            std::fprintf(stderr, "strata: two-owner probe requires the native qwen4exp family\n"); return 2;
         }
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
@@ -4303,6 +4331,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
+        else if (a == "--orin-two-owner-probe") { o.orin_two_owner_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
@@ -4545,6 +4574,37 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+        }
+    }
+    if (o.orin_two_owner_probe) {
+#if !defined(__linux__) || defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_METAL) || defined(__HIPCC__)
+        std::fprintf(stderr, "strata: two-owner probe requires Linux CUDA\n");
+        return 2;
+#endif
+        // A closed CLI surface: never silently ignore a production feature in this probe.
+        const std::vector<std::string> switches = {"--orin-two-owner-probe", "--expert-cache-zero", "--no-prefill-borrow"};
+        const std::vector<std::string> values = {"--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--ple-io",
+            "--expert-profile", "--max-context", "--kv", "--prefill", "--spec", "--pcie-mode", "--pcie-frac",
+            "--vram-reserve-mib", "--temperature", "--suffix-draft", "--lookup-chain", "--adapt-swaps", "--prompt-cache",
+            "--conversation-cache-mib", "--conversation-cache-slots"};
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (std::find(switches.begin(), switches.end(), a) != switches.end()) continue;
+            if (std::find(values.begin(), values.end(), a) != values.end() && i + 1 < argc) { ++i; continue; }
+            std::fprintf(stderr, "strata: two-owner probe refuses argument %s\n", a.c_str()); return 2;
+        }
+        const char* strict = std::getenv("STRATA_MEM_ADMIT");
+        const char* share = std::getenv("STRATA_PREFILL_CPU_SHARE");
+        if (!strict || std::strcmp(strict, "strict") || !share || std::strcmp(share, "0") ||
+            o.native_preset.empty() || o.pack.empty() || !o.expert_cache_zero || !o.no_prefill_borrow ||
+            o.expert_profile.empty() || o.ple_gguf.empty() ||
+            o.kv != "int8" || o.max_context < 2048 || o.max_context > 262144 ||
+            o.prefill_auto || o.prefill_chunk != 1024 || o.spec != 2 || o.temperature != 0.0f ||
+            o.pcie_mode != "direct" || o.pcie_frac != 1.0 || o.adapt_swaps != 0 ||
+            o.suffix_draft != 0 || o.lookup_chain != 0 || o.prompt_cache != 0 ||
+            o.conversation_cache_mib != 0 || o.conversation_cache_slots != 0 || o.vram_reserve_mib < 8192) {
+            std::fprintf(stderr, "strata: invalid two-owner probe configuration; see docs/ORIN_TWO_OWNER_PROBE.md\n");
+            return 2;
         }
     }
     if (o.expert_cache_zero) {
@@ -5950,6 +6010,16 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    if (o.orin_two_owner_probe) {
+        cudaDeviceProp prop{};
+        int devices = 0;
+        if (!native_pack || std::string(strata::core::kGeometryName) != "q4_lite" || primary_device != 0 ||
+            cudaGetDeviceCount(&devices) != cudaSuccess || devices != 1 ||
+            cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.integrated || prop.major != 8 || prop.minor != 7) {
+            std::fprintf(stderr, "strata: two-owner probe requires one visible integrated SM87 GPU and native q4_lite pack\n");
+            return 2;
+        }
+    }
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -6690,6 +6760,9 @@ int main(int argc, char** argv) {
     }
 
     strata::core::SessionState ss;
+    // Owner zero IS the original main session. No extra staging conversation.
+    std::unique_ptr<strata::core::SessionState> orin_owner1;
+    void* orin_owner1_arena = nullptr;
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
     // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
@@ -8492,7 +8565,13 @@ int main(int argc, char** argv) {
         using namespace strata::core::admission;
         int adm_dev = 0;
         if (cudaGetDevice(&adm_dev) != cudaSuccess) (void) cudaGetLastError();
-        const Facts facts = read_facts(adm_dev);
+        Facts facts = read_facts(adm_dev);
+        if (o.orin_two_owner_probe) {
+            facts.reserve = std::max(facts.reserve, (uint64_t) o.vram_reserve_mib << 20);
+            if (!facts.ok || !facts.unified) {
+                std::fprintf(stderr, "strata: two-owner probe requires verified unified-memory admission\n"); return false;
+            }
+        }
         const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
         const int kvfmt = strata::core::qsa_kv_hybrid()   ? (int) strata::kernels::kKvHybrid
                         : strata::core::qsa_kv_q4()       ? (int) strata::kernels::kKvQ4
@@ -8517,8 +8596,17 @@ int main(int argc, char** argv) {
             for (const auto& st : stages)
                 arena_each = sat_add(arena_each, strata::core::session_bytes(g, o.max_context, K, st->lb, st->le));
         }
-        add(extra_slots ? "batch slot session arenas" : "session arenas (solo + stages)",
-            sat_mul(arena_each, (uint64_t) (extra_slots ? extra_slots : 1)), 0, 0, false);
+        add(o.orin_two_owner_probe ? "two persistent owner session arenas" :
+                extra_slots ? "batch slot session arenas" : "session arenas (solo + stages)",
+            sat_mul(arena_each, (uint64_t) (o.orin_two_owner_probe ? 2 : extra_slots ? extra_slots : 1)), 0, 0, false);
+        if (o.orin_two_owner_probe) {
+            // Two page-rounded pinned step/position blocks per layer per owner.
+            // The primary RoPE sine/cosine upload uses temporary host vectors;
+            // initialization is serial, so only one owner's vector pair is live.
+            const uint64_t staging = sat_mul((uint64_t) n_qsa, 4ull * 65536);
+            const uint64_t rope = sat_mul((uint64_t) o.max_context, (uint64_t) sh.n_rot * sizeof(float));
+            add("owner QSA pinned staging and peak RoPE upload", 0, sat_add(staging, rope), 0, false);
+        }
         uint64_t conv_host = 0;
         if (measured_host_each) {
             conv_host = measured_host_each;
@@ -8547,13 +8635,22 @@ int main(int argc, char** argv) {
         const uint64_t experts_host = experts_host_bytes();
         const uint64_t later = experts_and_cache();
         if (later) add("experts' host bytes (upper bound) + conversation cache", 0, later, 0, false);
-        if (o.spec > 0) {
+        if (o.spec > 0 && !o.orin_two_owner_probe) {
             const int64_t ring = strata::core::qsa_kv_resident();
             const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring > 0 ? ring : -1);
             add("drafter (MTP) K/V state, upper bound", sat_mul(draft, (uint64_t) priced), 0, 0, false);
             arena_each = sat_add(arena_each, draft);
         }
         Plan plan = evaluate(facts, lines, adm, sat_add(arena_each, sat_add(conv_host, conv_elastic)), unit);
+        if (o.orin_two_owner_probe) {
+            // Match the probe's later phase gates: keep the reserve whichever
+            // raw figure limits this unified pool. The ordinary ledger is unchanged.
+            const uint64_t device_room = facts.device_free > facts.reserve ? facts.device_free - facts.reserve : 0;
+            plan.budget = std::min(plan.budget, device_room);
+            plan.admit = plan.charge <= plan.budget;
+            plan.short_by = plan.admit ? 0 : plan.charge - plan.budget;
+            plan.fit_units = plan.unit_bytes ? plan.budget / plan.unit_bytes : 0;
+        }
         // WHAT THIS ASK DOES NOT PRICE, and what it prices twice, named instead of left out.  What is allocated before
         // the ask runs - the weights, an n-gram table the residency policy pinned earlier - is inside the read figures
         // (cudaMemGetInfo and MemAvailable already exclude them), so the ask cannot be read as protecting them: it
@@ -8623,6 +8720,11 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
+        if (o.orin_two_owner_probe && (multi_gpu || o.batch != 0 || o.vision || !o.mtp.empty() ||
+            !o.draft.empty() || !stages.empty() || o.kv_resident != 0 || strata::core::qsa_kv_elastic() ||
+            strata::core::qsa_kv_resident() != 0 || adm != strata::core::admission::Mode::Strict)) {
+            std::fprintf(stderr, "strata: two-owner probe: resolved configuration is unsupported\n"); return 2;
+        }
         if (!ask_admission(0, 0, "before the sessions' arenas", "conversation")) return 1;
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -8645,6 +8747,20 @@ int main(int argc, char** argv) {
         if (cudaDeviceSynchronize() != cudaSuccess) {
             std::fprintf(stderr, "strata generate: zeroing the session state failed\n");
             return 1;
+        }
+        if (o.orin_two_owner_probe) {
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K);
+            orin_owner1 = std::make_unique<strata::core::SessionState>();
+            if (cudaMalloc(&orin_owner1_arena, bytes) != cudaSuccess ||
+                strata::core::session_init(g, o.max_context, K, orin_owner1_arena, *orin_owner1) == 0) {
+                std::fprintf(stderr, "strata: two-owner probe: second session allocation/init failed\n"); return 1;
+            }
+            // These are process-lifetime arenas, like the normal native session. Both QSA tables
+            // use the same geometry/scaling; their backing survives every graph and every request.
+            strata::core::session_zero(*orin_owner1, g, nullptr, main_cs);
+            if (cudaDeviceSynchronize() != cudaSuccess) return 1;
+            std::fprintf(stderr, "strata: two-owner probe: session_arenas=2 bytes_each=%llu\n",
+                         (unsigned long long) bytes);
         }
         if (!o.ple_gguf.empty()) {
             if (!ss.ple.ready()) {
@@ -9748,7 +9864,7 @@ int main(int argc, char** argv) {
         // (STRATA_COLD_OVERLAP=4); STRATA_IO_PREFETCH=0 / STRATA_IO_PF_GATE=0 / STRATA_COLD_OVERLAP=0 turn them off.
         // io prefetch + the gate: the GGUF read in place and (0.2.1) an experts.bin pack; zero-copy only for the GGUF in place
         const char* io_pf_env = std::getenv("STRATA_IO_PREFETCH");
-        const bool io_pf_default = (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
+        const bool io_pf_default = !o.orin_two_owner_probe && (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
 #if defined(__linux__)
         if ((io_pf_env == nullptr || io_pf_env[0] == '\0') && !io_pf_default && !src.linux_file_defaults() && !src.unbuffered())
             std::fprintf(stderr, "strata generate: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
@@ -11718,7 +11834,7 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("STRATA_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // STRATA_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("STRATA_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
+    if (!o.orin_two_owner_probe && srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
         (la_env == nullptr || std::atoi(la_env) != 0)) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
@@ -13810,6 +13926,233 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    if (o.orin_two_owner_probe) {
+        namespace two = strata::program::orin_two_owner;
+        using strata::core::SessionState;
+        using strata::core::Verifier;
+        using strata::prefill::Prefill;
+        if (!orin_owner1 || srcp == nullptr || !ss.ple.ready() || !native_pack || !graph_hits ||
+            d_res == nullptr || host_res.size() != (size_t) (g.n_layers * g.n_expert) || xcache.slots() != 0 ||
+            xcache.bytes() != 0 || o.prefill_chunk != 1024 || o.batch != 0 || !stages.empty() ||
+            !o.mtp.empty() || !o.draft.empty() || o.vision || o.kv_resident != 0 ||
+            strata::core::qsa_kv_elastic() || peer.valid() || remote_opt ||
+            strata::core::tail_skip_rank() != 0 || o.pcie_frac != 1.0 || drive.d.lookahead != nullptr ||
+            o.spec != 2 || o.suffix_draft != 0 || o.lookup_chain != 0 || o.adapt_swaps != 0 ||
+            o.prompt_cache != 0 || n_vocab != g.n_vocab || !Verifier::nan_guard_on()) {
+            std::fprintf(stderr, "strata: two-owner probe: unsupported actual engine configuration\n"); return 1;
+        }
+        // No mapped-expert fallback is hidden by the probe: this configuration is explicitly
+        // restricted to the all-mapped arena. The existing safe CPU fallback still protects dispatch.
+        for (int64_t l = 0; l < g.n_layers; ++l) for (int64_t e = 0; e < g.n_expert; ++e)
+            if (!srcp->pinned(l, e) || srcp->device_alias(l, e) == nullptr) {
+                std::fprintf(stderr, "strata: two-owner probe: missing expert alias layer=%lld expert=%lld\n",
+                             (long long) l, (long long) e); return 1;
+            }
+        SessionState* owners[2] = {&ss, orin_owner1.get()};
+        const uint64_t qsa_bytes = strata::core::session_qsa_state_arena_bytes(g, o.max_context);
+        const uint64_t arena_bytes = strata::core::session_bytes(g, o.max_context, K);
+        // Check actual carved KV ranges, including every scale array, not just the
+        // two arena identities. The CUDA allocator supplies independent backing.
+        const auto shape = strata::core::qsa_shapes(g);
+        uint64_t kv_payload_bytes = 0;
+        auto full = [&](const SessionState& v, const void* base) {
+            const auto lo = reinterpret_cast<uintptr_t>(base);
+            auto within = [](const void* p, uint64_t n, uintptr_t start, uint64_t size) {
+                const auto addr = reinterpret_cast<uintptr_t>(p);
+                return p && addr >= start && addr - start <= size && n <= size - (addr - start);
+            };
+            if (v.max_cells != o.max_context || v.qsa_alloc != g.n_qsa_layers() || v.qsa_ord0 != 0 ||
+                !within(v.qsa_state_arena, qsa_bytes, lo, arena_bytes) ||
+                !within(v.gdn_state, 1, lo, arena_bytes) || !within(v.ple_hist, 1, lo, arena_bytes)) return false;
+            const auto qlo = reinterpret_cast<uintptr_t>(v.qsa_state_arena);
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+            const auto pages = strata::core::kv_pages_for(o.max_context, shape.page_size);
+            std::vector<int32_t> page_table((size_t) pages);
+            for (int64_t j = 0; j < v.qsa_alloc; ++j) {
+                const auto& q = v.qsa_states[j];
+                if (q.max_cells != o.max_context || q.kv_mode != 0 || q.kv_elastic >= 0 || !q.kv_int8 ||
+                    q.kv_q4 || q.kv_hybrid || q.kv_rot || q.n_slots != q.n_pages ||
+                    q.n_pages != pages || !q.idx_pooled ||
+                    !within(q.page_table, page_table.size() * sizeof(int32_t), qlo, qsa_bytes)) return false;
+                if (cudaMemcpy(page_table.data(), q.page_table, page_table.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                for (int64_t p = 0; p < pages; ++p)
+                    if (page_table[(size_t) p] != p) return false;
+                const uint64_t rows = (uint64_t) q.n_slots * shape.n_head_kv * shape.page_size;
+                const uint64_t code = rows * shape.head_dim;
+                const uint64_t scale = rows * (shape.head_dim / strata::kernels::KV_Q8_GROUP) * sizeof(uint16_t);
+                auto record = [&](const void* p, uint64_t n) {
+                    if (!within(p, n, qlo, qsa_bytes)) return false;
+                    const auto addr = reinterpret_cast<uintptr_t>(p);
+                    ranges.emplace_back(addr, addr + n);
+                    kv_payload_bytes += n;
+                    return true;
+                };
+                if (!record(q.k_q, code) || !record(q.v_q, code) ||
+                    !record(q.k_scale, scale) || !record(q.v_scale, scale)) return false;
+            }
+            std::sort(ranges.begin(), ranges.end());
+            for (size_t j = 1; j < ranges.size(); ++j) if (ranges[j-1].second > ranges[j].first) return false;
+            return true;
+        };
+        const auto a0 = reinterpret_cast<uintptr_t>(sbuf), a1 = reinterpret_cast<uintptr_t>(orin_owner1_arena);
+        if (!sbuf || !orin_owner1_arena || std::max(a0, a1) - std::min(a0, a1) < arena_bytes ||
+            !full(ss, sbuf) || !full(*owners[1], orin_owner1_arena)) {
+            std::fprintf(stderr, "strata: two-owner probe: invalid backing or non-identity resident page map\n"); return 1;
+        }
+        // PLE immutable weights and table are shared. The owner's token, predecessors,
+        // history and mutable workspace are private. No active session release/rebinding.
+        // Neither Prefill nor Verifier uses SessionState::db (the legacy decode
+        // doorbell). The verifiers each allocate their own mapped handshake words.
+        std::vector<float> owner1_ple_host;
+        // All work is serialized on one device. Prefill and Verifier retain stable owner addresses.
+        // Device-wide quiescence at phase and owner boundaries covers their internal streams.
+        Prefill::disarm_default_cpu_share();
+        std::array<Prefill, 2> pf;
+        std::array<Verifier, 2> vf;
+        std::array<two::History, 2> history;
+        strata::core::VerifyHits vh;
+        vh.d_res = d_res; vh.h_res = host_res.data(); vh.cache_base = thits.cache_base;
+        vh.blob = thits.blob; vh.slot_off = xcache.slot_offsets(); vh.n_slots = xcache.slots();
+        using strata::core::admission::Facts;
+        using strata::core::admission::sat_add;
+        const uint64_t floor = (uint64_t) o.vram_reserve_mib << 20;
+        auto memory = [&](const char* point, uint64_t extra, Facts* sample = nullptr) -> bool {
+            const auto f = strata::core::admission::read_facts(primary_device);
+            if (sample) *sample = f;
+            const uint64_t reserve = std::max(floor, f.reserve);
+            std::fprintf(stderr, "strata: two-owner memory %s: host=%llu device=%llu planned=%llu reserve=%llu\n",
+                point, (unsigned long long) f.ram_available, (unsigned long long) f.device_free,
+                (unsigned long long) extra, (unsigned long long) reserve);
+            if (!f.ok || !f.unified || !two::has_room(f.ram_available, f.device_free, reserve, extra)) {
+                err = std::string("two-owner shared-pool reserve/admission failed at ") + point; return false;
+            }
+            return true;
+        };
+        auto spent = [&](const char* phase, const Facts& before, const Facts& after, uint64_t budget) {
+            if (two::within_spend(before.ram_available, after.ram_available, budget) &&
+                two::within_spend(before.device_free, after.device_free, budget)) return true;
+            err = std::string("two-owner observed memory spend exceeded plan at ") + phase;
+            return false;
+        };
+        const auto* head = native_head.loaded() ? &native_head : nullptr;
+        uint64_t pf_bytes[2], vf_bytes[2], pf_budget[2], vf_budget[2], owner_budget[2];
+        for (int b = 0; b < 2; ++b) {
+            pf_bytes[b] = Prefill::bytes_needed_owned(g, *owners[b], o.prefill_chunk, true);
+            if (!vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err)) {
+                std::fprintf(stderr, "strata: two-owner verifier pricing: %s\n", err.c_str()); return 1;
+            }
+            pf_budget[b] = sat_add(pf_bytes[b], two::kBackendAllowance);
+            vf_budget[b] = sat_add(vf_bytes[b], two::kBackendAllowance);
+            owner_budget[b] = sat_add(pf_budget[b], vf_budget[b]);
+        }
+        // Round the two private device allocations to cover ordinary allocator granularity.
+        const uint64_t ple_emb = (uint64_t) strata::kernels::NG_N_EMBD * sizeof(float);
+        const uint64_t ple_scratch = strata::core::ple_run_scratch_bytes();
+        auto rounded = [](uint64_t n) { constexpr uint64_t G = 2ull << 20; return (n + G - 1) & ~(G - 1); };
+        const uint64_t ple_budget = ple_emb + rounded(ple_emb) + rounded(ple_scratch);
+        const uint64_t execution_budget = sat_add(sat_add(owner_budget[0], owner_budget[1]), ple_budget);
+        Facts before, after;
+        if (!memory("before execution objects", execution_budget, &before)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        owner1_ple_host.resize((size_t) strata::kernels::NG_N_EMBD);
+        owners[1]->ple = ss.ple;
+        owners[1]->ple.hist = owners[1]->ple_hist;
+        owners[1]->ple.token = &owners[1]->ple_token;
+        owners[1]->ple.prev = owners[1]->ple_prev;
+        owners[1]->ple.emb_host = owner1_ple_host.data();
+        owners[1]->ple.emb_dev = nullptr;
+        owners[1]->ple.scratch = nullptr;
+        if (cudaMalloc((void**) &owners[1]->ple.emb_dev, ple_emb) != cudaSuccess ||
+            cudaMalloc((void**) &owners[1]->ple.scratch, ple_scratch) != cudaSuccess) {
+            std::fprintf(stderr, "strata: two-owner probe: private PLE allocation failed\n"); return 1;
+        }
+        auto sync = [&]() {
+            const cudaError_t e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+            return true;
+        };
+        auto reset_owner = [&](int b) {
+            strata::core::session_zero(*owners[b], g, nullptr, main_cs);
+            return sync();
+        };
+        auto step = [&](int b, int32_t token, int64_t pos, int32_t& next) {
+            if (pos % 64 == 0 && !memory("decode boundary", 0)) return false;
+            drive.d.plan = vf[b].plan_sink();
+            drive.d.pcie_num = 256;
+            drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+            if (!vf[b].run(1, &token, pos, &drive_pool_multi, &drive, &next, err) || drive.d.failed) {
+                if (drive.d.failed && drive.d.fail) err = drive.d.fail;
+                return false;
+            }
+            if (vf[b].nonfinite_row() >= 0 || next < 0 || next >= g.n_vocab) { err = "invalid verifier output"; return false; }
+            return vf[b].commit(1, err) && sync();
+        };
+        auto fatal = [&]() -> int {
+            std::fprintf(stderr, "strata: two-owner probe fatal: %s\n", err.c_str());
+            // A failed GPU window may have a spin wait outstanding. Never destroy its
+            // bindings or let the other owner execute after an uncertain GPU failure.
+            std::fflush(stderr); std::fflush(stdout); std::_Exit(1);
+        };
+        for (int b = 0; b < 2; ++b) {
+            const uint64_t future = b == 0 ? owner_budget[1] : 0;
+            Facts prefill_start, verifier_start, owner_done;
+            if (!sync() || !memory("before prefill", sat_add(owner_budget[b], future), &prefill_start) ||
+                !pf[b].init(wt, g, *owners[b], srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err)) return fatal();
+            // Warm a full prefill chunk, then the actual one-row and commit graphs before READY.
+            std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.front());
+            if (!pf[b].run(warm.data(), o.prefill_chunk, 0, err) || !sync() ||
+                !memory("before verifier", sat_add(vf_budget[b], future), &verifier_start) ||
+                !spent("prefill init/warmup", prefill_start, verifier_start, pf_budget[b]) ||
+                !vf[b].init(wt, g, *owners[b], vh, head, 2, err)) return fatal();
+            strata::kernels::SamplerParams greedy;
+            greedy.greedy = true; greedy.temperature = 0.0f;
+            vf[b].set_sampling(greedy);
+            vf[b].set_pcie_mode(1);
+            int32_t next = -1;
+            history[b].committed.reserve((size_t) o.max_context);
+            if (!step(b, (int32_t) warm.back(), o.prefill_chunk, next) || !reset_owner(b) ||
+                !memory("after owner warmup", future, &owner_done) ||
+                !spent("verifier init/graph warmup", verifier_start, owner_done, vf_budget[b])) return fatal();
+        }
+        if (!memory("READY", 0, &after) || !spent("both owners", before, after, execution_budget)) return fatal();
+        std::fprintf(stderr, "strata: two-owner probe: owners=2 total_cells=%lld kv_payload_bytes=%llu qsa_bytes=%llu arena_bytes=%llu "
+                     "prefill_priced_bytes=%llu verifier_priced_bytes=%llu backend_allowance_bytes=%llu execution_device_free_delta=%lld "
+                     "(includes both prefill/verifier/graph sets, not graph-only)\n",
+            (long long) (2 * o.max_context), (unsigned long long) kv_payload_bytes,
+            (unsigned long long) (2 * qsa_bytes), (unsigned long long) (2 * arena_bytes),
+            (unsigned long long) (pf_bytes[0] + pf_bytes[1]), (unsigned long long) (vf_bytes[0] + vf_bytes[1]),
+            (unsigned long long) (4 * two::kBackendAllowance), (long long) before.device_free - (long long) after.device_free);
+        std::printf("OWNER_READY 2 %lld\n", (long long) o.max_context);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line == "QUIT") break;
+            two::Request r;
+            if (!two::parse(line, o.max_context, g.n_vocab, r)) { std::printf("OWNER_ERR invalid_request\n"); continue; }
+            if (!sync() || !memory("request", 0)) return fatal();
+            const int b = r.owner;
+            const auto t0 = Clock::now();
+            const auto cpu0 = drive.d.multi_entries, gpu0 = drive.d.pcie_experts;
+            two::Result result;
+            auto prefix = [&](const int64_t* tokens, int64_t n, int64_t pos) {
+                for (int64_t i = 0; i < n; i += o.prefill_chunk) {
+                    if (!memory("prefill chunk", 0) || !pf[b].run(tokens + i, std::min(o.prefill_chunk, n - i), pos + i, err) || !sync()) return false;
+                }
+                return true;
+            };
+            if (!two::execute(history[b], r, o.max_context, g.n_vocab, [&] { return reset_owner(b); }, prefix,
+                              [&](int32_t t, int64_t p, int32_t& next) { return step(b, t, p, next); },
+                              [&](int32_t t) { std::printf("OWNER_T %d %d\n", b, (int) t); }, result) ||
+                !sync() || !memory("request complete", 0)) return fatal();
+            std::fprintf(stderr, "strata: two-owner request owner=%d verifier_cpu_entries=%lld verifier_gpu_miss_groups=%lld\n",
+                b, (long long) (drive.d.multi_entries - cpu0), (long long) (drive.d.pcie_experts - gpu0));
+            std::printf("OWNER_DONE %d %lld %lld %lld %zu %zu %.3f\n", b, (long long) result.prompt,
+                (long long) result.reused, (long long) result.generated, history[0].committed.size(), history[1].committed.size(),
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+        drive.d.plan = nullptr;
+        if (!sync()) return fatal();
+        return 0;
+    }
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {

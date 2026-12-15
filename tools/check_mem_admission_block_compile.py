@@ -165,7 +165,8 @@ DRIVER = r"""
     strata::core::ModelGeometry g{};
     g.n_layers = 40; g.qsa_interval = 4;          // n_qsa_layers() is derived from these: 10 attention layers
     struct Opts { int64_t max_context = 262144; int spec = 2; int batch = CASE_BATCH; int serve = 1;
-                  int64_t prompt_cache = 1; int64_t conversation_cache_mib = CASE_CONVO_CACHE_MIB; } o{};
+                  int64_t prompt_cache = 1; int64_t conversation_cache_mib = CASE_CONVO_CACHE_MIB;
+                  bool orin_two_owner_probe = CASE_TWO_OWNER; int64_t vram_reserve_mib = 8192; } o{};
     const int64_t K = 8;
     struct Stage { int dev; int64_t lb, le; };
     std::vector<std::unique_ptr<Stage>> stages{};
@@ -289,9 +290,19 @@ def main():
          dict(exit=0, env={"STRATA_MEM_ADMIT": "stricty"}, must=["STRATA_MEM_ADMIT='stricty' is neither",
                                                                  "AFTER-ADMISSION"],
               must_not=["charged", "memory admission ("])),
+        (16, "strict, two owners when only one arena fits",
+         dict(CASE_TWO_OWNER=1, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0, CASE_RESERVE=0),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["two persistent owner session arenas", "refusing to start"],
+              must_not=["drafter (MTP) K/V state", "before the batch slots", "AFTER-ADMISSION"])),
+        (17, "strict, both owner arenas fit with the reserve",
+         dict(CASE_TWO_OWNER=1, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0, CASE_RESERVE=0, CASE_DEVICE_FREE=17 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["two persistent owner session arenas", "AFTER-ADMISSION"],
+              must_not=["drafter (MTP) K/V state", "before the batch slots", "refusing"])),
     ]
 
-    defaults = dict(CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
+    defaults = dict(CASE_TWO_OWNER=0, CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
                     CASE_ARENA=4300 * MiB, CASE_HOST_MEASURED=2600 * MiB, CASE_DRAFTER=300 * MiB,
                     CASE_EXPERTS=8 * GiB, CASE_CONVO_CACHE_MIB=0, CASE_RAM_TOTAL=61 * GiB,
                     CASE_RAM_AVAILABLE=45 * GiB, CASE_RESERVE=8 * GiB, CASE_DEVICE_TOTAL=61 * GiB,

@@ -51,7 +51,7 @@ import tempfile
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent.parent / "engine"
-SOURCES = ["src/program/generate.cpp", "src/core/layer.cpp", "src/core/session.cpp", "src/core/mtp.cpp",
+SOURCES = ["src/program/generate.cpp", "src/core/layer.cpp", "src/core/session.cpp", "src/core/verify.cpp", "src/core/mtp.cpp",
            "src/core/expert_cache.cpp", "src/core/mem_admission.cpp"]
 SCAN_DIRS = ["include", "src/program", "src/core"]
 CXX = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
@@ -277,12 +277,12 @@ struct cudaKernelNodeParams { void* func = nullptr; dim3 blockDim, gridDim; void
     unsigned extra = 0; size_t sharedMemBytes = 0; cudaStream_t stream = nullptr; };
 struct cudaMemcpyAttributes { int srcAccessOrder = 0; int dstAccessOrder = 0; unsigned flags = 0; };
 struct cudaPointerAttributes { int type = 0; int device = 0; void* devicePointer = nullptr; void* hostPointer = nullptr; };
-struct cudaGraphEdgeData { unsigned int value = 0; unsigned int pad = 0; cudaGraphKernelNodePort port = cudaGraphKernelNodePortDefault; };
+struct cudaGraphEdgeData { unsigned int value = 0; unsigned int pad = 0; unsigned char type = 0; cudaGraphKernelNodePort port = cudaGraphKernelNodePortDefault; };
 struct cudaLaunchAttribute { int id = 0; union { int pad; void* ptr; long long l; unsigned u; dim3 dim; } val; };
 struct cudaFuncAttributes { size_t sharedSizeBytes = 0; size_t constSizeBytes = 0; size_t localSizeBytes = 0;
     int maxThreadsPerBlock = 0; int numRegs = 0; int binaryVersion = 0; int id = 0; int maxDynamicSharedSizeBytes = 0;
     int preferredSharedMemoryCarveout = 0; int clusterWidth = 0; int requiredClusterWidth = 0; };
-struct cudaKernelNodeAttrValue { union { int pad; dim3 dim; long long l; void* ptr; } value; };
+struct cudaKernelNodeAttrValue { union { int pad; dim3 dim; long long l; void* ptr; } value; int priority = 0; };
 struct cudaMemOps_s { }; typedef cudaMemOps_s* cudaMemOps_t;""")
     typed = {"cudaLaunchKernel": "cudaError_t cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t)",
              "cudaLaunchKernelEx": "cudaError_t cudaLaunchKernelEx(const cudaLaunchAttribute*, const void*, dim3, dim3, void**, size_t, cudaStream_t)",

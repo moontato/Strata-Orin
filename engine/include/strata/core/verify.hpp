@@ -130,6 +130,11 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
+    /// On a fresh single-stage CUDA verifier, count explicit device arena and mapped staging allocations
+    /// with the same layout as init(). No CUDA allocations; excludes driver/graph overhead.
+    bool price_serial_init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+                           const NativeHead* head, int max_t, uint64_t& bytes, std::string& err);
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
@@ -541,6 +546,8 @@ public:
     std::string route_stats_report();
 
 private:
+    bool init_impl(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+                   const NativeHead* head, int max_t, std::string& err, uint64_t* bytes_only);
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
