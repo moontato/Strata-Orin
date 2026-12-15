@@ -166,7 +166,10 @@ DRIVER = r"""
     g.n_layers = 40; g.qsa_interval = 4;          // n_qsa_layers() is derived from these: 10 attention layers
     struct Opts { int64_t max_context = 262144; int spec = 2; int batch = CASE_BATCH; int serve = 1;
                   int64_t prompt_cache = 1; int64_t conversation_cache_mib = CASE_CONVO_CACHE_MIB;
-                  bool orin_two_owner_probe = CASE_TWO_OWNER; int64_t vram_reserve_mib = 8192; } o{};
+                  bool orin_two_owner_probe = CASE_TWO_OWNER;
+                  bool orin_four_slot_probe = false;
+                  bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
+                  int64_t vram_reserve_mib = 8192; } o{};
     const int64_t K = 8;
     struct Stage { int dev; int64_t lb, le; };
     std::vector<std::unique_ptr<Stage>> stages{};
