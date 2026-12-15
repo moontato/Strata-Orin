@@ -186,10 +186,12 @@ def main():
         path = root / "engine" / rel
         src = path.read_text(encoding="utf-8")
         ask = '        if (!ask_admission(0, 0, "before the sessions\' arenas", "conversation")) return 1;\n'
-        arena = ('        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {\n'
-                 '            std::fprintf(stderr, "strata generate: session state allocation failed\\n");\n'
-                 '            return 1;\n'
-                 '        }\n')
+        # The solo arena allocation sits inside the `else` of the shared-probe branch since
+        # d4f1dedef, so its block is indented one level deeper than the ask it follows.
+        arena = ('            if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {\n'
+                 '                std::fprintf(stderr, "strata generate: session state allocation failed\\n");\n'
+                 '                return 1;\n'
+                 '            }\n')
         i2 = src.find(ask)
         j2 = src.find(arena, i2) if i2 >= 0 else -1
         if i2 < 0 or j2 < 0:
