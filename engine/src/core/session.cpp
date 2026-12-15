@@ -393,17 +393,21 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     return;
 #endif
     cudaStream_t cs = (cudaStream_t) stream;
+    const bool shared_q8 = s.qsa_states && s.qsa_alloc > 0 && s.qsa_states[s.qsa_ord0].kv_shared_q8;
+    auto check_reset = [&](cudaError_t rc, const void* dst) {
+        if (shared_q8 && rc != cudaSuccess) cleanup_failstop("shared Q8 session reset", (uintptr_t) dst, (long long) rc);
+    };
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
     if (R_init != nullptr) {
         for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
-                            cudaMemcpyDeviceToDevice, cs);
+            check_reset(cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
+                                        cudaMemcpyDeviceToDevice, cs), s.block.R);
     } else {
-        cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+        check_reset(cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs), s.block.R);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    check_reset(cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs), s.gdn_state);
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
@@ -412,7 +416,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    check_reset(cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs), s.ple_hist);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;

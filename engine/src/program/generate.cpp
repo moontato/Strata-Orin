@@ -49,6 +49,11 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/program/orin_two_owner_probe.hpp"
+#include "strata/program/orin_four_slot_probe.hpp"
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL) && !defined(__HIPCC__)
+#define STRATA_ORIN_SHARED_PROBE 1
+#include "strata/program/orin_four_slot_cuda.hpp"
+#endif
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -1117,6 +1122,8 @@ struct Options {
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
     bool orin_two_owner_probe = false;  // explicit diagnostic protocol, not the normal server
+    bool orin_four_slot_probe = false;
+    bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
@@ -1518,6 +1525,7 @@ void usage() {
                  "                       ms/token, -2.7 ms/token end to end.\n"
                  "  --expert-cache-zero   force zero dedicated expert-cache slots (single GPU); profile still loads\n"
                  "  --orin-two-owner-probe  experimental serial native text owners; see docs/ORIN_TWO_OWNER_PROBE.md\n"
+                 "  --orin-four-slot-probe  experimental Orin shared resident INT8 KV; see docs/ORIN_FOUR_SLOT_PROBE.md\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -3851,7 +3859,8 @@ int main(int argc, char** argv) {
     // Reject overrides before startup can use backend configuration cached from the environment.
     bool early_owner_probe = false;
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0) early_owner_probe = true;
+        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0 ||
+            std::strcmp(argv[i], "--orin-four-slot-probe") == 0) early_owner_probe = true;
     if (early_owner_probe) {
         for (char** e = environ; *e; ++e) {
             if (!strata::program::orin_two_owner::environment_entry_allowed(*e)) {
@@ -4051,7 +4060,8 @@ int main(int argc, char** argv) {
     // Dispatch models with dedicated engines before entering the Flash-Next path.
     bool owner_probe_requested = false;
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0) owner_probe_requested = true;
+        if (std::strcmp(argv[i], "--orin-two-owner-probe") == 0 ||
+            std::strcmp(argv[i], "--orin-four-slot-probe") == 0) owner_probe_requested = true;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         strata::ModelFamily family = strata::ModelFamily::Unknown;
@@ -4332,6 +4342,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--orin-two-owner-probe") { o.orin_two_owner_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
+        else if (a == "--orin-four-slot-probe") { o.orin_four_slot_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
@@ -4576,13 +4587,14 @@ int main(int argc, char** argv) {
         }
         }
     }
-    if (o.orin_two_owner_probe) {
+    if (o.orin_probe()) {
 #if !defined(__linux__) || defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_METAL) || defined(__HIPCC__)
-        std::fprintf(stderr, "strata: two-owner probe requires Linux CUDA\n");
+        std::fprintf(stderr, "strata: Orin probe requires Linux CUDA\n");
         return 2;
 #endif
         // A closed CLI surface: never silently ignore a production feature in this probe.
-        const std::vector<std::string> switches = {"--orin-two-owner-probe", "--expert-cache-zero", "--no-prefill-borrow"};
+        const std::vector<std::string> switches = {o.orin_four_slot_probe ? "--orin-four-slot-probe" : "--orin-two-owner-probe",
+                                                   "--expert-cache-zero", "--no-prefill-borrow"};
         const std::vector<std::string> values = {"--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--ple-io",
             "--expert-profile", "--max-context", "--kv", "--prefill", "--spec", "--pcie-mode", "--pcie-frac",
             "--vram-reserve-mib", "--temperature", "--suffix-draft", "--lookup-chain", "--adapt-swaps", "--prompt-cache",
@@ -4599,11 +4611,12 @@ int main(int argc, char** argv) {
             o.native_preset.empty() || o.pack.empty() || !o.expert_cache_zero || !o.no_prefill_borrow ||
             o.expert_profile.empty() || o.ple_gguf.empty() ||
             o.kv != "int8" || o.max_context < 2048 || o.max_context > 262144 ||
+            (o.orin_four_slot_probe && o.max_context != 262144) ||
             o.prefill_auto || o.prefill_chunk != 1024 || o.spec != 2 || o.temperature != 0.0f ||
             o.pcie_mode != "direct" || o.pcie_frac != 1.0 || o.adapt_swaps != 0 ||
             o.suffix_draft != 0 || o.lookup_chain != 0 || o.prompt_cache != 0 ||
             o.conversation_cache_mib != 0 || o.conversation_cache_slots != 0 || o.vram_reserve_mib < 8192) {
-            std::fprintf(stderr, "strata: invalid two-owner probe configuration; see docs/ORIN_TWO_OWNER_PROBE.md\n");
+            std::fprintf(stderr, "strata: invalid Orin probe configuration (see the corresponding probe docs)\n");
             return 2;
         }
     }
@@ -6010,7 +6023,7 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
-    if (o.orin_two_owner_probe) {
+    if (o.orin_probe()) {
         cudaDeviceProp prop{};
         int devices = 0;
         if (!native_pack || std::string(strata::core::kGeometryName) != "q4_lite" || primary_device != 0 ||
@@ -6763,6 +6776,11 @@ int main(int argc, char** argv) {
     // Owner zero IS the original main session. No extra staging conversation.
     std::unique_ptr<strata::core::SessionState> orin_owner1;
     void* orin_owner1_arena = nullptr;
+#ifdef STRATA_ORIN_SHARED_PROBE
+    // Declared before any graph objects. On safe unwind the graphs go first,
+    // then views and private allocations, then the single shared payload.
+    strata::program::orin_four_slot::Storage orin_shared;
+#endif
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
     // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
@@ -8566,7 +8584,7 @@ int main(int argc, char** argv) {
         int adm_dev = 0;
         if (cudaGetDevice(&adm_dev) != cudaSuccess) (void) cudaGetLastError();
         Facts facts = read_facts(adm_dev);
-        if (o.orin_two_owner_probe) {
+        if (o.orin_probe()) {
             facts.reserve = std::max(facts.reserve, (uint64_t) o.vram_reserve_mib << 20);
             if (!facts.ok || !facts.unified) {
                 std::fprintf(stderr, "strata: two-owner probe requires verified unified-memory admission\n"); return false;
@@ -8596,14 +8614,23 @@ int main(int argc, char** argv) {
             for (const auto& st : stages)
                 arena_each = sat_add(arena_each, strata::core::session_bytes(g, o.max_context, K, st->lb, st->le));
         }
+#ifdef STRATA_ORIN_SHARED_PROBE
+        if (o.orin_four_slot_probe) {
+            arena_each = strata::core::session_shared_q8_bytes(g, o.max_context, K);
+            const auto payload = strata::core::orin_shared_q8_payload_bytes(g);
+            if (!arena_each || !payload) return false;
+            add("four private session arenas", sat_mul(arena_each, 4), 0, 0, false);
+            add("one preallocated resident INT8 payload", payload, 0, 0, false);
+        } else
+#endif
         add(o.orin_two_owner_probe ? "two persistent owner session arenas" :
                 extra_slots ? "batch slot session arenas" : "session arenas (solo + stages)",
             sat_mul(arena_each, (uint64_t) (o.orin_two_owner_probe ? 2 : extra_slots ? extra_slots : 1)), 0, 0, false);
-        if (o.orin_two_owner_probe) {
+        if (o.orin_probe()) {
             // Two page-rounded pinned step/position blocks per layer per owner.
             // The primary RoPE sine/cosine upload uses temporary host vectors;
             // initialization is serial, so only one owner's vector pair is live.
-            const uint64_t staging = sat_mul((uint64_t) n_qsa, 4ull * 65536);
+            const uint64_t staging = sat_mul((uint64_t) n_qsa, (o.orin_four_slot_probe ? 8ull : 4ull) * 65536);
             const uint64_t rope = sat_mul((uint64_t) o.max_context, (uint64_t) sh.n_rot * sizeof(float));
             add("owner QSA pinned staging and peak RoPE upload", 0, sat_add(staging, rope), 0, false);
         }
@@ -8635,14 +8662,14 @@ int main(int argc, char** argv) {
         const uint64_t experts_host = experts_host_bytes();
         const uint64_t later = experts_and_cache();
         if (later) add("experts' host bytes (upper bound) + conversation cache", 0, later, 0, false);
-        if (o.spec > 0 && !o.orin_two_owner_probe) {
+        if (o.spec > 0 && !o.orin_probe()) {
             const int64_t ring = strata::core::qsa_kv_resident();
             const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring > 0 ? ring : -1);
             add("drafter (MTP) K/V state, upper bound", sat_mul(draft, (uint64_t) priced), 0, 0, false);
             arena_each = sat_add(arena_each, draft);
         }
         Plan plan = evaluate(facts, lines, adm, sat_add(arena_each, sat_add(conv_host, conv_elastic)), unit);
-        if (o.orin_two_owner_probe) {
+        if (o.orin_probe()) {
             // Match the probe's later phase gates: keep the reserve whichever
             // raw figure limits this unified pool. The ordinary ledger is unchanged.
             const uint64_t device_room = facts.device_free > facts.reserve ? facts.device_free - facts.reserve : 0;
@@ -8720,19 +8747,27 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (o.orin_two_owner_probe && (multi_gpu || o.batch != 0 || o.vision || !o.mtp.empty() ||
+        if (o.orin_probe() && (multi_gpu || o.batch != 0 || o.vision || !o.mtp.empty() ||
             !o.draft.empty() || !stages.empty() || o.kv_resident != 0 || strata::core::qsa_kv_elastic() ||
             strata::core::qsa_kv_resident() != 0 || adm != strata::core::admission::Mode::Strict)) {
             std::fprintf(stderr, "strata: two-owner probe: resolved configuration is unsupported\n"); return 2;
         }
         if (!ask_admission(0, 0, "before the sessions' arenas", "conversation")) return 1;
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: session state allocation failed\n");
-            return 1;
-        }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
-            std::fprintf(stderr, "strata generate: session_init failed\n");
-            return 1;
+#ifdef STRATA_ORIN_SHARED_PROBE
+        if (o.orin_four_slot_probe) {
+            if (!orin_shared.init(g, o.max_context, K, ss)) return 1;
+            sbuf = orin_shared.private_base[0];
+        } else
+#endif
+        {
+            if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: session state allocation failed\n");
+                return 1;
+            }
+            if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+                std::fprintf(stderr, "strata generate: session_init failed\n");
+                return 1;
+            }
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
@@ -8745,6 +8780,7 @@ int main(int argc, char** argv) {
         // path or the verifier reads it (--serve zeroes it per request when nothing is reused)
         strata::core::session_zero(ss, g, nullptr, main_cs);
         if (cudaDeviceSynchronize() != cudaSuccess) {
+            if (o.orin_four_slot_probe) strata::program::orin_four_slot::failstop("initial session zero fence");
             std::fprintf(stderr, "strata generate: zeroing the session state failed\n");
             return 1;
         }
@@ -9864,7 +9900,7 @@ int main(int argc, char** argv) {
         // (STRATA_COLD_OVERLAP=4); STRATA_IO_PREFETCH=0 / STRATA_IO_PF_GATE=0 / STRATA_COLD_OVERLAP=0 turn them off.
         // io prefetch + the gate: the GGUF read in place and (0.2.1) an experts.bin pack; zero-copy only for the GGUF in place
         const char* io_pf_env = std::getenv("STRATA_IO_PREFETCH");
-        const bool io_pf_default = !o.orin_two_owner_probe && (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
+        const bool io_pf_default = !o.orin_probe() && (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
 #if defined(__linux__)
         if ((io_pf_env == nullptr || io_pf_env[0] == '\0') && !io_pf_default && !src.linux_file_defaults() && !src.unbuffered())
             std::fprintf(stderr, "strata generate: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
@@ -11834,7 +11870,7 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("STRATA_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // STRATA_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("STRATA_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-    if (!o.orin_two_owner_probe && srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
+    if (!o.orin_probe() && srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
         (la_env == nullptr || std::atoi(la_env) != 0)) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
@@ -13926,6 +13962,281 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+#ifdef STRATA_ORIN_SHARED_PROBE
+    if (o.orin_four_slot_probe) {
+        namespace four = strata::program::orin_four_slot;
+        namespace two = strata::program::orin_two_owner;
+        using Pool = four::Pool;
+        using strata::core::Verifier;
+        using strata::prefill::Prefill;
+        using strata::core::admission::Facts;
+        using strata::core::admission::sat_add;
+        if (!orin_shared.backing.base || !srcp || !ss.ple.ready() || !native_pack || !graph_hits ||
+            !d_res || host_res.size() != (size_t) (g.n_layers * g.n_expert) || xcache.slots() || xcache.bytes() ||
+            o.prefill_chunk != 1024 || o.batch || !stages.empty() || !o.mtp.empty() || !o.draft.empty() ||
+            o.vision || o.kv_resident || strata::core::qsa_kv_elastic() || peer.valid() || remote_opt ||
+            strata::core::tail_skip_rank() != 0 || o.pcie_frac != 1.0 || drive.d.lookahead ||
+            o.spec != 2 || o.suffix_draft || o.lookup_chain || o.adapt_swaps || o.prompt_cache ||
+            n_vocab != g.n_vocab || !Verifier::nan_guard_on() || o.max_context != Pool::conversation_cells) {
+            std::fprintf(stderr, "strata: four-slot probe: unsupported actual engine configuration\n"); return 1;
+        }
+        for (int64_t l = 0; l < g.n_layers; ++l) for (int64_t e = 0; e < g.n_expert; ++e)
+            if (!srcp->pinned(l, e) || !srcp->device_alias(l, e)) {
+                std::fprintf(stderr, "strata: four-slot probe: missing expert alias layer=%lld expert=%lld\n",
+                             (long long) l, (long long) e); return 1;
+            }
+        const auto& owners = orin_shared.view;
+        // Verify the actual device views before any graph is captured: the ten K/V
+        // arrays of every slot must lie inside the one payload and tile it exactly,
+        // every slot must name the same arrays, and each private map must have the
+        // logical size, physical capacity, and read back empty.
+        four::BindingReport binding{};
+        std::vector<int32_t> map_read((size_t) (Pool::conversation_cells / Pool::block_cells));
+        const char* why = four::verify_shared_binding(owners, g, o.max_context, orin_shared.backing,
+            [&](const strata::core::QsaState& q) -> int {
+                if (cudaMemcpy(map_read.data(), q.page_table, map_read.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+                for (const int32_t v : map_read) if (v != -1) return 1;
+                return 0;
+            }, binding);
+        if (why) { std::fprintf(stderr, "strata: four-slot probe: shared binding refused: %s\n", why); return 1; }
+        std::fprintf(stderr, "strata: four-slot binding: qsa_layers=%u payload_arrays=%u payload_bytes=%llu "
+            "shared_slots=4 maps=%u logical_pages=%llu physical_slots=%llu maps_empty=1\n",
+            binding.layers, binding.arrays, (unsigned long long) binding.payload_bytes, binding.maps,
+            (unsigned long long) binding.logical_pages, (unsigned long long) binding.physical_slots);
+        Prefill::disarm_default_cpu_share();
+        const uint64_t floor = (uint64_t) o.vram_reserve_mib << 20;
+        auto memory = [&](const char* point, uint64_t extra, Facts* sample = nullptr) {
+            const auto f = strata::core::admission::read_facts(primary_device);
+            if (sample) *sample = f;
+            const uint64_t reserve = std::max(floor, f.reserve);
+            if (sample || extra || !f.ok || !f.unified || !two::has_room(f.ram_available, f.device_free, reserve, extra))
+                std::fprintf(stderr, "strata: four-slot memory %s: host=%llu device=%llu planned=%llu reserve=%llu\n",
+                    point, (unsigned long long) f.ram_available, (unsigned long long) f.device_free,
+                    (unsigned long long) extra, (unsigned long long) reserve);
+            if (!f.ok || !f.unified || !two::has_room(f.ram_available, f.device_free, reserve, extra)) {
+                err = std::string("shared-pool reserve/admission failed at ") + point; return false;
+            }
+            return true;
+        };
+        auto fatal = [&](const char* fallback) { four::failstop(err.empty() ? fallback : err.c_str()); };
+        two::BackendSpend backend;
+        auto charge = [&](const char* label, unsigned b, const Facts& from, const Facts& to, uint64_t price) {
+            const auto drop = [](uint64_t a, uint64_t z) { return a > z ? a - z : 0; };
+            const bool ok = backend.charge(from.ram_available, to.ram_available, from.device_free, to.device_free, price);
+            std::fprintf(stderr, "strata: four-slot spend %s slot=%u priced=%llu host_drop=%llu device_drop=%llu backend_remaining=%llu%s\n",
+                label, b, (unsigned long long) price, (unsigned long long) drop(from.ram_available,to.ram_available),
+                (unsigned long long) drop(from.device_free,to.device_free), (unsigned long long) backend.remaining,
+                ok ? "" : " EXCEEDED");
+            if (!ok) { err = std::string("backend allowance exceeded at ") + label; fatal(label); }
+        };
+        // These execution objects bind once to private session views. PLE host
+        // storage outlives them; the shared payload outlives both arrays.
+        std::array<std::vector<float>,3> ple_host;
+        std::array<Prefill,4> pf;
+        std::array<Verifier,4> vf;
+        strata::core::VerifyHits vh;
+        vh.d_res = d_res; vh.h_res = host_res.data(); vh.cache_base = thits.cache_base;
+        vh.blob = thits.blob; vh.slot_off = xcache.slot_offsets(); vh.n_slots = xcache.slots();
+        const auto* head = native_head.loaded() ? &native_head : nullptr;
+        std::array<uint64_t,4> pf_bytes{}, vf_bytes{}, run_bytes{};
+        uint64_t pf_total = 0, vf_total = 0;
+        for (unsigned b = 0; b < owners.size(); ++b) {
+            pf_bytes[b] = Prefill::bytes_needed_owned(g, *owners[b], o.prefill_chunk, true);
+            if (!pf_bytes[b] || !vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err) || !vf_bytes[b]) {
+                std::fprintf(stderr, "strata: four-slot execution pricing failed: %s\n", err.c_str()); return 1;
+            }
+            pf_total = sat_add(pf_total, pf_bytes[b]); vf_total = sat_add(vf_total, vf_bytes[b]);
+            run_bytes[b] = sat_add(pf_bytes[b], vf_bytes[b]);
+        }
+        const uint64_t ple_emb = (uint64_t) strata::kernels::NG_N_EMBD * sizeof(float);
+        const uint64_t ple_scratch = strata::core::ple_run_scratch_bytes();
+        auto rounded = [](uint64_t n) { constexpr uint64_t G = 2ull << 20; return (n + G - 1) & ~(G - 1); };
+        // Two ledger vectors (free list and maps), one upload staging map,
+        // request input, token histories and a bounded output buffer.
+        constexpr uint64_t host_budget = 32ull << 20;
+        const uint64_t private_budget = host_budget + 3 * (ple_emb + rounded(ple_emb) + rounded(ple_scratch));
+        const uint64_t execution_budget = sat_add(private_budget, sat_add(sat_add(pf_total, vf_total), backend.remaining));
+        Facts start, prior, after;
+        if (!memory("before execution", execution_budget, &start)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        Pool pool;
+        std::vector<int32_t> map(Pool::conversation_cells / Pool::block_cells);
+        std::array<Pool::Handle,4> handles{};
+        std::array<two::History,4> history;
+        std::vector<int32_t> output;
+        output.reserve(Pool::conversation_cells);
+        for (auto& h : history) h.committed.reserve(Pool::conversation_cells);
+        for (unsigned b = 1; b < owners.size(); ++b) {
+            auto& s = *owners[b];
+            ple_host[b-1].resize((size_t) strata::kernels::NG_N_EMBD);
+            if (cudaMalloc(&orin_shared.ple_emb[b-1], ple_emb) != cudaSuccess ||
+                cudaMalloc(&orin_shared.ple_scratch[b-1], ple_scratch) != cudaSuccess) {
+                std::fprintf(stderr, "strata: four-slot private PLE allocation refused\n"); return 1;
+            }
+            s.ple = ss.ple;
+            s.ple.hist = s.ple_hist; s.ple.token = &s.ple_token; s.ple.prev = s.ple_prev;
+            s.ple.emb_host = ple_host[b-1].data();
+            s.ple.emb_dev = (float*) orin_shared.ple_emb[b-1];
+            s.ple.scratch = (float*) orin_shared.ple_scratch[b-1];
+        }
+        auto sync = [&] { return cudaDeviceSynchronize() == cudaSuccess; };
+        auto reset = [&](unsigned b) {
+            auto& s = *owners[b];
+            // Clear the device's logical map before releasing anything to the
+            // ledger. session_zero only resets private sequence state here.
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                const auto& q = s.qsa_states[s.qsa_ord0 + j];
+                if (!q.kv_shared_q8 || q.n_pages != (int64_t) map.size() || !q.page_table ||
+                    cudaMemsetAsync(q.page_table, 0xff, map.size()*sizeof(int32_t), main_cs) != cudaSuccess) return false;
+            }
+            strata::core::session_zero(s, g, nullptr, main_cs);
+            return sync();
+        };
+        auto step = [&](unsigned b, int32_t token, int64_t pos, int32_t& next) {
+            if (pos % 64 == 0 && !memory("decode boundary", 0)) return false;
+            drive.d.plan = vf[b].plan_sink();
+            drive.d.pcie_num = 256;
+            drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+            const auto cpu0 = drive.d.multi_entries;
+            if (!vf[b].run(1, &token, pos, &drive_pool_multi, &drive, &next, err) || drive.d.failed) {
+                if (drive.d.failed && drive.d.fail) err = drive.d.fail;
+                return false;
+            }
+            if (vf[b].nonfinite_row() >= 0 || next < 0 || next >= g.n_vocab || cpu0 != drive.d.multi_entries) {
+                err = "invalid verifier output or unexpected CPU expert dispatch"; return false;
+            }
+            return vf[b].commit(1, err) && sync();
+        };
+        if (!sync() || !memory("after private PLE and host state", 0, &prior)) fatal("private PLE completion");
+        charge("private", 0, start, prior, private_budget);
+        std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.empty() ? 0 : o.tokens.front());
+        uint64_t future = sat_add(pf_total, vf_total);
+        for (unsigned b = 0; b < owners.size(); ++b) {
+            future -= run_bytes[b];
+            if (!memory("before owner", sat_add(sat_add(run_bytes[b],future),backend.remaining))) fatal("before owner");
+            Pool::Ticket ticket;
+            Pool::Handle h;
+            if (!pool.acquire(b, (uint32_t) warm.size()+1, ticket, h)) fatal("warmup reservation");
+            four::MapTransaction reserve(pool,ticket);
+            if (!reset(b)) reserve.fail("warmup initial zero");
+            reserve.install(*owners[b],0,map);
+            Facts prefill_done, verifier_init_done, warm_done;
+            if (!pf[b].init(wt,g,*owners[b],srcp,&xcache,host_res.data(),o.prefill_chunk,main_cs,err) ||
+                !pf[b].run(warm.data(),o.prefill_chunk,0,err) || !sync() ||
+                !memory("after prefill",0,&prefill_done)) fatal("prefill init or warmup");
+            charge("prefill", b, prior, prefill_done, pf_bytes[b]);
+            if (!memory("before verifier",sat_add(sat_add(vf_bytes[b],future),backend.remaining)) ||
+                !vf[b].init(wt,g,*owners[b],vh,head,2,err) || !sync() ||
+                !memory("after verifier init",0,&verifier_init_done)) fatal("verifier init");
+            charge("verifier", b, prefill_done, verifier_init_done, vf_bytes[b]);
+            if (!memory("before verifier warmup",sat_add(future,backend.remaining))) fatal("before verifier warmup");
+            strata::kernels::SamplerParams greedy;
+            greedy.greedy = true; greedy.temperature = 0.0f;
+            vf[b].set_sampling(greedy);
+            vf[b].set_pcie_mode(1);
+            int32_t next = -1;
+            if (!step(b,(int32_t) warm.back(),o.prefill_chunk,next)) fatal("verifier warmup");
+            reserve.finish();
+            if (!pool.release(h,ticket)) fatal("warmup release reservation");
+            four::MapTransaction clear(pool,ticket);
+            if (!reset(b)) clear.fail("warmup clear");
+            clear.finish();
+            if (!memory("after owner warmup",0,&warm_done)) fatal("after owner warmup");
+            charge("warmup", b, verifier_init_done, warm_done, 0);
+            if (!memory("after owner accounting",sat_add(future,backend.remaining))) fatal("after owner accounting");
+            prior = warm_done;
+        }
+        if (pool.allocated_pages() || !memory("READY",backend.remaining,&after)) fatal("READY accounting");
+        charge("final", 0, prior, after, 0);
+        if (!two::within_spend(start.ram_available,after.ram_available,execution_budget) ||
+            !two::within_spend(start.device_free,after.device_free,execution_budget)) fatal("execution total spend");
+        std::fprintf(stderr, "strata: four-slot ready: slots=4 physical_cells=%u physical_pages=%u logical_cells=%u "
+            "payload_bytes=%llu session_bytes=%llu prefill_bytes=%llu verifier_bytes=%llu backend_remaining=%llu\n",
+            pool.usable_physical_cells(),pool.physical_page_count(),Pool::conversation_cells,
+            (unsigned long long) orin_shared.backing.bytes,(unsigned long long) (4*orin_shared.arena_bytes),
+            (unsigned long long) pf_total,(unsigned long long) vf_total,(unsigned long long) backend.remaining);
+        std::printf("POOL_READY 4 %u %u\n",Pool::physical_cells,Pool::conversation_cells);
+        std::string line;
+        // 262144 decimal token IDs and commas, plus the fixed request fields.
+        constexpr size_t max_line = (size_t) Pool::conversation_cells * 12 + 64;
+        auto pages = [](uint32_t n) { return (n + Pool::block_cells - 1) / Pool::block_cells; };
+        while (four::read_line(std::cin,line,max_line)) {
+            four::Request r;
+            if (!four::parse(line,Pool::conversation_cells,g.n_vocab,r)) { std::printf("POOL_ERR invalid_request\n"); continue; }
+            if (r.command == four::Command::quit) break;
+            const unsigned b = r.slot;
+            auto& h = handles[b];
+            auto& hist = history[b];
+            Pool::Ticket ticket;
+            if (!sync() || !memory("request",0)) fatal("request boundary");
+            if (r.command == four::Command::acquire) {
+                Pool::Handle next;
+                if (!pool.acquire(b,0,ticket,next)) { std::printf("POOL_ERR invalid_request\n"); continue; }
+                four::MapTransaction tx(pool,ticket);
+                if (!reset(b)) tx.fail("new slot reset");
+                tx.finish(); h = next;
+                hist.committed.clear(); hist.next = -1;
+                std::printf("POOL_NEW %u %llu\n",b,(unsigned long long) h.generation);
+                continue;
+            }
+            if (!pool.valid(h) || h.generation != r.generation) { std::printf("POOL_ERR stale\n"); continue; }
+            if (r.command == four::Command::drop) {
+                if (!pool.release(h,ticket)) fatal("release reservation");
+                four::MapTransaction tx(pool,ticket);
+                if (!reset(b)) tx.fail("drop slot reset");
+                tx.finish(); h = {};
+                hist.committed.clear(); hist.next = -1;
+                std::printf("POOL_DROP %u %llu\n",b,(unsigned long long) r.generation);
+                continue;
+            }
+            if (!four::extends(hist.committed,r.prompt)) { std::printf("POOL_ERR prefix\n"); continue; }
+            const auto t0 = Clock::now();
+            const uint32_t reused = pool.cells(h), pn = (uint32_t) r.prompt.size(), target = pn+r.new_tokens;
+            if (reused != hist.committed.size()) fatal("model and ledger occupancy disagree");
+            if (target > Pool::conversation_cells || pages(target)-pages(reused) > pool.free_pages()) {
+                std::printf("POOL_ERR capacity\n"); continue;
+            }
+            output.clear();
+            uint32_t nonidentity = 0;
+            const auto cpu0 = drive.d.multi_entries, gpu0 = drive.d.pcie_experts;
+            if (target != reused) {
+                if (!pool.grow(h,target,ticket)) fatal("growth reservation");
+                four::MapTransaction tx(pool,ticket);
+                nonidentity = tx.install(*owners[b],pages(reused),map);
+                int32_t next = hist.next;
+                if (pn > reused) {
+                    for (int64_t pos = reused; pos < (int64_t) pn-1; pos += o.prefill_chunk) {
+                        const auto n = std::min<int64_t>(o.prefill_chunk,(int64_t) pn-1-pos);
+                        if (!memory("prefill chunk",0) || !pf[b].run(r.prompt.data()+pos,n,pos,err) || !sync()) fatal("prefill chunk");
+                    }
+                    if (!step(b,(int32_t) r.prompt.back(),pn-1,next)) fatal("prompt last token");
+                }
+                for (uint32_t i = 0; i < r.new_tokens; ++i) {
+                    const int32_t tok = next;
+                    if (tok < 0 || tok >= g.n_vocab || !step(b,tok,pn+i,next)) fatal("decode token");
+                    output.push_back(tok);
+                }
+                if (!memory("commit request",0)) fatal("request completion");
+                tx.finish();
+                hist.committed.assign(r.prompt.begin(),r.prompt.end());
+                hist.committed.insert(hist.committed.end(),output.begin(),output.end());
+                hist.next = next;
+            }
+            if (pool.cells(h) != target || hist.committed.size() != target) fatal("invalid committed occupancy");
+            std::fprintf(stderr, "strata: four-slot commit slot=%u generation=%llu old_pages=%u new_pages=%u nonidentity_new=%u assigned_pages=%u\n",
+                b,(unsigned long long) h.generation,pages(reused),pages(target),nonidentity,pool.allocated_pages());
+            std::fprintf(stderr, "strata: four-slot dispatch slot=%u cpu_entries=%lld gpu_expert_groups=%lld\n",
+                b,(long long) (drive.d.multi_entries - cpu0),(long long) (drive.d.pcie_experts - gpu0));
+            for (int32_t tok : output) std::printf("POOL_T %u %d\n",b,tok);
+            const auto ms = std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+            std::printf("POOL_DONE %u %llu %u %u %u %u %u %u %u %.6f\n",b,(unsigned long long) h.generation,pn,reused,
+                r.new_tokens,pool.cells(handles[0]),pool.cells(handles[1]),pool.cells(handles[2]),pool.cells(handles[3]),ms);
+        }
+        drive.d.plan = nullptr;
+        if (!sync()) fatal("shutdown fence");
+        return 0;
+    }
+#endif
     if (o.orin_two_owner_probe) {
         namespace two = strata::program::orin_two_owner;
         using strata::core::SessionState;

@@ -906,9 +906,9 @@ static uint64_t qsa_state_bytes_impl(const ModelGeometry& g, int64_t max_cells, 
         p.pooled_rows = max_cells / s.idx_block + 2;
     } else p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!shared && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
-        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+        n += shared ? 0 : kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
+                                        g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots); shared mode keeps them in the session payload
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -1197,12 +1197,22 @@ void qsa_rope_release_registration(QsaState& st) {
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
+    if (st.kv_shared_q8) {
+        // The caller owns map invalidation and fencing. Other slots may own
+        // any physical page, so only clear the private indexer data.
+        auto zero = [&](float* dst, size_t count) {
+            const auto e = cudaMemsetAsync(dst, 0, count * sizeof(float), cs);
+            if (e != cudaSuccess) cleanup_failstop("shared Q8 indexer reset", (uintptr_t) dst, (long long) e);
+        };
+        zero(st.idx_tail, (size_t)(s.idx_block - 1) * s.idx_dim);
+        zero(st.idx_dead, (size_t)s.idx_dim);
+        zero(st.idx_pooled, (size_t)st.idx_pooled_rows * s.idx_dim);
+        return;
+    }
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
-    if (st.kv_shared_q8) {
-        // The pages can belong to other sessions; only private indexer state is reset.
-    } else if (st.kv_hybrid) {
+    if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
