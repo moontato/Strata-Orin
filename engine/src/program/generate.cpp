@@ -14087,7 +14087,7 @@ int main(int argc, char** argv) {
             for (int64_t j = 0; j < s.qsa_alloc; ++j) {
                 const auto& q = s.qsa_states[s.qsa_ord0 + j];
                 if (!q.kv_shared_q8 || q.n_pages != (int64_t) map.size() || !q.page_table ||
-                    cudaMemsetAsync(q.page_table, 0xff, map.size()*sizeof(int32_t), main_cs) != cudaSuccess) return false;
+                    cudaMemsetAsync(q.page_table, 0xff, map.size()*sizeof(int32_t), static_cast<cudaStream_t>(main_cs)) != cudaSuccess) return false;
             }
             strata::core::session_zero(s, g, nullptr, main_cs);
             return sync();

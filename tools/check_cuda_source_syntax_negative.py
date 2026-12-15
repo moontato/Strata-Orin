@@ -22,6 +22,9 @@ GEN = ENGINE / "src" / "program" / "generate.cpp"
 TOOL = Path(__file__).resolve().parent / "check_cuda_source_syntax.py"
 
 MUTATIONS = [
+    ("the Orin page-table reset passes an untyped stream to CUDA",
+     "cudaMemsetAsync(q.page_table, 0xff, map.size()*sizeof(int32_t), static_cast<cudaStream_t>(main_cs))",
+     "cudaMemsetAsync(q.page_table, 0xff, map.size()*sizeof(int32_t), main_cs)"),
     ("the diagnostic's quotes as they were committed (a string literal closes early and the rest leaks into the expression)",
      'std::fprintf(stderr, "strata generate: STRATA_MEM_ADMIT=\'%s\' is neither \'strict\' nor \'advisory\': no memory admission runs\\n", adm_env);',
      'std::fprintf(stderr, "strata generate: STRATA_MEM_ADMIT="%s" is neither "strict" nor "advisory": no memory admission runs\\n", adm_env);'),

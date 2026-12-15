@@ -154,7 +154,7 @@ RUNTIME_HEADER_HEAD = """#pragma once
 #define CUDA_VERSION 13020
 
 struct dim3 { unsigned x = 1, y = 1, z = 1; dim3() {} dim3(unsigned a, unsigned b = 1, unsigned c = 1) : x(a), y(b), z(c) {} };
-typedef void* cudaStream_t; typedef void* cudaEvent_t; typedef void* cudaGraph_t; typedef void* cudaGraphExec_t;
+typedef struct CUstream_st* cudaStream_t; typedef void* cudaEvent_t; typedef void* cudaGraph_t; typedef void* cudaGraphExec_t;
 typedef void* cudaGraphNode_t; typedef void* cudaSurfaceObject_t; typedef void* cudaArray_t;
 typedef void* cudaMipmappedArray_t; typedef void* cudaMemPool_t; typedef void* cudaContext_t;
 typedef unsigned long long cudaDeviceptr_t;
