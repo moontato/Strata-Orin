@@ -8,14 +8,19 @@
 - `OrinSharedKvPool` is the bounded host ledger; it is not a CUDA allocator. No allocation on ledger operations after construction, no eviction, no prefix as identity, and no release on a stale generation. A pending reservation is recorded before device work. Once submitted, it can only publish after a fence or fail closed. An uncertain write permanently poisons the ledger. Callers serialize all transactions and device work; tickets are not a substitute for that synchronization.
 - The standalone native probe allocates and touches one 5,536,481,280-byte root for Q4-Lite's ten native QSA layers. It gives each layer disjoint K, V, K scale, and V scale ranges in the root. Every slot retains a distinct fixed-address page table; only its values change at fenced boundaries. It links the unchanged production INT8 append/gather code in `engine/src/kernels/cuda/kv_q8.cu`. All eight graphs (one append and one gather per slot, spanning ten layers) are captured before the assignments and not recaptured when a slot grows, resets, or is reused.
 
-The device probe checks a fully assigned four-way split, denial without mutation, release and transfer to a two-at-limit split, recycled-page write and retained-owner reads, then reset and growth inside the tail of an already reserved page. Device tables are read back after each map transaction. It checks sampled K and V as exact FP16 values, and reads back actual code/scale addresses independently of gather. It writes the full startup allocation and tests sampled cells after assignment; it **does not** fill every page with model state or prove model token occupancy. Device failures with uncertain completion exit nonzero without freeing or reusing affected bindings; ordinary startup allocation denial unwinds settled allocations. The guarded qualification wrapper also applies the 32 GiB startup and 8 GiB active abort floors, a startup spend check (explicit payload and I/O plus 1 GiB opaque allowance), production exclusion, process watchdogs, and owned unit/cgroup cleanup.
+The device probe checks a fully assigned four-way split, denial without mutation, release and transfer to a two-at-limit split, recycled-page write and retained-owner reads, then reset and growth inside the tail of an already reserved page. Device tables are read back after each map transaction. It checks sampled K and V as exact FP16 values, and reads back actual code/scale addresses independently of gather. It writes a nonzero pattern across the full startup allocation and verifies both ends of all 40 carved K/V and scale ranges. A successful touch/readback is not a byte-for-byte explanation of the overlapping CUDA/host/cgroup gauges. The probe **does not** fill every page with model state or prove model token occupancy. Device failures with uncertain completion exit nonzero without freeing or reusing affected bindings; ordinary startup allocation denial unwinds settled allocations. The guarded qualification wrapper also applies the 32 GiB startup and 8 GiB active abort floors, a startup spend check (explicit payload and I/O plus 1 GiB opaque allowance), production exclusion, process watchdogs, and owned unit/cgroup cleanup.
 
-A host-only test of the ledger can be run from the source root:
+The first native attempt (`f51a3ef71`) compiled but stopped at the first gather with `misaligned address`. The SM87 gather stores `ushort4` (8-byte alignment); the probe's old offsets `303124` and `313364` were 4 modulo 8 in slots 0 and 2. Both slot strides and suballocations are now aligned to 16 bytes. The stride is 323,616 bytes, with gather output offsets 303,136 and 313,376; the padding adds 48 bytes across the four slots and does not change K/V capacity. Neither the production kernel nor the inference allocator was changed.
+
+Host-only tests of the ledger and I/O layout can be run from the source root:
 
 ```sh
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include \
   tools/test_orin_shared_kv_pool.cpp -o "$TMPDIR/test-orin-shared-kv-pool"
 "$TMPDIR/test-orin-shared-kv-pool"
+c++ -std=c++17 -O2 -Wall -Wextra -Werror tools/test_orin_shared_kv_smoke_layout.cpp \
+  -o "$TMPDIR/test-orin-kv-smoke-layout"
+"$TMPDIR/test-orin-kv-smoke-layout"
 ```
 
 ## Next engine binding gate

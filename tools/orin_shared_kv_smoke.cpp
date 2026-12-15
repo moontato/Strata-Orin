@@ -5,6 +5,7 @@
 #include "strata/core/orin_shared_kv_pool.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "orin_shared_kv_smoke_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,8 +28,15 @@ constexpr size_t Codes = Pool::physical_cells * Values;
 constexpr size_t Scales = Codes / KV_Q8_GROUP * sizeof(uint16_t);
 constexpr size_t Payload = Layers * (2 * Codes + 2 * Scales);
 constexpr size_t MapPages = Pool::conversation_cells / Pool::block_cells;
+constexpr auto Io = strata::orin_kv_smoke::slot_layout(MapPages, kStepCount, Layers * Values);
+constexpr size_t IoAlign = strata::orin_kv_smoke::kIoAlignment;
+constexpr size_t IoBytes = Pool::slot_count * Io.stride;
+constexpr uint8_t Touch = 0xa5;
 static_assert(Layers == 10 && Values == 512 && Geo.head_dim == 256 && Payload == 5536481280ull);
 static_assert(Codes % 256 == 0 && Scales % 256 == 0 && MapPages * Pool::block_cells == Pool::conversation_cells);
+static_assert(IoAlign >= alignof(ushort4) && IoAlign >= alignof(uint4));
+static_assert((Values * sizeof(uint16_t)) % IoAlign == 0 && (Values * sizeof(float)) % IoAlign == 0);
+static_assert(Io.stride % IoAlign == 0 && IoBytes == 1294464);
 
 [[noreturn]] void unsafe(cudaError_t e, const char* at) {
     std::fprintf(stderr, "shared KV smoke: unsafe CUDA failure at %s: %s\n", at, cudaGetErrorString(e));
@@ -80,36 +88,52 @@ public:
         check(prop.integrated && prop.major == 8 && prop.minor == 7, "standalone probe requires integrated SM87");
         gpu(cudaSetDevice(0), "configure device");
         check(s_.page_size == Pool::block_cells, "native resident page granule disagrees with ledger");
-        static_assert(SlotIoBytes % 4 == 0);
-        constexpr auto budget = Payload + Pool::slot_count * SlotIoBytes + GiB;
+        constexpr auto budget = Payload + IoBytes + GiB;
         const auto before = memory("before allocation", budget);
         alloc(backing_, Payload);
-        // Write the whole 5.15625 GiB, not only the samples exercised later.
-        gpu(cudaMemset(backing_, 0, Payload), "touch entire K/V allocation");
+        check(reinterpret_cast<uintptr_t>(backing_) % IoAlign == 0, "unaligned K/V root");
+        // Write a nonzero pattern across the full root. Read both ends of each
+        // carved range to attest the touch without treating an UMA gauge as a byte ledger.
+        gpu(cudaMemset(backing_, Touch, Payload), "touch entire K/V allocation");
         gpu(cudaDeviceSynchronize(), "physical commitment");
-        memory("payload committed", Pool::slot_count * SlotIoBytes + GiB);
+        memory("payload committed", IoBytes + GiB);
+        unsigned verified_edges = 0;
         for (size_t l = 0; l < Layers; ++l) {
             auto* p = backing_ + l * (2 * Codes + 2 * Scales);
             layers_[l] = {reinterpret_cast<int8_t*>(p), reinterpret_cast<int8_t*>(p + Codes),
                           reinterpret_cast<uint16_t*>(p + 2 * Codes), reinterpret_cast<uint16_t*>(p + 2 * Codes + Scales)};
+            for (size_t length : {Codes, Codes, Scales, Scales}) {
+                for (size_t at : {size_t{0}, length - 1}) {
+                    uint8_t value = 0;
+                    gpu(cudaMemcpy(&value, p + at, 1, cudaMemcpyDeviceToHost), "read K/V touch sentinel");
+                    check(value == Touch, "K/V touch sentinel mismatch");
+                    ++verified_edges;
+                }
+                p += length;
+            }
         }
-        alloc(io_, Pool::slot_count * SlotIoBytes);
+        std::printf("PAYLOAD_TOUCH bytes=%zu verified_range_edges=%u pattern=a5\n", Payload, verified_edges);
+        alloc(io_, IoBytes);
         gpu(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "probe stream");
         for (size_t i = 0; i < slots_.size(); ++i) {
-            auto* p = io_ + i * SlotIoBytes;
-            auto take = [&p](size_t bytes) { auto* at = p; p += bytes; return at; };
+            auto* p = io_ + i * Io.stride;
+            auto take = [p](size_t offset) {
+                check(reinterpret_cast<uintptr_t>(p + offset) % IoAlign == 0, "unaligned graph I/O pointer");
+                return p + offset;
+            };
             auto& slot = slots_[i];
-            slot.map = reinterpret_cast<int32_t*>(take(MapPages * sizeof(int32_t)));
-            slot.step = reinterpret_cast<int32_t*>(take(kStepCount * sizeof(int32_t)));
-            slot.id = reinterpret_cast<int32_t*>(take(sizeof(int32_t)));
-            slot.k = reinterpret_cast<float*>(take(Layers * Values * sizeof(float)));
-            slot.v = reinterpret_cast<float*>(take(Layers * Values * sizeof(float)));
-            slot.out_k = reinterpret_cast<uint16_t*>(take(Layers * Values * sizeof(uint16_t)));
-            slot.out_v = reinterpret_cast<uint16_t*>(take(Layers * Values * sizeof(uint16_t)));
-            check(p == io_ + (i + 1) * SlotIoBytes, "slot I/O carve mismatch");
+            slot.map = reinterpret_cast<int32_t*>(take(Io.map));
+            slot.step = reinterpret_cast<int32_t*>(take(Io.step));
+            slot.id = reinterpret_cast<int32_t*>(take(Io.id));
+            slot.k = reinterpret_cast<float*>(take(Io.k));
+            slot.v = reinterpret_cast<float*>(take(Io.v));
+            slot.out_k = reinterpret_cast<uint16_t*>(take(Io.out_k));
+            slot.out_v = reinterpret_cast<uint16_t*>(take(Io.out_v));
             gpu(cudaMemset(slot.map, 0xff, MapPages * sizeof(int32_t)), "initialize private map");
         }
         gpu(cudaDeviceSynchronize(), "map initialization");
+        std::printf("IO_LAYOUT alignment=%zu slot_stride=%zu out_k_offset=%zu out_v_offset=%zu validated_slots=%u\n",
+                    IoAlign, Io.stride, Io.out_k, Io.out_v, Pool::slot_count);
         for (auto& slot : slots_) { capture(slot, true); capture(slot, false); }
         const auto after = memory("graphs captured");
         auto drop = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
@@ -117,7 +141,7 @@ public:
               "observed startup spend exceeded payload, I/O, and opaque allowance");
         std::printf("READY slots=%u physical_cells=%u physical_pages=%u max_conversation=%u payload_bytes=%zu "
                     "io_bytes=%zu capture_count=%u\n", Pool::slot_count, Pool::physical_cells, pool_.physical_page_count(),
-                    Pool::conversation_cells, Payload, Pool::slot_count * SlotIoBytes, captures_);
+                    Pool::conversation_cells, Payload, IoBytes, captures_);
     }
 
     void exercise() {
@@ -206,8 +230,6 @@ public:
     ~Probe() { close(); }
     unsigned checks() const { return checks_; }
 private:
-    static constexpr size_t SlotIoBytes = (MapPages + kStepCount + 1) * sizeof(int32_t) +
-                                         Layers * Values * 2 * (sizeof(float) + sizeof(uint16_t));
     static void alloc(uint8_t*& ptr, size_t n) {
         void* p = nullptr;
         const auto e = cudaMalloc(&p, n);
@@ -293,8 +315,7 @@ private:
         gpu(cudaMemcpy(slot.k, kh_.data(), kh_.size()*sizeof(float), cudaMemcpyHostToDevice), "write K input");
         gpu(cudaMemcpy(slot.v, vh_.data(), vh_.size()*sizeof(float), cudaMemcpyHostToDevice), "write V input");
         gpu(cudaDeviceSynchronize(), "publish inputs before nonblocking append stream");
-        gpu(cudaGraphLaunch(slot.write, stream_), "launch real INT8 append graph");
-        gpu(cudaStreamSynchronize(stream_), "fence append graph");
+        run_graph(slot.write, "append", i, pos);
         read_check(i, pos, tag);
         // Check actual code and scale addresses independently of gather. A matching
         // bug in append and gather cannot make the expected physical byte move pass.
@@ -316,14 +337,20 @@ private:
         select(i, pos);
         const auto& slot = slots_[i];
         gpu(cudaDeviceSynchronize(), "publish selection before nonblocking gather stream");
-        gpu(cudaGraphLaunch(slot.read, stream_), "launch real INT8 gather graph");
-        gpu(cudaStreamSynchronize(stream_), "fence gather graph");
+        run_graph(slot.read, "gather", i, pos);
         gpu(cudaMemcpy(kr_.data(), slot.out_k, kr_.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost), "read K output");
         gpu(cudaMemcpy(vr_.data(), slot.out_v, vr_.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost), "read V output");
         for (size_t j = 0; j < kr_.size(); ++j)
             check(kr_[j] == f16_from_f32(value(j,tag,false)) && vr_[j] == f16_from_f32(value(j,tag,true)),
                   "readback mismatch after append or slot handoff");
         ++checks_;
+    }
+    void run_graph(cudaGraphExec_t graph, const char* op, uint32_t slot, uint32_t pos) {
+        char where[100];
+        std::snprintf(where, sizeof(where), "launch %s graph slot=%u pos=%u", op, slot, pos);
+        gpu(cudaGraphLaunch(graph, stream_), where);
+        std::snprintf(where, sizeof(where), "fence %s graph slot=%u pos=%u", op, slot, pos);
+        gpu(cudaStreamSynchronize(stream_), where);
     }
     QsaShapes s_ = strata::core::qsa_shapes(Geo);
     Pool pool_;
@@ -340,6 +367,8 @@ private:
 } // namespace
 
 int main() {
+    // Keep the last completed stage before any fail-stop diagnostic in the log.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     try {
         Probe p;
         p.open(); p.exercise(); p.close();
