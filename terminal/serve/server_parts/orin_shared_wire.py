@@ -1,0 +1,350 @@
+"""Private, serialized Orin wire transport; not an HTTP scheduler.
+
+The caller owns scheduling and slot leases: it must serialize complete transactions
+(including a run through its terminal event), without waiting indefinitely for this
+client. Concurrent/interleaved calls are rejected, not queued. A run is accepted
+before its first event is read, so a caller can withhold headers until preflight.
+Use binary subprocess pipes, with stderr separately drained or redirected by the
+caller. On any wire error the child is killed and this client cannot be reused.
+"""
+
+import math
+import os
+import select
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+
+
+CAPACITY = 524288
+VOCAB = 262144
+_MAX_FRAME = 128
+_ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))
+
+
+class WireError(RuntimeError):
+    """The transport failed permanently; its child must not be reused."""
+
+
+class Refused(RuntimeError):
+    """A preflight refusal, before acceptance and without any stream events."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str  # poll, token, done, cancelled
+    token: int | None = None
+    prompt: int | None = None
+    reused: int | None = None
+    generated: int | None = None
+    occupied: int | None = None
+
+
+class _Lease:
+    def __init__(self, owner, slot, generation):
+        self._owner, self._slot, self._generation = owner, slot, generation
+        self._live = True
+
+
+class Client:
+    """Own a Popen with binary stdin/stdout pipes. Close it even on abandonment."""
+
+    def __init__(self, process):
+        if process.stdin is None or process.stdout is None:
+            raise ValueError("binary stdin and stdout pipes required")
+        self._process = process
+        self._in = process.stdin.fileno()
+        self._out = process.stdout.fileno()
+        os.set_blocking(self._in, False)
+        os.set_blocking(self._out, False)
+        self._buffer = b""
+        self._lock = threading.Lock()
+        self._state = "starting"
+        self._slots = [None] * 4
+        self._run = None
+
+    def _enter(self, timeout):
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("concurrent wire operation")
+        return time.monotonic() + timeout
+
+    def _fail(self, message):
+        self._state = "failed"
+        for lease in self._slots:
+            if lease is not None:
+                lease._live = False
+        try:
+            self._process.kill()
+        except ProcessLookupError:
+            pass
+        raise WireError(message)
+
+    def _wait(self, fd, writing, deadline):
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._fail("wire timeout")
+            try:
+                r, w, _ = select.select([] if writing else [fd], [fd] if writing else [], [], remaining)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                self._fail("wire select failed")
+            if r or w:
+                return
+            self._fail("wire timeout")
+
+    def _write(self, frame, deadline):
+        data = memoryview(frame.encode("ascii") + b"\n")
+        while data:
+            self._wait(self._in, True, deadline)
+            try:
+                count = os.write(self._in, data)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                self._fail("wire write failed")
+            if not count:
+                self._fail("wire write failed")
+            data = data[count:]
+
+    def _read(self, deadline):
+        while b"\n" not in self._buffer:
+            if len(self._buffer) > _MAX_FRAME:
+                self._fail("oversized wire frame")
+            self._wait(self._out, False, deadline)
+            try:
+                chunk = os.read(self._out, _MAX_FRAME + 1 - len(self._buffer))
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                self._fail("wire read failed")
+            if not chunk:
+                self._fail("wire EOF")
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        if len(line) > _MAX_FRAME:
+            self._fail("oversized wire frame")
+        try:
+            return line.decode("ascii")
+        except UnicodeDecodeError:
+            self._fail("non-ASCII wire frame")
+
+    def _expect_idle(self):
+        if self._state != "idle" or self._run is not None:
+            raise RuntimeError("client not idle")
+
+    def _lease(self, lease):
+        if not isinstance(lease, _Lease) or lease._owner is not self or not lease._live or self._slots[lease._slot] is not lease:
+            raise ValueError("invalid lease")
+
+    def ready(self, timeout):
+        deadline = self._enter(timeout)
+        try:
+            if self._state != "starting":
+                raise RuntimeError("ready already attempted")
+            if self._read(deadline) != "S_READY 1 4 524288 262144":
+                self._fail("invalid ready frame")
+            self._state = "idle"
+        finally:
+            self._lock.release()
+
+    def new(self, timeout):
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            try:
+                slot = self._slots.index(None)
+            except ValueError:
+                raise RuntimeError("no free slots") from None
+            self._write(f"S_NEW {slot}", deadline)
+            fields = self._read(deadline).split(" ")
+            if len(fields) != 3 or fields[:2] != ["S_NEW", str(slot)]:
+                self._fail("invalid new frame")
+            gen = self._number(fields[2], 1, (1 << 64) - 1)
+            lease = _Lease(self, slot, gen)
+            self._slots[slot] = lease
+            return lease
+        finally:
+            self._lock.release()
+
+    def _number(self, text, low, high):
+        if not text.isascii() or not text.isdigit() or len(text) > 20 or (len(text) > 1 and text[0] == "0"):
+            self._fail("invalid wire number")
+        value = int(text)
+        if not low <= value <= high:
+            self._fail("wire number out of range")
+        return value
+
+    def drop(self, lease, timeout):
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._lease(lease)
+            suffix = f"{lease._slot} {lease._generation}"
+            self._write("S_DROP " + suffix, deadline)
+            if self._read(deadline) != "S_DROP " + suffix:
+                self._fail("invalid drop frame")
+            lease._live = False
+            self._slots[lease._slot] = None
+        finally:
+            self._lock.release()
+
+    def run(self, lease, prompt, max_new, timeout):
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._lease(lease)
+            if not isinstance(prompt, (list, tuple)) or not 1 <= len(prompt) < CAPACITY:
+                raise ValueError("invalid prompt length")
+            if type(max_new) is not int or not 1 <= max_new <= CAPACITY - len(prompt):
+                raise ValueError("invalid max_new")
+            if any(type(t) is not int or not 0 <= t < VOCAB for t in prompt):
+                raise ValueError("invalid prompt token")
+            suffix = f"{lease._slot} {lease._generation}"
+            self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
+            reply = self._read(deadline)
+            if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+                raise Refused(reply[6:])
+            if reply != "S_ACCEPT " + suffix:
+                self._fail("invalid acceptance frame")
+            cursor = Run(self, lease, len(prompt), max_new)
+            self._run = cursor
+            return cursor
+        finally:
+            self._lock.release()
+
+    def quit(self, timeout):
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._write("S_QUIT", deadline)
+            if self._read(deadline) != "S_BYE":
+                self._fail("invalid bye frame")
+            self._state = "closed"
+            for lease in self._slots:
+                if lease is not None:
+                    lease._live = False
+        finally:
+            self._lock.release()
+
+    def close(self):
+        """Fail-stop an abandoned client, then reap its child."""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("concurrent wire operation")
+        try:
+            if self._state not in ("closed", "failed"):
+                try:
+                    self._process.kill()
+                except ProcessLookupError:
+                    pass
+                self._state = "failed"
+            try:
+                self._process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait(timeout=1)
+            finally:
+                self._process.stdin.close()
+                self._process.stdout.close()
+        finally:
+            self._lock.release()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+class Run:
+    """Read one event, then respond exactly once to each poll/token.
+
+    cancel() drains the matching cancellation acknowledgment before reuse. If a
+    disconnect happens while waiting for an event, first read it with a deadline;
+    on timeout the transport fails closed. Never abandon an active cursor.
+    """
+
+    def __init__(self, client, lease, prompt, max_new):
+        self._client, self._lease = client, lease
+        self._prompt, self._max_new = prompt, max_new
+        self._generated = self._polls = 0
+        self._pending = None
+        self._started_tokens = False
+        self._terminal = False
+
+    def event(self, timeout):
+        c = self._client
+        deadline = c._enter(timeout)
+        try:
+            self._check()
+            if self._pending is not None:
+                raise RuntimeError("event requires a response")
+            return self._read_event(deadline, None)
+        finally:
+            c._lock.release()
+
+    def respond(self, action, timeout):
+        c = self._client
+        deadline = c._enter(timeout)
+        try:
+            self._check()
+            if self._pending is None or action not in ("next", "cancel", "finish"):
+                raise RuntimeError("invalid event response")
+            if action == "finish" and self._pending != "token":
+                raise RuntimeError("finish requires a token")
+            suffix = f"{self._lease._slot} {self._lease._generation}"
+            c._write(f"S_{action.upper()} {suffix}", deadline)
+            previous = self._pending
+            self._pending = None
+            return self._read_event(deadline, (action, previous))
+        finally:
+            c._lock.release()
+
+    def _check(self):
+        if self._terminal or self._client._run is not self or self._client._state != "idle":
+            raise RuntimeError("run not active")
+
+    def _read_event(self, deadline, response):
+        c = self._client
+        fields = c._read(deadline).split(" ")
+        suffix = [str(self._lease._slot), str(self._lease._generation)]
+        if len(fields) < 3 or fields[1:3] != suffix:
+            c._fail("mismatched event frame")
+        kind = fields[0]
+        action, previous = response if response else (None, None)
+        if kind == "S_CANCELLED" and len(fields) == 3 and action == "cancel":
+            self._lease._live = False
+            c._slots[self._lease._slot] = None
+            return self._end(Event("cancelled"))
+        if kind == "S_POLL" and len(fields) == 3 and not self._started_tokens and action in (None, "next"):
+            self._polls += 1
+            if self._polls > self._prompt + 1:
+                c._fail("too many polls")
+            self._pending = "poll"
+            return Event("poll")
+        if kind == "S_T" and len(fields) == 4 and action == "next" and previous in ("poll", "token") and self._generated < self._max_new:
+            token = c._number(fields[3], 0, VOCAB - 1)
+            self._started_tokens = True
+            self._generated += 1
+            self._pending = "token"
+            return Event("token", token=token)
+        if kind == "S_DONE" and len(fields) == 7 and previous == "token" and (action == "finish" or (action == "next" and self._generated == self._max_new)):
+            prompt, reused, generated, occupied = [c._number(x, 0, CAPACITY) for x in fields[3:]]
+            if (prompt != self._prompt or reused > prompt or self._polls > prompt - reused + 1
+                    or generated != self._generated or occupied != prompt + generated):
+                c._fail("incoherent done counters")
+            return self._end(Event("done", prompt=prompt, reused=reused, generated=generated, occupied=occupied))
+        c._fail("unexpected event frame")
+
+    def _end(self, event):
+        self._terminal = True
+        self._client._run = None
+        return event
