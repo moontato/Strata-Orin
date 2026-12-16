@@ -31,8 +31,29 @@ ARGS = [
 ]
 
 
+def check_graph_witness_scope(engine):
+    source = (engine / 'src/program/generate.cpp').read_text()
+    assert 'STRATA_ORIN_SERVE_GRAPH_WITNESS' not in source
+    assert 'const bool graph_witness = o.orin_shared_kv;' in source
+    before = source.index('graph_witness_before_warmup = graph_witness ? Verifier::graphs_made() : 0;')
+    warmups = source.index('for (unsigned b = 0; b < owners.size(); ++b) {', before)
+    ready = source.index('graph_witness_ready = graph_witness ? Verifier::graphs_made() : 0;', warmups)
+    pump = source.index('serving::pump(std::cin, wire, adapter', ready)
+    fence = source.index('if (!sync()) fatal("serving shutdown fence");', pump)
+    report = source.index('strata: Orin serving graph witness: scope=Verifier::instantiate_evicting_attempts', fence)
+    quit_gate = source.index('graph_witness && status == serving::Status::quit', fence)
+    final = source.index('Verifier::graphs_made()', report)
+    free_graphs = source.index('strata::core::session_graphs_free(gr);', final)
+    assert before < warmups < ready < pump < fence < report < final < free_graphs
+    assert fence < quit_gate < report
+    assert 'before_warmup=%llu ready=%llu final=%llu' in source
+    assert 'not a count of every CUDA capture or graph' in source
+    assert '--orin-shared-kv' in ARGS
+
+
 def main():
     engine = Path(__file__).resolve().parents[1] / 'engine'
+    check_graph_witness_scope(engine)
     with tempfile.TemporaryDirectory(prefix='orin-serve-launch-') as scratch:
         source, binary = (Path(scratch) / name for name in ('probe.cpp', 'probe'))
         source.write_text(TEST)
@@ -48,7 +69,7 @@ def main():
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:
             result = subprocess.run([binary, *bad], capture_output=True, timeout=5)
             assert result.returncode == 2 and not result.stdout and not result.stderr, result
-    print('Orin serving launch profile: explicit opt-in, forbidden arguments, and wire stdout isolation passed')
+    print('Orin serving launch profile and opt-in graph-witness fence ordering passed')
 
 
 if __name__ == '__main__':

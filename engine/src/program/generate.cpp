@@ -14170,6 +14170,10 @@ int main(int argc, char** argv) {
         charge("private", 0, start, prior, private_budget);
         std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.empty() ? 0 : o.tokens.front());
         uint64_t future = sat_add(pf_total, vf_total);
+        // --orin-shared-kv alone opts into this witness. graphs_made() counts Verifier instantiate_evicting
+        // calls process-wide (including calls that fail); it is not a count of every CUDA capture or graph.
+        const bool graph_witness = o.orin_shared_kv;
+        const uint64_t graph_witness_before_warmup = graph_witness ? Verifier::graphs_made() : 0;
         for (unsigned b = 0; b < owners.size(); ++b) {
             future -= run_bytes[b];
             if (!memory("before owner", sat_add(sat_add(run_bytes[b],future),backend.remaining))) fatal("before owner");
@@ -14210,6 +14214,7 @@ int main(int argc, char** argv) {
         charge("final", 0, prior, after, 0);
         if (!two::within_spend(start.ram_available,after.ram_available,execution_budget) ||
             !two::within_spend(start.device_free,after.device_free,execution_budget)) fatal("execution total spend");
+        const uint64_t graph_witness_ready = graph_witness ? Verifier::graphs_made() : 0;
         std::fprintf(stderr, "strata: four-slot ready: slots=4 physical_cells=%u physical_pages=%u logical_cells=%u "
             "payload_bytes=%llu session_bytes=%llu prefill_bytes=%llu verifier_bytes=%llu backend_remaining=%llu\n",
             pool.usable_physical_cells(),pool.physical_page_count(),Pool::conversation_cells,
@@ -14263,6 +14268,12 @@ int main(int argc, char** argv) {
             drive.d.plan = nullptr;
             if (status == serving::Status::fatal) fatal("invalid or incomplete serving transaction");
             if (!sync()) fatal("serving shutdown fence");
+            if (graph_witness && status == serving::Status::quit)
+                std::fprintf(stderr, "strata: Orin serving graph witness: scope=Verifier::instantiate_evicting_attempts "
+                                     "before_warmup=%llu ready=%llu final=%llu\n",
+                    (unsigned long long) graph_witness_before_warmup,
+                    (unsigned long long) graph_witness_ready,
+                    (unsigned long long) Verifier::graphs_made());
             strata::core::session_graphs_free(gr);
             return status == serving::Status::quit ? 0 : 1;
         }
