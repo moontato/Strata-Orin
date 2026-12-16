@@ -106,6 +106,9 @@ public:
     HostWatchdog(HostWatchdog&&) = delete;
     HostWatchdog& operator=(HostWatchdog&&) = delete;
 
+    // What this watchdog will actually poll at, so a start-up line can report the interval it really runs with.
+    int interval_ms() const noexcept { return (int) interval_.count(); }
+
     bool start() noexcept {
         if (worker_.joinable()) return false;
         uint64_t available = 0;

@@ -3908,6 +3908,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: Orin shared serving requires at least 32 GiB verified host MemAvailable at startup\n");
             return 2;
         }
+        // Witness line: the board gate records the guard is armed, with the floors and the poll interval this
+        // process really runs with, before any model byte is read.
+        std::fprintf(stderr, "strata: Orin shared serving watchdog armed (host MemAvailable floor %llu kB at startup, "
+                             "%llu kB while serving, read every %d ms)\n",
+                     (unsigned long long) strata::program::orin_shared_serve_guard::startup_min_kib,
+                     (unsigned long long) strata::program::orin_shared_serve_guard::runtime_min_kib,
+                     orin_host_guard->interval_ms());
         if (!orin_wire.open()) {
             std::fprintf(stderr, "strata: could not reserve stdout for the Orin serving protocol\n"); return 2;
         }

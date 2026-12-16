@@ -39,6 +39,9 @@ int main(int argc, char** argv) {
         { HostWatchdog guard([](uint64_t& v) { v = startup_min_kib - 1; return true; }, 10ms); if (guard.start()) return 6; }
         { HostWatchdog guard([](uint64_t& v) { v = startup_min_kib; return true; }, 10ms); if (!guard.start()) return 7; }
         { auto count = std::make_shared<std::atomic<int>>(0); HostWatchdog guard([count](uint64_t& v) { v = ++*count == 1 ? startup_min_kib : runtime_min_kib; return true; }, 10ms); if (!guard.start()) return 8; std::this_thread::sleep_for(35ms); }
+        // The armed interval is reportable, so a start-up line can state the poll the process really runs with.
+        { HostWatchdog guard([](uint64_t& v) { v = startup_min_kib; return true; }, 25ms); if (!guard.start()) return 10; if (guard.interval_ms() != 25) return 11; }
+        { HostWatchdog guard; if (guard.interval_ms() != 500) return 12; }
         return 0;
     }
     marker = argv[2]; std::atexit(at_exit_marker);
@@ -73,6 +76,15 @@ def main():
             result = subprocess.run([str(binary), mode, str(marker)], timeout=5)
             assert result.returncode == 86, (mode, result.returncode)
             assert not marker.exists(), f"{mode}: _Exit ran atexit destructor hook"
+    # The serving start must state, in its own output, that the guard is armed with these floors - a board gate
+    # records a witness line, and this anchor keeps the line from disappearing silently.
+    gen = (ROOT / "engine/src/program/generate.cpp").read_text()
+    assert gen.count("Orin shared serving watchdog armed") == 1, "the watchdog witness line is missing or duplicated"
+    assert "orin_shared_serve_guard::startup_min_kib" in gen and "orin_shared_serve_guard::runtime_min_kib" in gen, \
+        "the witness must quote the guard's own floors, not literals"
+    armed = gen.index("Orin shared serving watchdog armed")
+    assert gen.index("orin_host_guard->start()") < armed < gen.index("orin_wire.open()"), \
+        "the witness must follow a successful start and precede the protocol pipe"
     print("orin shared serve guard tests passed")
 
 
