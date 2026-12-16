@@ -17,8 +17,8 @@ import time
 from dataclasses import dataclass
 
 
-CAPACITY = 524288
-VOCAB = 262144
+PHYSICAL_CELLS = 524288
+OWNER_CELLS = 262144
 _MAX_FRAME = 128
 _ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))
 
@@ -54,7 +54,10 @@ class _Lease:
 class Client:
     """Own a Popen with binary stdin/stdout pipes. Close it even on abandonment."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, vocab_size):
+        if type(vocab_size) is not int or not 1 <= vocab_size <= (1 << 31):
+            raise ValueError("invalid tokenizer vocabulary size")
+        self._vocab_size = vocab_size
         if process.stdin is None or process.stdout is None:
             raise ValueError("binary stdin and stdout pipes required")
         self._process = process
@@ -87,19 +90,19 @@ class Client:
         raise WireError(message)
 
     def _wait(self, fd, writing, deadline):
+        poll = select.poll()  # Linux pipes; unlike select(), no FD_SETSIZE ceiling.
+        poll.register(fd, select.POLLOUT if writing else select.POLLIN)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._fail("wire timeout")
             try:
-                r, w, _ = select.select([] if writing else [fd], [fd] if writing else [], [], remaining)
+                if poll.poll(math.ceil(min(remaining, 3600) * 1000)):
+                    return  # HUP/ERR also wake the I/O, which checks EOF and errors.
             except InterruptedError:
                 continue
             except (OSError, ValueError):
-                self._fail("wire select failed")
-            if r or w:
-                return
-            self._fail("wire timeout")
+                self._fail("wire poll failed")
 
     def _write(self, frame, deadline):
         data = memoryview(frame.encode("ascii") + b"\n")
@@ -150,7 +153,7 @@ class Client:
         try:
             if self._state != "starting":
                 raise RuntimeError("ready already attempted")
-            if self._read(deadline) != "S_READY 1 4 524288 262144":
+            if self._read(deadline) != f"S_READY 1 4 {PHYSICAL_CELLS} {OWNER_CELLS}":
                 self._fail("invalid ready frame")
             self._state = "idle"
         finally:
@@ -202,11 +205,13 @@ class Client:
         try:
             self._expect_idle()
             self._lease(lease)
-            if not isinstance(prompt, (list, tuple)) or not 1 <= len(prompt) < CAPACITY:
+            if not isinstance(prompt, (list, tuple)) or not prompt:
                 raise ValueError("invalid prompt length")
-            if type(max_new) is not int or not 1 <= max_new <= CAPACITY - len(prompt):
+            if type(max_new) is not int or max_new < 1:
                 raise ValueError("invalid max_new")
-            if any(type(t) is not int or not 0 <= t < VOCAB for t in prompt):
+            if len(prompt) + max_new > OWNER_CELLS:
+                raise Refused("capacity")
+            if any(type(t) is not int or not 0 <= t < self._vocab_size for t in prompt):
                 raise ValueError("invalid prompt token")
             suffix = f"{lease._slot} {lease._generation}"
             self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
@@ -228,6 +233,12 @@ class Client:
             self._write("S_QUIT", deadline)
             if self._read(deadline) != "S_BYE":
                 self._fail("invalid bye frame")
+            try:
+                rc = self._process.wait(timeout=max(0, deadline - time.monotonic()))
+                if rc != 0 or self._buffer or os.read(self._out, 1):
+                    self._fail("unclean wire shutdown")
+            except (OSError, subprocess.TimeoutExpired):
+                self._fail("wire shutdown failed")
             self._state = "closed"
             for lease in self._slots:
                 if lease is not None:
@@ -267,7 +278,7 @@ class Client:
 class Run:
     """Read one event, then respond exactly once to each poll/token.
 
-    cancel() drains the matching cancellation acknowledgment before reuse. If a
+    respond('cancel', timeout) drains the matching acknowledgment before reuse. If a
     disconnect happens while waiting for an event, first read it with a deadline;
     on timeout the transport fails closed. Never abandon an active cursor.
     """
@@ -331,14 +342,15 @@ class Run:
             self._pending = "poll"
             return Event("poll")
         if kind == "S_T" and len(fields) == 4 and action == "next" and previous in ("poll", "token") and self._generated < self._max_new:
-            token = c._number(fields[3], 0, VOCAB - 1)
+            token = c._number(fields[3], 0, c._vocab_size - 1)
             self._started_tokens = True
             self._generated += 1
             self._pending = "token"
             return Event("token", token=token)
         if kind == "S_DONE" and len(fields) == 7 and previous == "token" and (action == "finish" or (action == "next" and self._generated == self._max_new)):
-            prompt, reused, generated, occupied = [c._number(x, 0, CAPACITY) for x in fields[3:]]
-            if (prompt != self._prompt or reused > prompt or self._polls > prompt - reused + 1
+            prompt, reused, generated, occupied = [c._number(x, 0, OWNER_CELLS) for x in fields[3:]]
+            min_polls = 2 if reused < prompt else 1
+            if (prompt != self._prompt or reused > prompt or not min_polls <= self._polls <= prompt - reused + 1
                     or generated != self._generated or occupied != prompt + generated):
                 c._fail("incoherent done counters")
             return self._end(Event("done", prompt=prompt, reused=reused, generated=generated, occupied=occupied))

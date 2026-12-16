@@ -30,8 +30,12 @@ if mode == 'bad_new':
 send('S_NEW 0 9')
 if mode == 'write_timeout':
     time.sleep(5); sys.exit()
-if mode == 'drop':
-    get('S_DROP 0 9'); send('S_DROP 0 9'); get('S_QUIT'); send('S_BYE'); sys.exit()
+if mode in ('drop', 'bad_exit', 'stuck_exit', 'extra_exit'):
+    get('S_DROP 0 9'); send('S_DROP 0 9'); get('S_QUIT'); send('S_BYE')
+    if mode == 'bad_exit': sys.exit(1)
+    if mode == 'stuck_exit': time.sleep(5)
+    if mode == 'extra_exit': send('unexpected after bye')
+    sys.exit()
 get('S_RUN 0 9 2 10,11')
 if mode == 'refuse':
     send('S_ERR prefix'); get('S_QUIT'); send('S_BYE'); sys.exit()
@@ -79,7 +83,7 @@ get('S_QUIT'); send('S_BYE')
 def client(mode):
     return Client(subprocess.Popen([sys.executable, '-u', '-c', PEER, mode],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL))
+                                   stderr=subprocess.DEVNULL), vocab_size=248320)
 
 
 def setup(c):
@@ -113,6 +117,25 @@ def test_drop_and_shutdown():
         c.drop(lease, 1)
         with pytest.raises(ValueError):
             c.drop(lease, 1)
+        quit_ok(c)
+
+
+@pytest.mark.parametrize('mode', ['bad_exit', 'stuck_exit', 'extra_exit'])
+def test_bye_alone_does_not_certify_shutdown(mode):
+    with client(mode) as c:
+        c.drop(setup(c), 1)
+        with pytest.raises(WireError):
+            c.quit(.35)
+
+
+def test_logical_limit_and_vocab_are_independent_and_local():
+    with client('drop') as c:
+        lease = setup(c)
+        with pytest.raises(Refused, match='capacity'):
+            c.run(lease, [10], 262144, 1)
+        with pytest.raises(ValueError, match='token'):
+            c.run(lease, [248320], 1, 1)
+        c.drop(lease, 1)
         quit_ok(c)
 
 
@@ -220,5 +243,5 @@ def test_large_write_timeout():
         lease = setup(c)
         start = time.monotonic()
         with pytest.raises(WireError):
-            c.run(lease, [262143] * 100000, 1, .2)
+            c.run(lease, [248319] * 100000, 1, .2)
         assert time.monotonic() - start < 1
