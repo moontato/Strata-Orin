@@ -537,7 +537,10 @@ def main():
     # genuinely absent.
     probe_here = "o.orin_probe()" in gen or "o.orin_two_owner_probe" in gen
     if probe_here:
-        m_raise = re.search(r"if \(o\.orin_(?:probe\(\)|two_owner_probe)\)\s*\{\s*"
+        serving = 'else if (a == "--orin-shared-kv")' in gen
+        mode = (r"o\.orin_probe\(\) \|\| o\.orin_shared_kv" if serving
+                else r"o\.orin_(?:probe\(\)|two_owner_probe)")
+        m_raise = re.search(r"if \(" + mode + r"\)\s*\{\s*"
                             r"facts\.reserve = std::max\(facts\.reserve, \(uint64_t\) o\.vram_reserve_mib << 20\);", gen)
         if not m_raise:
             return fail("the Orin probe's ask_admission branch no longer raises facts.reserve with "

@@ -7,6 +7,7 @@
 #include <array>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strata::program::orin_shared_serve_cuda {
@@ -89,10 +90,12 @@ class Adapter {
     }
 public:
     Adapter(Pool& pool, const std::array<SessionState*, Pool::slot_count>& views,
-            Reset reset, Prefill prefill, Step step, Memory memory, Witness witness)
+            Reset reset, Prefill prefill, Step step, Memory memory, Witness witness,
+            std::vector<int32_t> staging = {})
         : pool_(pool), views_(views), reset_(reset), prefill_(prefill), step_(step), memory_(memory), witness_(witness),
-          staging_(pages(pool.geometry().per_slot), -1) {
-        if (pool.geometry().block != Pool::block_cells ||
+          staging_(std::move(staging)) {
+        if (staging_.empty()) staging_.resize(pages(pool.geometry().per_slot), -1);
+        if (pool.geometry().block != Pool::block_cells || staging_.size() != pages(pool.geometry().per_slot) ||
             std::any_of(views_.begin(), views_.end(), [](auto s) { return !s; }))
             throw std::invalid_argument("incompatible serving session views");
         prompt_.reserve(pool.geometry().per_slot);
