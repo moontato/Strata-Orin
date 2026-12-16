@@ -283,3 +283,49 @@ def test_fifo_does_not_interleave_transactions():
         assert len(results) == 2
         assert len({lease for _, lease in results}) == 2
         assert [name for name, _ in f.calls][:5] == ['new', 'run', 'event', 'cancel', 'new']
+
+
+def test_retain_replacement_budget_and_run_invalidation(monkeypatch):
+    from array import array
+    import server_parts.orin_shared_lifecycle as module
+
+    monkeypatch.setattr(module, '_RETAINED_IDS', 5)
+    f = Fake()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        a, b = lifecycle.create(), lifecycle.create()
+
+        def finish(lease):
+            with lifecycle.run(lease, [1], 1) as run:
+                run.event(); run.respond('next'); run.respond('finish')
+            return run.epoch
+
+        def retain(lease, epoch, ids):
+            return lifecycle.retain(lease, epoch=epoch, ids=array('i', ids),
+                                    prev_count=1, prev_sha='digest', answer='answer')
+
+        ea, eb = finish(a), finish(b)
+        assert retain(a, ea, [1, 2, 3])
+        assert retain(b, eb, [4, 5])
+        assert retain(a, ea, [1, 2, 6])  # replacement does not double-count
+        assert not retain(a, ea, [1, 2, 3, 4])
+        assert lifecycle.retained_ids(a) == [1, 2, 6]
+        f.refuse = True
+        with pytest.raises(Refused):
+            lifecycle.run(a, [1], 1)
+        assert lifecycle.retained_ids(a) == [1, 2, 6]
+        f.refuse = False
+        with lifecycle.run(a, [1], 1) as run:
+            assert lifecycle.retained_ids(a) is None
+            run.event(); run.respond('next'); run.respond('finish')
+        assert not retain(a, ea, [1])
+        assert retain(a, run.epoch, [1])
+        fresh = lifecycle.reset(a)
+        with pytest.raises(ValueError):
+            retain(a, run.epoch, [1])
+        with lifecycle.run(fresh, [1], 1) as cancelled:
+            cancelled.event(); cancelled.respond('cancel')
+        with pytest.raises(ValueError):
+            retain(fresh, cancelled.epoch, [1])
+        lifecycle.drop(b)
+        with pytest.raises(ValueError):
+            retain(b, eb, [1])

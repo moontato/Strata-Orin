@@ -307,7 +307,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         ids = array('i', submitted)
                         ids.extend(tokens)
                         try:
-                            lifecycle.retain(lease, ids=ids, prev_count=len(messages),
+                            lifecycle.retain(lease, epoch=session.epoch, ids=ids, prev_count=len(messages),
                                              prev_sha=_turn_digest(messages), answer=''.join(answer))
                         except (ValueError, RuntimeError, TimeoutError, OverflowError):
                             pass

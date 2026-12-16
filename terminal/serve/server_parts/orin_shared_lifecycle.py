@@ -53,6 +53,7 @@ class Lifecycle:
         self._queue = deque()
         self._owners = {}
         self._records = {}
+        self._epochs = {}
         self._closing = False
         self._failed = False
         self._close_error = None
@@ -132,6 +133,7 @@ class Lifecycle:
                 self._condition.notify_all()
             self._owners.clear()
             self._records.clear()
+            self._epochs.clear()
             try:
                 if not self._failed:
                     self._client.quit(self._io)
@@ -183,6 +185,7 @@ class Lifecycle:
             self._client.drop(wire, self._io)
             del self._owners[lease]
             self._forget(lease)
+            self._epochs.pop(lease, None)
         return self._submit(op, timeout, cancel)
 
     def reset(self, lease, *, timeout=5, cancel=None):
@@ -191,10 +194,11 @@ class Lifecycle:
             self._client.drop(wire, self._io)
             del self._owners[lease]
             self._forget(lease)
+            self._epochs.pop(lease, None)
             return self._create()
         return self._submit(op, timeout, cancel)
 
-    def retain(self, lease, *, ids, prev_count, prev_sha, answer, timeout=5):
+    def retain(self, lease, *, epoch, ids, prev_count, prev_sha, answer, timeout=5):
         """Record what this lease committed, on the worker, after a validated DONE."""
         if not isinstance(ids, array) or ids.typecode not in 'ih':
             raise ValueError('committed ids must be an integer array')
@@ -205,10 +209,12 @@ class Lifecycle:
 
         def op():
             self._owner(lease)
+            if self._epochs.get(lease) is not epoch or epoch is None:
+                return False
             if not len(ids) or len(ids) > OWNER_CELLS or any(
                     type(token) is not int or not 0 <= token < (1 << 31) for token in ids):
                 raise ValueError('invalid committed ids')
-            used = sum(len(record.ids) for record in self._records.values())
+            used = sum(len(record.ids) for key, record in self._records.items() if key != lease)
             if used + len(ids) > _RETAINED_IDS:
                 return False  # host bookkeeping budget spent; continuation falls back to the plain render
             self._remember(lease, _Record(array(ids.typecode, ids), prev_count, prev_sha, answer))
@@ -218,9 +224,9 @@ class Lifecycle:
     def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False):
         """Preflight a run on the worker and return once accepted.
 
-        `prepare(record)` runs on the worker with this lease's committed history (or
-        None) and returns the token ids to submit. The worker finishes one run's
-        terminal event before starting the next, so the history it reads is final.
+        `prepare(record)` runs on the worker with this lease's retained history (or
+        None) and returns the token ids to submit. A previous run's HTTP bookkeeping
+        may still be pending, so absent history falls back to the plain prompt.
         """
         session = _Session(self)
 
@@ -255,6 +261,12 @@ class Lifecycle:
                     self._client.drop(self._owners[key], self._io)
                     del self._owners[key]
                 raise
+            if not ephemeral:
+                # Acceptance supersedes the old record even if its HTTP thread has
+                # not yet published it. Refused preflight leaves it intact.
+                session.epoch = object()
+                self._epochs[key] = session.epoch
+                self._forget(key)
             session._accepted = True
             session._key = key
             task.reply.put((True, session))
@@ -299,6 +311,7 @@ class _Session:
         self._terminal = False
         self._accepted = False
         self._key = None
+        self.epoch = None
         self._tokens = []
 
     def committed(self):
@@ -345,6 +358,7 @@ class _Session:
                 if event.kind == 'cancelled':
                     self._lifecycle._owners.pop(key, None)
                     self._lifecycle._forget(key)
+                    self._lifecycle._epochs.pop(key, None)
                     self._tokens = None
                 terminal = event.kind in ('done', 'cancelled')
                 if terminal and ephemeral and key in self._lifecycle._owners:

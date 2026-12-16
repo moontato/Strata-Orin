@@ -301,3 +301,54 @@ def test_one_lease_never_borrows_another_owners_history(two_owners):
     assert lifecycle.retained_ids(b) == engine.committed[b_owner]
     assert request(server, '/v1/orin/leases/drop', {'lease': a})[0] == 200
     assert lifecycle.retained_ids(a) is None and a_owner not in engine.committed
+
+
+def test_delayed_http_retention_cannot_publish_over_new_same_lease_run():
+    engine = Engine([])
+    for server, engine, lifecycle, tok, _ in serving_case(engine):
+        lease = new_lease(server)
+        owner = owner_of(lifecycle, lease)
+        first_waiting, release_first = threading.Event(), threading.Event()
+        second_waiting, release_second = threading.Event(), threading.Event()
+        original_retain = lifecycle.retain
+        calls = []
+        lock = threading.Lock()
+
+        def delayed_retain(*args, **kwargs):
+            with lock:
+                calls.append(kwargs['epoch'])
+                first = len(calls) == 1
+            waiting, release = ((first_waiting, release_first) if first
+                                else (second_waiting, release_second))
+            waiting.set()
+            assert release.wait(3)
+            return original_retain(*args, **kwargs)
+
+        lifecycle.retain = delayed_retain
+        replies = []
+        first = threading.Thread(target=lambda: replies.append(chat(server, GREET, lease)))
+        second = None
+        try:
+            first.start()
+            assert first_waiting.wait(2)
+            engine.script = [29, EOS]
+            second = threading.Thread(target=lambda: replies.append(chat(server, GREET, lease)))
+            second.start()
+            assert second_waiting.wait(2)
+            assert lifecycle.retained_ids(lease) is None
+            release_second.set()
+            second.join(2)
+            assert not second.is_alive()
+            committed = list(engine.committed[owner])
+            assert lifecycle.retained_ids(lease) == committed
+            release_first.set()
+            first.join(2)
+            assert not first.is_alive()
+            assert len(replies) == 2 and all(reply[0] == 200 for reply in replies)
+            assert lifecycle.retained_ids(lease) == committed
+            assert calls[0] is not calls[1]
+        finally:
+            release_first.set(); release_second.set()
+            first.join(2)
+            if second is not None:
+                second.join(2)
