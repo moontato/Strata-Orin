@@ -1,6 +1,7 @@
 """Loopback coverage for the opt-in Orin HTTP handler."""
 import http.client
 import json
+import socket
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -22,6 +23,11 @@ class FakeWire:
         self.max_active = 0
         self.seen = []
         self.tokens = [11, 12]
+        self.history = {}
+        self.capacity_refusal = False
+        self.next_gate = None
+        self.entered = threading.Event()
+        self.cancelled = threading.Event()
 
     def new(self, timeout):
         self.next += 1
@@ -30,16 +36,22 @@ class FakeWire:
 
     def drop(self, lease, timeout):
         self.live.remove(lease)
+        self.history.pop(lease, None)
 
     def run(self, lease, prompt, max_new, timeout):
         if lease not in self.live:
             raise Refused("stale")
+        if self.capacity_refusal:
+            raise Refused('capacity')
+        old = self.history.get(lease, [])
+        if prompt[:len(old)] != old:
+            raise Refused('prefix')
         with self.lock:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
             self.overlap |= self.active > 1
         self.seen.append(tuple(prompt))
-        return FakeRun(self, lease, min(max_new, len(self.tokens)))
+        return FakeRun(self, lease, prompt, min(max_new, len(self.tokens)))
 
     def quit(self, timeout):
         pass
@@ -49,28 +61,31 @@ class FakeWire:
 
 
 class FakeRun:
-    def __init__(self, wire, lease, count):
-        self.wire, self.lease, self.count = wire, lease, count
+    def __init__(self, wire, lease, prompt, count):
+        self.wire, self.lease, self.prompt, self.count = wire, lease, list(prompt), count
         self.i = 0
-        self.initial = True
+
+    def done(self):
+        self.wire.history[self.lease] = self.prompt + self.wire.tokens[:self.i]
+        with self.wire.lock:
+            self.wire.active -= 1
+        return Event('done', prompt=len(self.prompt), generated=self.i)
 
     def event(self, timeout):
         return Event("poll")
 
     def respond(self, action, timeout):
         if action == "cancel":
-            self.wire.live.discard(self.lease)
+            self.wire.drop(self.lease, timeout)
             with self.wire.lock:
                 self.wire.active -= 1
-            return Event("cancelled")
-        if action == "finish":
-            with self.wire.lock:
-                self.wire.active -= 1
-            return Event("done", generated=self.i)
-        if self.i >= self.count:
-            with self.wire.lock:
-                self.wire.active -= 1
-            return Event("done", generated=self.i)
+            self.wire.cancelled.set()
+            return Event('cancelled')
+        if action == 'finish' or self.i >= self.count:
+            return self.done()
+        if self.wire.next_gate is not None and self.i == 1:
+            self.wire.entered.set()
+            assert self.wire.next_gate.wait(timeout=2)
         token = self.wire.tokens[self.i]
         self.i += 1
         return Event("token", token=token)
@@ -80,7 +95,8 @@ class FakeRun:
 def serving():
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5)
-    handler = create_handler(lifecycle, model="test-model", render_prompt=lambda m: [1, 2],
+    handler = create_handler(lifecycle, model="test-model",
+                             render_prompt=lambda m: [1, 2, 11, 12, 3] if m[-1]['content'] == 'continued' else [1, 2],
                              token_bytes=lambda t: {11: b"hello", 12: b"!"}[t], eos_ids={12},
                              api_key="secret", request_timeout=2, body_limit=2048)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -115,17 +131,24 @@ def payload(**extra):
 
 def test_sse_first_delta_before_final_eos_and_finish(serving):
     server, wire = serving
+    wire.next_gate = threading.Event()
     conn = http.client.HTTPConnection(*server.server_address, timeout=4)
-    body = json.dumps(payload(stream=True)).encode()
-    conn.request("POST", "/v1/chat/completions", body,
-                 {"Authorization": "Bearer secret", "Content-Type": "application/json",
-                  "Content-Length": str(len(body))})
-    response = conn.getresponse()
-    assert response.status == 200
-    first = response.readline() + response.readline()
-    assert b'"content":"hello"' in first
-    assert b"[DONE]" in response.read()
-    conn.close()
+    try:
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload(stream=True)),
+                     {'Authorization': 'Bearer secret'})
+        response = conn.getresponse()
+        assert response.status == 200
+        assert b'"role":"assistant"' in response.readline()
+        assert response.readline() == b'\n'
+        assert b'"content":"hello"' in response.readline()
+        assert response.readline() == b'\n'
+        assert wire.entered.wait(1) and wire.active == 1
+        wire.next_gate.set()
+        rest = response.read()
+        assert b'"finish_reason":"stop"' in rest and b'data: [DONE]\n\n' in rest and b'!' not in rest
+    finally:
+        wire.next_gate.set()
+        conn.close()
     assert wire.seen == [(1, 2)]
 
 
@@ -154,6 +177,49 @@ def test_auth_header_bounds_and_unsupported_sampling(serving):
     response = conn.getresponse()
     assert response.status == 413
     response.read(); conn.close()
+
+
+def test_retained_continuation_and_refusal_before_sse(serving):
+    server, wire = serving
+    _, _, raw = request(server, 'POST', '/v1/orin/leases', {})
+    lease = json.loads(raw)['lease']
+    status, _, reply = request(server, 'POST', '/v1/chat/completions', payload(strata_lease=lease))
+    assert status == 200 and json.loads(reply)['usage'] == {
+        'prompt_tokens': 2, 'completion_tokens': 2, 'total_tokens': 4}
+    status, headers, _ = request(server, 'POST', '/v1/chat/completions', payload(stream=True, strata_lease=lease))
+    assert status == 409 and headers['Content-Type'] == 'application/json'
+    continued = {'messages': [{'role': 'user', 'content': 'continued'}], 'strata_lease': lease}
+    assert request(server, 'POST', '/v1/chat/completions', continued)[0] == 200
+    assert wire.seen == [(1, 2), (1, 2, 11, 12, 3)]
+    assert request(server, 'POST', '/v1/chat/completions', payload(strata_lease='forged'))[0] == 404
+    wire.capacity_refusal = True
+    status, headers, _ = request(server, 'POST', '/v1/chat/completions', payload(stream=True))
+    assert status == 413 and headers['Content-Type'] == 'application/json'
+    assert len(wire.live) == 1
+
+
+def test_disconnect_cancels_before_reuse(serving):
+    server, wire = serving
+    wire.next_gate = threading.Event()
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    try:
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload(stream=True)),
+                     {'Authorization': 'Bearer secret'})
+        reply = conn.getresponse()
+        assert reply.status == 200 and wire.entered.wait(1)
+        # A fenced token will arrive after disconnect; it cannot be committed to
+        # a different owner. The watcher and next boundary drain cancellation.
+        sock = reply.fp.raw._sock
+        sock.shutdown(socket.SHUT_RDWR)
+        reply.close()
+        time.sleep(.12)  # allow the bounded 50 ms watcher to see TCP EOF
+        wire.next_gate.set()
+        assert wire.cancelled.wait(1) and not wire.live
+        assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 200
+        assert not wire.overlap
+    finally:
+        wire.next_gate.set()
+        conn.close()
 
 
 def test_parallel_clients_are_serialized_by_lifecycle(serving):

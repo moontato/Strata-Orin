@@ -1,217 +1,289 @@
-"""Opt-in stdlib HTTP adapter for an already-ready Orin Lifecycle."""
+"""Opt-in OpenAI chat handler for one already-ready Orin Lifecycle."""
 import codecs
+from contextlib import contextmanager
 import json
 import secrets
+import select
+import socket
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from server_parts.orin_shared_lifecycle import Closed
-from server_parts.orin_shared_wire import Refused, WireError
+from .orin_shared_wire import OWNER_CELLS, Refused
 
 
-_ALLOWED = {"model", "messages", "stream", "temperature", "max_tokens"}
+_ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease'}
+_MAX_OUTPUT = 8192
 
 
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
-                   decoder_factory=None, request_timeout=30.0, body_limit=1024 * 1024):
-    """Return a BaseHTTPRequestHandler class; caller owns the listener/lifecycle.
-
-    render_prompt(messages) returns lifecycle prompt tokens. token_bytes(token_id)
-    returns bytes and eos_ids identifies ordinary stop tokens. A fresh incremental
-    decoder is created per request. Leases are opt-in via /v1/orin/leases.
-    """
+                   decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True):
+    """The caller owns a bounded listener, the resident Lifecycle, and readiness."""
     if not isinstance(model, str) or not model:
-        raise ValueError("model required")
+        raise ValueError('model required')
+    secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
+    end = frozenset(eos_ids)
 
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        server_version = "OrinSharedHTTP/1"
+        protocol_version = 'HTTP/1.1'
+        server_version = 'OrinSharedHTTP/1'
+        _started = False
+
+        def setup(self):
+            self.request.settimeout(min(10., request_timeout))
+            super().setup()
 
         def log_message(self, fmt, *args):
-            # Never log headers, request bodies, or lease credentials.
-            return
+            pass  # never record credentials or request bodies
 
-        def _json(self, status, value, headers=None):
-            data = json.dumps(value, separators=(",", ":")).encode()
+        def _start(self, status, mime, headers=()):
+            self._started = self.close_connection = True
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            for key, val in (headers or {}).items():
+            self.send_header('Content-Type', mime)
+            self.send_header('Connection', 'close')
+            for key, val in headers:
                 self.send_header(key, val)
             self.end_headers()
-            self.wfile.write(data)
-            self.close_connection = True
 
-        def _error(self, status, message, kind="invalid_request_error"):
-            self._json(status, {"error": {"message": message, "type": kind}})
+        def _json(self, status, value):
+            data = json.dumps(value, separators=(',', ':')).encode()
+            self._start(status, 'application/json', [('Content-Length', str(len(data)))])
+            self.wfile.write(data)
+
+        def _error(self, status, message, kind='invalid_request_error'):
+            self._json(status, {'error': {'message': message, 'type': kind}})
+
+        def _sse(self, data):
+            self.wfile.write(b'data: ' + data + b'\n\n')
+            self.wfile.flush()
+
+        def _sse_json(self, value):
+            self._sse(json.dumps(value, separators=(',', ':')).encode())
 
         def _body(self):
-            length = self.headers.get("Content-Length")
-            if length is None or not length.isascii() or not length.isdigit() or len(length) > 10:
-                raise ValueError("invalid Content-Length")
+            lengths = self.headers.get_all('Content-Length') or []
+            if self.headers.get_all('Transfer-Encoding') or len(lengths) != 1:
+                raise ValueError('expected exactly one Content-Length and no Transfer-Encoding')
+            length = lengths[0]
+            if not length.isascii() or not length.isdigit() or len(length) > 10:
+                raise ValueError('invalid Content-Length')
             n = int(length)
             if n > body_limit:
                 raise OverflowError
             raw = self.rfile.read(n)
             if len(raw) != n:
-                raise ValueError("incomplete request body")
+                raise ValueError('incomplete request body')
             value = json.loads(raw)
             if not isinstance(value, dict):
-                raise ValueError("JSON object required")
+                raise ValueError('JSON object required')
             return value
 
         def _authorized(self):
-            if api_key is None:
+            if secret is None:
                 return True
-            return secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + api_key)
+            headers = self.headers.get_all('Authorization') or []
+            if len(headers) == 1 and secrets.compare_digest(headers[0].encode('latin1'), secret):
+                return True
+            self._error(401, 'Unauthorized', 'authentication_error')
+            return False
 
         def do_GET(self):
-            if self.path == "/v1/models":
-                self._json(200, {"object": "list", "data": [{"id": model, "object": "model", "owned_by": "strata"}]})
-            elif self.path in ("/health", "/ready", "/v1/health"):
-                self._json(200, {"status": "ready", "model": model})
-            else:
-                self._error(404, "Not found", "not_found_error")
+            try:
+                if not self._authorized():
+                    return
+                if self.path in ('/health', '/ready', '/v1/health'):
+                    available = ready()
+                    self._json(200 if available else 503, {'status': 'ready' if available else 'unavailable'})
+                elif self.path == '/v1/models':
+                    data = [{'id': model, 'object': 'model', 'owned_by': 'strata',
+                             'context_length': OWNER_CELLS, 'limit': {'context': OWNER_CELLS, 'output': _MAX_OUTPUT}}]
+                    self._json(200, {'object': 'list', 'data': data if ready() else []})
+                else:
+                    self._error(404, 'Not found')
+            except OSError:
+                self.close_connection = True
+
+        @contextmanager
+        def _watch(self):
+            # The listener bounds handler count, so the disconnect watchers are
+            # bounded as well. Peek only after the request body has been read.
+            cancel, done = threading.Event(), threading.Event()
+
+            def watch():
+                poll = select.poll()
+                poll.register(self.connection, select.POLLIN)
+                while not done.wait(.05):
+                    try:
+                        if not poll.poll(0) or self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                            continue
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        pass
+                    cancel.set()
+                    return
+
+            thread = threading.Thread(target=watch, daemon=True)
+            thread.start()
+            try:
+                yield cancel
+            finally:
+                done.set()
+                thread.join()
 
         def do_POST(self):
-            if not self._authorized():
-                return self._error(401, "Unauthorized", "authentication_error")
             try:
-                body = self._body()
-            except OverflowError:
-                return self._error(413, "Request body too large")
-            except Exception:
-                return self._error(400, "Invalid JSON request")
-            if self.path in ("/v1/orin/leases", "/v1/orin/leases/reset", "/v1/orin/leases/drop"):
-                return self._lease_route(body)
-            if self.path != "/v1/chat/completions":
-                return self._error(404, "Not found", "not_found_error")
-            self._chat(body)
-
-        def _lease_route(self, body):
-            if self.path == "/v1/orin/leases":
-                if body:
-                    return self._error(400, "Unexpected fields")
+                if not self._authorized():
+                    return
+                if not ready():
+                    return self._error(503, 'Engine unavailable', 'server_error')
                 try:
-                    lease = lifecycle.create(timeout=request_timeout)
-                except Exception:
-                    return self._error(503, "Lease creation failed", "server_error")
-                return self._json(201, {"lease": lease})
-            lease = body.get("lease")
-            if not isinstance(lease, str) or not lease or len(body) != 1:
-                return self._error(400, "Invalid lease request")
-            try:
-                if self.path.endswith("/reset"):
-                    fresh = lifecycle.reset(lease, timeout=request_timeout)
-                    return self._json(200, {"lease": fresh})
-                lifecycle.drop(lease, timeout=request_timeout)
-                return self._json(200, {"deleted": True})
-            except ValueError:
-                return self._error(404, "Invalid lease", "not_found_error")
-            except Exception:
-                return self._error(503, "Lease operation failed", "server_error")
+                    body = self._body()
+                except OverflowError:
+                    return self._error(413, 'Request body too large')
+                except (ValueError, RecursionError):
+                    return self._error(400, 'Invalid JSON request')
+                with self._watch() as cancel:
+                    if self.path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
+                        self._lease_route(body, cancel)
+                    elif self.path == '/v1/chat/completions':
+                        self._chat(body, cancel)
+                    else:
+                        self._error(404, 'Not found')
+            except OSError:
+                self.close_connection = True
 
-        def _chat(self, body):
-            if set(body) - _ALLOWED:
-                return self._error(400, "Unsupported chat request field")
-            if body.get("model", model) != model:
-                return self._error(404, "Unknown model", "not_found_error")
-            if body.get("stream", False) not in (True, False):
-                return self._error(400, "stream must be boolean")
-            if body.get("temperature", 0) not in (0, 0.0):
-                return self._error(400, "Only temperature 0 is supported")
-            msgs = body.get("messages")
-            if not isinstance(msgs, list) or not msgs:
-                return self._error(400, "messages must be a non-empty array")
-            for msg in msgs:
-                if (not isinstance(msg, dict) or set(msg) != {"role", "content"}
-                        or msg.get("role") not in ("system", "user", "assistant")
-                        or not isinstance(msg.get("content"), str)):
-                    return self._error(400, "Only text chat messages are supported")
-            max_new = body.get("max_tokens", 256)
-            if type(max_new) is not int or not 1 <= max_new <= 8192:
-                return self._error(400, "Invalid max_tokens")
+        def _lease_route(self, body, cancel):
+            lease = body.get('lease')
+            create = self.path == '/v1/orin/leases'
+            if (create and body) or (not create and (set(body) != {'lease'} or not self._lease_id(lease))):
+                return self._error(400, 'Invalid lease request')
+            fresh = None
             try:
-                prompt = render_prompt(msgs)
+                if create:
+                    fresh = lifecycle.create(timeout=request_timeout, cancel=cancel)
+                elif self.path.endswith('/reset'):
+                    fresh = lifecycle.reset(lease, timeout=request_timeout, cancel=cancel)
+                else:
+                    lifecycle.drop(lease, timeout=request_timeout, cancel=cancel)
+            except ValueError:
+                return self._error(404, 'Invalid lease')
+            except (RuntimeError, TimeoutError):
+                return self._error(503, 'Lease operation unavailable', 'server_error')
+            if fresh is None:
+                return self._json(200, {'deleted': True})
+            try:
+                if cancel.is_set():
+                    raise ConnectionError('lease reply abandoned')
+                self._json(201 if create else 200, {'lease': fresh})
+            except OSError:
+                # An unacknowledged lease must not consume one of the four slots.
+                try:
+                    lifecycle.drop(fresh, timeout=request_timeout)
+                except (RuntimeError, TimeoutError, ValueError):
+                    lifecycle.close()
+                raise
+
+        @staticmethod
+        def _lease_id(value):
+            return isinstance(value, str) and 0 < len(value) <= 128 and value.isascii()
+
+        def _chat(self, body, cancel):
+            if set(body) - _ALLOWED:
+                return self._error(400, 'Unsupported chat request field')
+            if body.get('model', model) != model:
+                return self._error(404, 'Unknown model')
+            stream, temperature = body.get('stream', False), body.get('temperature', 0)
+            if type(stream) is not bool or type(temperature) not in (float, int) or temperature != 0:
+                return self._error(400, 'Expected boolean stream and temperature 0')
+            lease = body.get('strata_lease')
+            if 'strata_lease' in body and not self._lease_id(lease):
+                return self._error(400, 'Invalid lease')
+            messages = body.get('messages')
+            if not isinstance(messages, list) or not messages or any(
+                not isinstance(m, dict) or set(m) != {'role', 'content'} or
+                m['role'] not in ('system', 'user', 'assistant') or not isinstance(m['content'], str) for m in messages
+            ):
+                return self._error(400, 'Only text chat messages are supported')
+            max_new = body.get('max_completion_tokens', body.get('max_tokens', 256))
+            if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
+                    or ('max_completion_tokens' in body and 'max_tokens' in body)):
+                return self._error(400, 'Invalid output token limit')
+            try:
+                prompt = render_prompt(messages)
                 if not isinstance(prompt, (list, tuple)) or not prompt:
                     raise ValueError
-            except Exception:
-                return self._error(400, "Could not render prompt")
-            cancel = threading.Event()
+                decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
+            except (ValueError, RecursionError):
+                return self._error(400, 'Could not render prompt')
             try:
-                session = lifecycle.run(None, prompt, max_new, timeout=request_timeout, cancel=cancel)
-            except Refused:
-                return self._error(400, "Request refused by engine")
-            except (TimeoutError, RuntimeError, Closed, WireError):
-                return self._error(503, "Engine unavailable", "server_error")
-            stream = body.get("stream", False)
-            ident, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
-            content = []
-            try:
-                decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder("utf-8")(errors="replace")))()
-                with session:
-                    event = session.event()
-                    while True:
-                        if event.kind == "poll":
-                            event = session.respond("next")
-                            continue
-                        if event.kind == "token":
-                            eos = event.token in eos_ids
-                            raw = token_bytes(event.token)
-                            if not isinstance(raw, bytes):
-                                raise ValueError("token_bytes must return bytes")
-                            text = decoder.decode(raw, final=eos)
-                            if text:
-                                if stream:
-                                    if not self._sse(ident, created, text):
-                                        cancel.set()
-                                        return
-                                else:
-                                    content.append(text)
-                            event = session.respond("finish" if eos else "next")
-                            if event.kind == "done":
-                                break
-                            continue
-                        if event.kind == "done":
-                            break
-                        raise RuntimeError("unexpected lifecycle event")
-                if stream:
-                    self.wfile.write(b"data: [DONE]\\n\\n")
-                    self.wfile.flush()
-                    self.close_connection = True
-                else:
-                    self._json(200, {"id": ident, "object": "chat.completion", "created": created,
-                                     "model": model, "choices": [{"index": 0,
-                                     "message": {"role": "assistant", "content": "".join(content)},
-                                     "finish_reason": "stop"}],
-                                     "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(content),
-                                               "total_tokens": len(prompt) + len(content)}})
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                cancel.set()
-            except Exception:
-                cancel.set()
-                if not stream:
-                    self._error(500, "Generation failed", "server_error")
+                session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel)
+            except Refused as exc:
+                if exc.reason == 'capacity':
+                    return self._error(413, 'Request exceeds available context capacity')
+                if exc.reason == 'prefix':
+                    return self._error(409, 'Prompt does not extend the committed lease history')
+                return self._error(400, 'Request refused by engine')
+            except ValueError:
+                return self._error(404, 'Invalid lease')
+            except (RuntimeError, TimeoutError):
+                return self._error(503, 'Engine unavailable', 'server_error')
+            ident, created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
+            common = {'id': ident, 'created': created, 'model': model}
+            answer = []
+            finish = 'length'
 
-        def _sse(self, ident, created, text):
+            def chunk(delta, reason=None):
+                self._sse_json({**common, 'object': 'chat.completion.chunk',
+                                'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]})
+
+            def emit(text):
+                if text:
+                    if stream:
+                        chunk({'content': text})
+                    else:
+                        answer.append(text)
+
             try:
-                if not getattr(self, "_sse_started", False):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self._sse_started = True
-                chunk = {"id": ident, "object": "chat.completion.chunk", "created": created,
-                         "model": model, "choices": [{"index": 0, "delta": {"content": text},
-                         "finish_reason": None}]}
-                self.wfile.write(("data: " + json.dumps(chunk, separators=(",", ":")) + "\n\n").encode())
-                self.wfile.flush()
-                return True
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return False
+                with session:
+                    if cancel.is_set():
+                        return
+                    if stream:
+                        self._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
+                        chunk({'role': 'assistant'})
+                    event = session.event()
+                    while event.kind not in ('done', 'cancelled'):
+                        if cancel.is_set():
+                            return
+                        action = 'next'
+                        if event.kind == 'token':
+                            if event.token in end:
+                                action, finish = 'finish', 'stop'
+                            else:
+                                emit(decoder.decode(token_bytes(event.token), final=False))
+                        elif event.kind != 'poll':
+                            raise RuntimeError('unexpected lifecycle event')
+                        event = session.respond(action)
+                    if event.kind == 'cancelled' or cancel.is_set():
+                        return
+                    emit(decoder.decode(b'', final=True))
+                if stream:
+                    chunk({}, finish)
+                    self._sse(b'[DONE]')
+                else:
+                    self._json(200, {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
+                        'message': {'role': 'assistant', 'content': ''.join(answer)}, 'finish_reason': finish}],
+                        'usage': {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
+                                  'total_tokens': event.prompt + event.generated}})
+            except OSError:
+                self.close_connection = True
+            except (RuntimeError, TimeoutError, ValueError):
+                if cancel.is_set():
+                    return
+                if stream and self._started:
+                    self._sse_json({'error': {'message': 'Generation failed', 'type': 'server_error'}})
+                elif not self._started:
+                    self._error(503, 'Generation failed', 'server_error')
 
     return Handler

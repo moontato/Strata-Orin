@@ -13,7 +13,7 @@ import threading
 import time
 from collections import deque
 
-from server_parts.orin_shared_wire import Refused, WireError
+from .orin_shared_wire import Refused, WireError
 
 
 class Closed(RuntimeError):
@@ -196,6 +196,10 @@ class Lifecycle:
             session._serve(cursor, key, ephemeral, task.cancel)
 
         return self._submit(op, timeout, cancel, handoff=True)
+
+    def available(self):
+        with self._condition:
+            return not (self._closing or self._failed)
 
     def close(self):
         with self._condition:
