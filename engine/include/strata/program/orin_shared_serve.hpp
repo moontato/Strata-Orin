@@ -13,13 +13,12 @@ namespace strata::program::orin_shared_serve {
 
 enum class Status { quit, idle_eof, fatal };
 enum class Error { stale, prefix, capacity, invalid_request };
-enum class Decode { token, eos, stop, failure };
-
 struct Request {
     enum class Kind { invalid, quit, create, drop, run } kind = Kind::invalid;
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t max_new = 0;
+    uint32_t prompt_tokens = 0;
     // Views the parser's bounded line; valid only until the next line is read.
     std::string_view prompt_csv;
 };
@@ -58,7 +57,9 @@ inline bool parse_request(std::string_view line, Request& out) {
     for (std::string_view token = line;;) {
         const auto comma = token.find(',');
         int64_t value = -1;
-        if (!orin_four_slot::number(token.substr(0, comma), value) || value < 0) return false;
+        if (!orin_four_slot::number(token.substr(0, comma), value) || value < 0 ||
+            out.prompt_tokens == UINT32_MAX) return false;
+        ++out.prompt_tokens;
         if (comma == token.npos) break;
         token.remove_prefix(comma + 1);
     }
@@ -95,8 +96,8 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 
 // Backend adapter signatures are: create(slot, generation_out), drop(slot, gen),
 // preflight(slot, gen, max_new, prompt_csv, capacity, vocab, error_out, reused_out),
-// prefill_unit(slot, gen, prompt_csv, offset, completed_out), decode(slot, gen,
-// token_out, Decode_out), cancel_generation(slot, gen), and shutdown_fence().
+// prefill_unit(slot, gen, prompt_csv, completed_out), decode(slot, gen,
+// token_out), cancel_generation(slot, gen), and shutdown_fence().
 // create/drop mutate only the named slot. preflight validates generation, prefix,
 // and total prompt+output capacity atomically and initializes run state before
 // returning true; it must not mutate another slot. prompt_csv is a view into the
@@ -137,6 +138,10 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             continue;
         }
 
+        if (request.prompt_tokens > capacity || request.max_new > capacity - request.prompt_tokens) {
+            if (!write_line(output, "S_ERR capacity")) return Status::fatal;
+            continue;
+        }
         Error error = Error::invalid_request;
         uint32_t reused = 0;
         if (!backend.preflight(request.slot, request.generation, request.max_new, request.prompt_csv,
@@ -144,12 +149,13 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
             continue;
         }
-        if (reused > capacity || !write_line(output, "S_ACCEPT " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
-        bool terminal = false;
+        if (reused > request.prompt_tokens) {
+            if (!write_line(output, "S_ERR prefix")) return Status::fatal;
+            continue;
+        }
+        if (!write_line(output, "S_ACCEPT " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
         bool cancelled = false;
-        for (uint32_t unit = reused; unit < capacity; ++unit) {
-            // Backend reports completion after performing one bounded unit; false
-            // means more units remain. The prompt parser/preflight owns exact token count.
+        for (uint32_t unit = reused; unit < request.prompt_tokens; ++unit) {
             if (!write_line(output, "S_POLL " + std::to_string(request.slot) + " " + std::to_string(request.generation)) ||
                 !read_bounded(input, control_line, line_limit)) return Status::fatal;
             const std::string expected_next = "S_NEXT " + std::to_string(request.slot) + " " + std::to_string(request.generation);
@@ -162,25 +168,26 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             }
             if (control_line != expected_next) return Status::fatal;
             bool completed = false;
-            if (!backend.prefill_unit(request.slot, request.generation, request.prompt_csv, unit, completed)) return Status::fatal;
-            if (completed) { terminal = true; break; }
+            if (!backend.prefill_unit(request.slot, request.generation, request.prompt_csv, completed)) return Status::fatal;
+            if (completed) break;
         }
         if (cancelled) continue;
-        if (!terminal) return Status::fatal;
+        // Even a fully reused prompt must be explicitly released for decode.
+        if (!write_line(output, "S_POLL " + std::to_string(request.slot) + " " + std::to_string(request.generation)) ||
+            !read_bounded(input, control_line, line_limit)) return Status::fatal;
+        const std::string decode_next = "S_NEXT " + std::to_string(request.slot) + " " + std::to_string(request.generation);
+        const std::string decode_cancel = "S_CANCEL " + std::to_string(request.slot) + " " + std::to_string(request.generation);
+        if (control_line == decode_cancel) {
+            if (!backend.cancel_generation(request.slot, request.generation) ||
+                !write_line(output, "S_CANCELLED " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
+            continue;
+        }
+        if (control_line != decode_next) return Status::fatal;
         uint32_t produced = 0;
+        bool terminal = false;
         while (produced < request.max_new) {
             int64_t token = 0;
-            Decode result = Decode::failure;
-            if (!backend.decode(request.slot, request.generation, token, result)) return Status::fatal;
-            if (result == Decode::failure) return Status::fatal;
-            if (result == Decode::eos || result == Decode::stop) {
-                if (!produced) return Status::fatal;
-                const std::string expected_finish = "S_FINISH " + std::to_string(request.slot) + " " + std::to_string(request.generation);
-                if (!read_bounded(input, control_line, line_limit) || control_line != expected_finish) return Status::fatal;
-                terminal = true;
-                break;
-            }
-            if (result != Decode::token || token < 0 || token >= vocab ||
+            if (!backend.decode(request.slot, request.generation, token) || token < 0 || token >= vocab ||
                 !write_line(output, "S_T " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " + std::to_string(token))) return Status::fatal;
             ++produced;
             if (!read_bounded(input, control_line, line_limit)) return Status::fatal;
@@ -196,7 +203,10 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (control_line == expected_finish) { terminal = true; break; }
             if (control_line != expected_next) return Status::fatal;
         }
-        if (terminal && !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
+        if (produced == request.max_new) terminal = true;
+        if (terminal && !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
+                                    std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
+                                    std::to_string(produced) + " " + std::to_string(request.prompt_tokens + produced))) return Status::fatal;
     }
 }
 
