@@ -57,6 +57,9 @@ struct Fake {
         events.push_back("decode:" + std::to_string(slot));
         return true;
     }
+    bool finish_run(uint32_t slot, uint64_t generation, uint32_t occupied) {
+        return current[slot] == generation && occupied == prompt_tokens + decoded;
+    }
     bool cancel_generation(uint32_t slot, uint64_t generation) {
         if (current[slot] != generation) return false;
         current[slot] = 0;

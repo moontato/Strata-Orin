@@ -97,7 +97,8 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 // Backend adapter signatures are: create(slot, generation_out), drop(slot, gen),
 // preflight(slot, gen, max_new, prompt_csv, capacity, vocab, error_out, reused_out),
 // prefill_unit(slot, gen, prompt_csv, completed_out), decode(slot, gen,
-// token_out), cancel_generation(slot, gen), and shutdown_fence().
+// token_out), finish_run(slot, gen, occupied), cancel_generation(slot, gen),
+// and shutdown_fence().
 // create/drop mutate only the named slot. preflight validates generation, prefix,
 // and total prompt+output capacity atomically and initializes run state before
 // returning true; it must not mutate another slot. prompt_csv is a view into the
@@ -208,9 +209,11 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
         }
         if (decode_cancelled) continue;
         if (produced == request.max_new) terminal = true;
-        if (terminal && !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
-                                    std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
-                                    std::to_string(produced) + " " + std::to_string(request.prompt_tokens + produced))) return Status::fatal;
+        const uint32_t occupied = request.prompt_tokens + produced;
+        if (!terminal || !backend.finish_run(request.slot, request.generation, occupied) ||
+            !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
+                        std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
+                        std::to_string(produced) + " " + std::to_string(occupied))) return Status::fatal;
     }
 }
 
