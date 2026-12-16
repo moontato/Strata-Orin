@@ -6,6 +6,7 @@ All wire calls happen on one worker. `timeout` bounds waiting in the FIFO;
 must be used as context managers. Closing rejects queued work and cooperatively
 cancels an active run. It waits at most `4 * io_timeout + 3` seconds.
 """
+from array import array
 import math
 import queue
 import secrets
@@ -13,11 +14,24 @@ import threading
 import time
 from collections import deque
 
-from .orin_shared_wire import Refused, WireError
+from .orin_shared_wire import OWNER_CELLS, Refused, WireError
 
 
 class Closed(RuntimeError):
     pass
+
+
+_RETAINED_IDS = 4 * OWNER_CELLS  # four logical owners, four bytes per committed id
+_RETAINED_TEXT = 65536
+
+
+class _Record:
+    """One lease's committed token ids, kept host-side for faithful continuation."""
+
+    __slots__ = ('ids', 'prev_count', 'prev_sha', 'answer')
+
+    def __init__(self, ids, prev_count, prev_sha, answer):
+        self.ids, self.prev_count, self.prev_sha, self.answer = ids, prev_count, prev_sha, answer
 
 
 class _Task:
@@ -38,6 +52,7 @@ class Lifecycle:
         self._condition = threading.Condition()
         self._queue = deque()
         self._owners = {}
+        self._records = {}
         self._closing = False
         self._failed = False
         self._close_error = None
@@ -116,6 +131,7 @@ class Lifecycle:
                     task.reply.put((False, Closed('lifecycle closed')))
                 self._condition.notify_all()
             self._owners.clear()
+            self._records.clear()
             try:
                 if not self._failed:
                     self._client.quit(self._io)
@@ -135,6 +151,20 @@ class Lifecycle:
         except (KeyError, TypeError):
             raise ValueError('invalid lease') from None
 
+    def retained_ids(self, lease):
+        """This lease's own committed ids, or None. A diagnostic view, never another lease's."""
+        with self._condition:
+            record = self._records.get(lease)
+            return None if record is None else list(record.ids)
+
+    def _remember(self, lease, record):
+        with self._condition:
+            self._records[lease] = record
+
+    def _forget(self, lease):
+        with self._condition:
+            self._records.pop(lease, None)
+
     def _create(self):
         if len(self._owners) >= 4:
             raise RuntimeError('no free slots')
@@ -152,6 +182,7 @@ class Lifecycle:
             wire = self._owner(lease)
             self._client.drop(wire, self._io)
             del self._owners[lease]
+            self._forget(lease)
         return self._submit(op, timeout, cancel)
 
     def reset(self, lease, *, timeout=5, cancel=None):
@@ -159,11 +190,38 @@ class Lifecycle:
             wire = self._owner(lease)
             self._client.drop(wire, self._io)
             del self._owners[lease]
+            self._forget(lease)
             return self._create()
         return self._submit(op, timeout, cancel)
 
-    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None):
-        """Preflight a run on the worker and return once accepted."""
+    def retain(self, lease, *, ids, prev_count, prev_sha, answer, timeout=5):
+        """Record what this lease committed, on the worker, after a validated DONE."""
+        if not isinstance(ids, array) or ids.typecode not in 'ih':
+            raise ValueError('committed ids must be an integer array')
+        if type(prev_count) is not int or prev_count < 1 or not isinstance(prev_sha, str) or not prev_sha:
+            raise ValueError('invalid continuation bookkeeping')
+        if not isinstance(answer, str) or len(answer.encode()) > _RETAINED_TEXT:
+            raise ValueError('retained answer is too large')
+
+        def op():
+            self._owner(lease)
+            if not len(ids) or len(ids) > OWNER_CELLS or any(
+                    type(token) is not int or not 0 <= token < (1 << 31) for token in ids):
+                raise ValueError('invalid committed ids')
+            used = sum(len(record.ids) for record in self._records.values())
+            if used + len(ids) > _RETAINED_IDS:
+                return False  # host bookkeeping budget spent; continuation falls back to the plain render
+            self._remember(lease, _Record(array(ids.typecode, ids), prev_count, prev_sha, answer))
+            return True
+        return self._submit(op, timeout)
+
+    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False):
+        """Preflight a run on the worker and return once accepted.
+
+        `prepare(record)` runs on the worker with this lease's committed history (or
+        None) and returns the token ids to submit. The worker finishes one run's
+        terminal event before starting the next, so the history it reads is final.
+        """
         session = _Session(self)
 
         def op(task):
@@ -175,7 +233,14 @@ class Lifecycle:
                 wire = self._owner(key)
                 if task.cancel is not None and task.cancel.is_set():
                     raise TimeoutError('request cancelled before preflight')
-                cursor = self._client.run(wire, prompt, max_new, self._io)
+                chosen = prompt
+                if prepare is not None and not ephemeral:
+                    composed = prepare(self._records.get(key))
+                    if composed is not None:
+                        chosen = composed
+                if not isinstance(chosen, (list, tuple)) or not chosen:
+                    raise ValueError('invalid prompt token list')
+                cursor = self._client.run(wire, chosen, max_new, self._io)
             except Refused as exc:
                 if exc.reason == 'stale':
                     raise WireError('engine rejected a live lease') from exc
@@ -193,7 +258,7 @@ class Lifecycle:
             session._accepted = True
             session._key = key
             task.reply.put((True, session))
-            session._serve(cursor, key, ephemeral, task.cancel)
+            session._serve(cursor, key, ephemeral, task.cancel, collect and not ephemeral)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -234,8 +299,13 @@ class _Session:
         self._terminal = False
         self._accepted = False
         self._key = None
+        self._tokens = []
 
-    def _serve(self, cursor, key, ephemeral, cancel):
+    def committed(self):
+        """The token ids this run committed, or None when they were not collected."""
+        return self._tokens if self._accepted else None
+
+    def _serve(self, cursor, key, ephemeral, cancel, collect=False):
         pending = False
         deadline = time.monotonic() + self._lifecycle._io
         try:
@@ -267,8 +337,15 @@ class _Session:
                 else:
                     raise ValueError('invalid action')
                 pending = event.kind in ('poll', 'token')
+                if event.kind == 'token' and collect:
+                    if self._tokens is not None and len(self._tokens) < OWNER_CELLS:
+                        self._tokens.append(event.token)
+                    else:
+                        self._tokens = None  # this lease's host bookkeeping budget is spent
                 if event.kind == 'cancelled':
                     self._lifecycle._owners.pop(key, None)
+                    self._lifecycle._forget(key)
+                    self._tokens = None
                 terminal = event.kind in ('done', 'cancelled')
                 if terminal and ephemeral and key in self._lifecycle._owners:
                     # No successful HTTP terminal until the temporary owner has

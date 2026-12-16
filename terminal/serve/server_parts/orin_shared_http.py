@@ -1,6 +1,8 @@
 """Opt-in OpenAI chat handler for one already-ready Orin Lifecycle."""
 import codecs
 from contextlib import contextmanager
+from array import array
+import hashlib
 import json
 import secrets
 import select
@@ -17,8 +19,16 @@ _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_com
 _MAX_OUTPUT = 8192
 
 
+def _turn_digest(messages):
+    # surrogatepass: a client may send an unpaired surrogate, and a bookkeeping digest
+    # must not be the thing that breaks an otherwise completed turn.
+    return hashlib.sha256(
+        json.dumps(messages, ensure_ascii=False, sort_keys=True).encode('utf-8', 'surrogatepass')).hexdigest()
+
+
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
-                   decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True):
+                   decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
+                   continuation=None):
     """The caller owns a bounded listener, the resident Lifecycle, and readiness."""
     if not isinstance(model, str) or not model:
         raise ValueError('model required')
@@ -115,8 +125,13 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 poll.register(self.connection, select.POLLIN)
                 while not done.wait(.05):
                     try:
-                        if not poll.poll(0) or self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                        if not poll.poll(0):
                             continue
+                        if self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                            # Bytes after the declared body are a protocol violation on a
+                            # close-framed connection: stop serving this socket.
+                            cancel.set()
+                            return
                     except (BlockingIOError, InterruptedError):
                         continue
                     except OSError:
@@ -217,8 +232,25 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
             except (ValueError, RecursionError):
                 return self._error(400, 'Could not render prompt')
+            submitted = prompt
+            prepare = None
+            if lease is not None and continuation is not None:
+                def prepare(record, _prompt=prompt):
+                    # Runs on the lifecycle worker, after this lease's previous run has
+                    # reached its terminal event, and only for this lease's own history.
+                    nonlocal submitted
+                    if record is None:
+                        return None
+                    composed = continuation(messages, record)
+                    if composed is None:
+                        return None
+                    if not isinstance(composed, (list, tuple)) or not composed:
+                        raise Refused('invalid_request')  # internal guard: a composed prompt is a token list
+                    submitted = composed
+                    return composed
             try:
-                session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel)
+                session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
+                                        prepare=prepare, collect=lease is not None)
             except Refused as exc:
                 if exc.reason == 'capacity':
                     return self._error(413, 'Request exceeds available context capacity')
@@ -240,10 +272,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
 
             def emit(text):
                 if text:
+                    answer.append(text)
                     if stream:
                         chunk({'content': text})
-                    else:
-                        answer.append(text)
 
             try:
                 with session:
@@ -268,6 +299,18 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if event.kind == 'cancelled' or cancel.is_set():
                         return
                     emit(decoder.decode(b'', final=True))
+                if lease is not None and continuation is not None:
+                    # Bookkeeping only, and only for what this owner actually committed.
+                    # It is recorded before the client is told the turn is finished.
+                    tokens = session.committed()
+                    if tokens is not None and len(tokens) == event.generated:
+                        ids = array('i', submitted)
+                        ids.extend(tokens)
+                        try:
+                            lifecycle.retain(lease, ids=ids, prev_count=len(messages),
+                                             prev_sha=_turn_digest(messages), answer=''.join(answer))
+                        except (ValueError, RuntimeError, TimeoutError, OverflowError):
+                            pass
                 if stream:
                     chunk({}, finish)
                     self._sse(b'[DONE]')

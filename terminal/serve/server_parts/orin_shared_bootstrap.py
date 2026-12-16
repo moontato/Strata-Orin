@@ -4,12 +4,13 @@ from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import threading
 
-from .orin_shared_http import create_handler
+from .orin_shared_http import _turn_digest, create_handler
 from .orin_shared_lifecycle import Lifecycle
 from .orin_shared_wire import Client, WireError
 
@@ -53,11 +54,32 @@ def engine_environment(home: Path, library_dirs=()):
     return env
 
 
+def make_renderers(tokenizer, template, tags):
+    """The one text view of a conversation this server uses, for prompts and for matching."""
+    from serve.frontend import mark_think_literals, unmark_think_literals
+
+    def render_text(messages, add_generation_prompt=True):
+        marked, _, changed = mark_think_literals(messages, None, tags)
+        rendered = template.render(marked, enable_thinking=False, add_generation_prompt=add_generation_prompt)
+        if changed:
+            rendered, plain = unmark_think_literals(rendered, tags)
+            return rendered, plain
+        return rendered, ()
+
+    def render_prompt(messages):
+        rendered, plain = render_text(messages)
+        if plain:
+            return tokenizer.encode(rendered, parse_special=True, plain=plain)
+        return tokenizer.encode(rendered, parse_special=True)
+
+    return render_text, render_prompt
+
+
 def text_binding(assets):
     # Always take vocabulary and merges from the local native GGUF used by the
     # engine, not from another tokenizer with the same number of tokens.
     from strata_tokenizer import Tokenizer
-    from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals
+    from serve.frontend import ChatTemplate, literal_tags
     from serve.server_parts.end_tokens import end_token_ids
 
     tokenizer = Tokenizer.from_gguf(assets.native)
@@ -72,15 +94,69 @@ def text_binding(assets):
     if not end_ids or any(not 0 <= token < len(tokenizer.tokens) for token in end_ids):
         raise ValueError('could not identify the loaded tokenizer end tokens')
 
-    def render_prompt(messages):
-        marked, _, changed = mark_think_literals(messages, None, tags)
-        rendered = template.render(marked, enable_thinking=False)
-        if changed:
-            rendered, plain = unmark_think_literals(rendered, tags)
-            return tokenizer.encode(rendered, parse_special=True, plain=plain)
-        return tokenizer.encode(rendered, parse_special=True)
+    render_text, render_prompt = make_renderers(tokenizer, template, tags)
+    compose = continuation_composer(tokenizer, render_text, end_ids)
+    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose
 
-    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids
+
+_TAIL_TURNS = 8
+
+
+def continuation_composer(tokenizer, render_text, end_ids):
+    """Return the ids a faithful continuation must send, or None for the plain render.
+
+    The template trims assistant content and re-tokenization is not guaranteed to
+    reproduce the ids the engine committed, so the ids a lease actually committed are
+    reused verbatim only when the messages are exactly the previous turn, the answer
+    this server displayed, and new user turns. Nothing is searched for, copied from
+    another owner, or guessed.
+    """
+
+    def compose(messages, record):
+        prev_count, answer = record.prev_count, record.answer
+        if prev_count < 1 or len(messages) <= prev_count + 1 or len(messages) - prev_count - 1 > _TAIL_TURNS:
+            return None
+        prior = messages[prev_count]
+        if (set(prior) != {'role', 'content'} or prior['role'] != 'assistant' or prior['content'] != answer
+                or any(m['role'] != 'user' for m in messages[prev_count + 1:])):
+            return None
+        if _turn_digest(messages[:prev_count]) != record.prev_sha:
+            return None
+
+        # Mark where the displayed answer sits in the template, and require that the
+        # only difference between the marked and the real render is that answer.
+        sentinel = 'strataContinuation' + secrets.token_hex(8)
+        marked = messages[:prev_count] + [{'role': 'assistant', 'content': sentinel}]
+        try:
+            turn_end = render_text(marked, add_generation_prompt=False)[0]
+            probe = render_text(marked + messages[prev_count + 1:])[0]
+            canonical = render_text(messages)[0]
+        except Exception:
+            return None
+        if turn_end.count(sentinel) != 1 or probe.count(sentinel) != 1:
+            return None
+        closing = turn_end.split(sentinel, 1)[1]
+        tail = probe.split(sentinel, 1)[1]
+        if not closing or not tail.startswith(closing) or probe.replace(sentinel, answer.strip()) != canonical:
+            return None
+
+        closing_ids = tokenizer.encode(closing, parse_special=True)
+        if not closing_ids:
+            return None
+        committed, rest = record.ids, tokenizer.encode(tail[len(closing):], parse_special=True)
+        vocab = len(tokenizer.tokens)
+        if any(not 0 <= token < vocab for token in closing_ids) or any(not 0 <= token < vocab for token in rest):
+            return None  # the committed ids were checked against this vocabulary by the wire client
+        if committed[-1] in end_ids:
+            # The engine already committed the closing marker as the end token.
+            if closing_ids[0] != committed[-1]:
+                return None
+            suffix = closing_ids[1:] + rest
+        else:
+            suffix = closing_ids + rest
+        return list(committed) + suffix if suffix else None
+
+    return compose
 
 
 class OrinListener(ThreadingHTTPServer):
@@ -145,7 +221,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                 previous[sig] = signal.signal(sig, terminate)
         command = assets.command()
         env = engine_environment(args.home, args.library_dir)
-        vocab, render, token_bytes, end_ids = text_binding(assets)
+        vocab, render, token_bytes, end_ids, compose = text_binding(assets)
         if stop.is_set():
             raise InterruptedError
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=args.home)
@@ -161,7 +237,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             return process.poll() is None and lifecycle.available()
 
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
-                                 token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready)
+                                 token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
+                                 continuation=compose)
         with OrinListener(args.port, handler) as listener:
             port = listener.server_address[1]
             print(f'[strata] Orin shared serving ready at http://127.0.0.1:{port}', flush=True)

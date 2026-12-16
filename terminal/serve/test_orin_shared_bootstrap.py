@@ -43,7 +43,7 @@ send('S_BYE')
 BOOT = '''
 import sys
 from serve.server_parts import orin_shared_bootstrap as boot
-boot.text_binding = lambda assets: (8, lambda messages: [4, 5], lambda token: b"hello", {7})
+boot.text_binding = lambda assets: (8, lambda messages: [4, 5], lambda token: b"hello", {7}, None)
 raise SystemExit(boot.main(sys.argv[1:]))
 '''
 

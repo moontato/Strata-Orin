@@ -222,6 +222,27 @@ def test_disconnect_cancels_before_reuse(serving):
         conn.close()
 
 
+def test_extra_bytes_after_the_body_end_that_connection(serving):
+    server, wire = serving
+    wire.next_gate = threading.Event()
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    try:
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload(stream=True)),
+                     {'Authorization': 'Bearer secret'})
+        reply = conn.getresponse()
+        assert reply.status == 200 and wire.entered.wait(1)
+        # Content-Length was already satisfied: a pipelined request is not ours to serve.
+        reply.fp.raw._sock.sendall(b'GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+        time.sleep(.12)  # allow the bounded 50 ms watcher to see the unexpected byte
+        wire.next_gate.set()
+        assert wire.cancelled.wait(1) and not wire.live
+        assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 200
+        assert not wire.overlap
+    finally:
+        wire.next_gate.set()
+        conn.close()
+
+
 def test_parallel_clients_are_serialized_by_lifecycle(serving):
     server, wire = serving
     results = []
