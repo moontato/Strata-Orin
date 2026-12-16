@@ -34,6 +34,12 @@ AND batch slots would test a state the engine cannot be in.
   11  strict, integrated status unknown       it refuses: the pool question is unanswered, not answered
   12  advisory, integrated status unknown     it prices as two pools, says so, and the start continues
   13  a typo in STRATA_MEM_ADMIT    one diagnostic, no ledger
+  16  strict, two owners when only one arena fits   it refuses
+  17  strict, both owner arenas fit with the reserve  the start continues
+  18  strict, --orin-shared-kv when the shared payload and four arenas do not fit   it refuses, and no arena is
+      cudaMalloc'd
+  19  strict, --orin-shared-kv fits with the 8 GiB board reserve   the start continues, priced as four private
+      arenas plus one preallocated resident INT8 payload
 
 Exit 0 when every case behaves as stated.  No GPU, no CUDA, no model, no download.
 """
@@ -78,6 +84,11 @@ PREAMBLE = r"""
 #include <string>
 #include <vector>
 
+// generate.cpp defines this for a plain Linux CUDA build (`#if defined(__linux__) && ...` at its line 51), and the
+// admission pieces contain #ifdef-guarded shared-pool pricing.  Without it this screen would compile a version of the
+// admission code the serving engine never runs.
+#define STRATA_ORIN_SHARED_PROBE 1
+
 #define CUDA_STUB_OK 0
 #define cudaSuccess CUDA_STUB_OK
 static int cudaGetDevice(int* d) { *d = 0; return CUDA_STUB_OK; }
@@ -104,6 +115,10 @@ strata::kernels::QsaShapes qsa_shapes(const ModelGeometry&) {   // layout.hpp's 
     return s;
 }
 uint64_t session_bytes(const ModelGeometry&, int64_t, int64_t, int64_t, int64_t) { return CASE_ARENA; }
+// The shared-pool sizing, at the figures the qualified four-slot board run recorded: one 5,536,481,280-byte
+// INT8 payload and four private arenas of 479,904,512 bytes.  Stubbed like every other engine call here.
+uint64_t session_shared_q8_bytes(const ModelGeometry&, int64_t, int64_t) { return CASE_SHARED_ARENA; }
+uint64_t orin_shared_q8_payload_bytes(const ModelGeometry&) { return CASE_SHARED_PAYLOAD; }
 int session_init(const ModelGeometry&, int64_t, int64_t, void*, SessionState&, int64_t, int64_t) { return CASE_INIT_OK; }
 void session_zero(SessionState&, const ModelGeometry&, void*, void*) {}
 uint64_t qsa_kv_host_bytes() { return CASE_HOST_MEASURED; }
@@ -168,7 +183,9 @@ DRIVER = r"""
                   int64_t prompt_cache = 1; int64_t conversation_cache_mib = CASE_CONVO_CACHE_MIB;
                   bool orin_two_owner_probe = CASE_TWO_OWNER;
                   bool orin_four_slot_probe = false;
+                  bool orin_shared_kv = CASE_SHARED_KV;  // --orin-shared-kv: serving on the shared pool
                   bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
+                  bool orin_shared_storage() const { return orin_four_slot_probe || orin_shared_kv; }
                   int64_t vram_reserve_mib = 8192; } o{};
     const int64_t K = 8;
     struct Stage { int dev; int64_t lb, le; };
@@ -303,10 +320,24 @@ def main():
          dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"},
               must=["two persistent owner session arenas", "AFTER-ADMISSION"],
               must_not=["drafter (MTP) K/V state", "before the batch slots", "refusing"])),
+        (18, "strict, --orin-shared-kv when the shared payload and four arenas do not fit",
+         dict(CASE_SHARED_KV=1, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0, CASE_RESERVE=0, CASE_DEVICE_FREE=6 * GiB),
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["four private session arenas", "one preallocated resident INT8 payload", "refusing to start"],
+              must_not=["drafter (MTP) K/V state", "before the batch slots", "AFTER-ADMISSION",
+                        "two persistent owner session arenas"])),
+        (19, "strict, --orin-shared-kv fits with the 8 GiB board reserve",
+         dict(CASE_SHARED_KV=1, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0, CASE_RESERVE=8 * GiB,
+              CASE_DEVICE_FREE=17 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["four private session arenas", "one preallocated resident INT8 payload", "AFTER-ADMISSION"],
+              must_not=["drafter (MTP) K/V state", "before the batch slots", "refusing",
+                        "two persistent owner session arenas"])),
     ]
 
-    defaults = dict(CASE_TWO_OWNER=0, CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
-                    CASE_ARENA=4300 * MiB, CASE_HOST_MEASURED=2600 * MiB, CASE_DRAFTER=300 * MiB,
+    defaults = dict(CASE_TWO_OWNER=0, CASE_SHARED_KV=0, CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
+                    CASE_ARENA=4300 * MiB, CASE_SHARED_ARENA=479904512, CASE_SHARED_PAYLOAD=5536481280,
+                    CASE_HOST_MEASURED=2600 * MiB, CASE_DRAFTER=300 * MiB,
                     CASE_EXPERTS=8 * GiB, CASE_CONVO_CACHE_MIB=0, CASE_RAM_TOTAL=61 * GiB,
                     CASE_RAM_AVAILABLE=45 * GiB, CASE_RESERVE=8 * GiB, CASE_DEVICE_TOTAL=61 * GiB,
                     CASE_DEVICE_FREE=13 * GiB,            # tight on purpose: the batch cases must not fit
