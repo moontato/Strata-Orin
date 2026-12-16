@@ -74,6 +74,56 @@ class FakeRun:
         return Event('token', token=7)
 
 
+def test_queue_timeout_does_not_abandon_started_owner_creation():
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowCreate(Fake):
+        def new(self, timeout):
+            entered.set()
+            assert release.wait(timeout=timeout)
+            return super().new(timeout)
+
+    f = SlowCreate()
+    with Lifecycle(f, io_timeout=2) as lifecycle:
+        results = []
+
+        def create():
+            try:
+                results.append(lifecycle.create(timeout=.1))
+            except Exception as exc:
+                results.append(exc)
+
+        caller = threading.Thread(target=create)
+        caller.start()
+        try:
+            assert entered.wait(timeout=1)
+            caller.join(.15)
+            assert caller.is_alive() and not results
+        finally:
+            release.set()
+            caller.join(1)
+        assert len(results) == 1 and isinstance(results[0], str)
+        lifecycle.drop(results[0])
+        assert not f.slots
+
+
+def test_failed_ephemeral_drop_does_not_publish_done():
+    class FailDrop(Fake):
+        def drop(self, lease, timeout):
+            raise WireError('drop unconfirmed')
+
+    f = FailDrop()
+    with Lifecycle(f, io_timeout=.5) as lifecycle:
+        with pytest.raises(WireError, match='drop unconfirmed'):
+            with lifecycle.run(None, [1], 1) as run:
+                run.event()
+                run.respond('next')
+                run.respond('finish')
+        with pytest.raises(Closed):
+            lifecycle.create()
+    assert f.closed
+
+
 def test_owners_reset_refusal_and_ephemeral_cleanup():
     f = Fake()
     with Lifecycle(f, io_timeout=.5) as lifecycle:

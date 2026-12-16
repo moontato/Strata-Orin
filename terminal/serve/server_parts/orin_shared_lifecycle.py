@@ -4,7 +4,7 @@ Construct after Client.ready(), and always close (or use as a context manager).
 All wire calls happen on one worker. `timeout` bounds waiting in the FIFO;
 `io_timeout` bounds each wire call and idle accepted sessions. Accepted runs
 must be used as context managers. Closing rejects queued work and cooperatively
-cancels an active run. It waits at most `2 * io_timeout + 2` seconds.
+cancels an active run. It waits at most `4 * io_timeout + 3` seconds.
 """
 import math
 import queue
@@ -21,8 +21,8 @@ class Closed(RuntimeError):
 
 
 class _Task:
-    def __init__(self, operation, deadline, handoff=False):
-        self.operation, self.deadline = operation, deadline
+    def __init__(self, operation, deadline, cancel, handoff=False):
+        self.operation, self.deadline, self.cancel = operation, deadline, cancel
         self.reply = queue.Queue(maxsize=1)
         self.handoff = handoff
 
@@ -48,8 +48,10 @@ class Lifecycle:
     def _submit(self, operation, timeout, cancel=None, *, handoff=False):
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('invalid timeout')
-        task = _Task(operation, time.monotonic() + timeout, handoff)
+        task = _Task(operation, time.monotonic() + timeout, cancel, handoff)
         with self._condition:
+            if cancel is not None and cancel.is_set():
+                raise TimeoutError('queue cancelled')
             if self._closing or self._failed:
                 raise Closed('lifecycle closed')
             if len(self._queue) >= self._limit:
@@ -67,11 +69,9 @@ class Lifecycle:
                     self._condition.notify_all()
                     raise TimeoutError('queue timeout')
                 self._condition.wait(min(remaining, .05))
-        remaining = max(0, task.deadline - time.monotonic())
-        try:
-            ok, value = task.reply.get(timeout=remaining)
-        except queue.Empty:
-            raise TimeoutError('queue timeout') from None
+        # Once dequeued, wait for the wire operation's own bound. Abandoning
+        # create/reset here could orphan a live owner whose secret never arrived.
+        ok, value = task.reply.get()
         if not ok:
             raise value
         return value
@@ -88,6 +88,8 @@ class Lifecycle:
                     self._condition.notify_all()
                     self._active = task
                 try:
+                    if task.cancel is not None and task.cancel.is_set():
+                        raise TimeoutError('queue cancelled')
                     if time.monotonic() >= task.deadline:
                         raise TimeoutError('queue timeout')
                     value = task.operation(task) if task.handoff else task.operation()
@@ -136,11 +138,10 @@ class Lifecycle:
     def _create(self):
         if len(self._owners) >= 4:
             raise RuntimeError('no free slots')
-        wire = self._client.new(self._io)
         lease = secrets.token_urlsafe(32)
         while lease in self._owners:
             lease = secrets.token_urlsafe(32)
-        self._owners[lease] = wire
+        self._owners[lease] = self._client.new(self._io)
         return lease
 
     def create(self, *, timeout=5, cancel=None):
@@ -172,10 +173,12 @@ class Lifecycle:
                 if ephemeral:
                     key = self._create()
                 wire = self._owner(key)
-                if time.monotonic() >= task.deadline or (cancel is not None and cancel.is_set()):
-                    raise TimeoutError('queue cancelled')
+                if task.cancel is not None and task.cancel.is_set():
+                    raise TimeoutError('request cancelled before preflight')
                 cursor = self._client.run(wire, prompt, max_new, self._io)
-            except Refused:
+            except Refused as exc:
+                if exc.reason == 'stale':
+                    raise WireError('engine rejected a live lease') from exc
                 if ephemeral and key in self._owners:
                     self._client.drop(self._owners[key], self._io)
                     del self._owners[key]
@@ -190,7 +193,7 @@ class Lifecycle:
             session._accepted = True
             session._key = key
             task.reply.put((True, session))
-            session._serve(cursor, key, ephemeral)
+            session._serve(cursor, key, ephemeral, task.cancel)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -198,7 +201,7 @@ class Lifecycle:
         with self._condition:
             self._closing = True
             self._condition.notify_all()
-        self._thread.join(2 * self._io + 2)
+        self._thread.join(4 * self._io + 3)
         if self._thread.is_alive():
             self._failed = True
             abort = getattr(self._client, 'abort', None)
@@ -228,7 +231,7 @@ class _Session:
         self._accepted = False
         self._key = None
 
-    def _serve(self, cursor, key, ephemeral):
+    def _serve(self, cursor, key, ephemeral, cancel):
         pending = False
         deadline = time.monotonic() + self._lifecycle._io
         try:
@@ -236,8 +239,11 @@ class _Session:
                 try:
                     command = self._commands.get(timeout=min(.05, max(.001, deadline - time.monotonic())))
                 except queue.Empty:
-                    if not self._lifecycle._closing and time.monotonic() < deadline:
+                    if (not self._lifecycle._closing and time.monotonic() < deadline
+                            and not (cancel is not None and cancel.is_set())):
                         continue
+                    command = 'cancel'
+                if self._lifecycle._closing or (cancel is not None and cancel.is_set()):
                     command = 'cancel'
                 if command == 'event':
                     if pending:
@@ -259,10 +265,16 @@ class _Session:
                 pending = event.kind in ('poll', 'token')
                 if event.kind == 'cancelled':
                     self._lifecycle._owners.pop(key, None)
+                terminal = event.kind in ('done', 'cancelled')
+                if terminal and ephemeral and key in self._lifecycle._owners:
+                    # No successful HTTP terminal until the temporary owner has
+                    # actually been dropped. A failed drop poisons the lifecycle.
+                    self._lifecycle._client.drop(self._lifecycle._owners[key], self._lifecycle._io)
+                    del self._lifecycle._owners[key]
                 deadline = time.monotonic() + self._lifecycle._io
                 if not self._replies.full():
                     self._replies.put((True, event))
-                if event.kind in ('done', 'cancelled'):
+                if terminal:
                     return
         except Exception as exc:
             self._lifecycle._failed = True
@@ -271,13 +283,6 @@ class _Session:
             raise
         finally:
             self._terminal = True
-            if ephemeral and key in self._lifecycle._owners and not self._lifecycle._failed:
-                try:
-                    self._lifecycle._client.drop(self._lifecycle._owners[key], self._lifecycle._io)
-                    del self._lifecycle._owners[key]
-                except Exception:
-                    self._lifecycle._failed = True
-                    raise
 
     def _call(self, command):
         with self._call_lock:
@@ -295,7 +300,10 @@ class _Session:
                     if self._terminal or not self._lifecycle._thread.is_alive():
                         raise Closed('run ended')
             if not ok:
+                self._terminal = True
                 raise result
+            if result.kind in ('done', 'cancelled'):
+                self._terminal = True
             return result
 
     def event(self):
