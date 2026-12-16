@@ -246,6 +246,13 @@ class Client:
         finally:
             self._lock.release()
 
+    def abort(self):
+        """Immediately kill the child without waiting for or taking the wire lock."""
+        try:
+            self._process.kill()
+        except ProcessLookupError:
+            pass
+
     def close(self):
         """Fail-stop an abandoned client, then reap its child."""
         if not self._lock.acquire(blocking=False):

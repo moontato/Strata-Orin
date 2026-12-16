@@ -15,7 +15,11 @@ class Fake:
         self.next_id = 0
         self.refuse = False
         self.fail = False
+        self.fail_run = False
         self.closed = False
+        self.quit_called = False
+        self.cancelled = threading.Event()
+        self.event_read = threading.Event()
 
     def record(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -33,10 +37,17 @@ class Fake:
         self.slots.remove(lease)
 
     def run(self, lease, prompt, max_new, timeout):
+        if self.fail_run:
+            self.calls.append(('run', threading.get_ident()))
+            raise WireError('failed')
         self.record('run')
         if self.refuse:
             raise Refused('prefix')
         return FakeRun(self, lease)
+
+    def quit(self, timeout):
+        self.calls.append(('quit', threading.get_ident()))
+        self.quit_called = True
 
     def close(self):
         self.closed = True
@@ -49,12 +60,14 @@ class FakeRun:
 
     def event(self, timeout):
         self.client.record('event')
+        self.client.event_read.set()
         return Event('poll')
 
     def respond(self, action, timeout):
         self.client.record(action)
         if action == 'cancel':
             self.client.slots.remove(self.lease)
+            self.client.cancelled.set()
             return Event('cancelled')
         if action == 'finish':
             return Event('done')
@@ -81,6 +94,55 @@ def test_owners_reset_refusal_and_ephemeral_cleanup():
             assert run.respond('finish').kind == 'done'
         assert len(f.slots) == 3
     assert f.closed
+    assert f.quit_called
+
+
+def test_idle_session_cancels_and_releases_ephemeral_owner():
+    f = Fake()
+    lifecycle = Lifecycle(f, io_timeout=.1)
+    session = lifecycle.run(None, [1], 1)
+    assert f.event_read.wait(1)
+    assert f.cancelled.wait(1)
+    assert session._terminal
+    assert not f.slots
+    lifecycle.close()
+
+
+def test_wire_failure_during_ephemeral_preflight_does_not_drop():
+    f = Fake()
+    lifecycle = Lifecycle(f)
+    f.fail_run = True
+    with pytest.raises(WireError, match='failed'):
+        lifecycle.run(None, [1], 1)
+    assert [name for name, _ in f.calls] == ['new', 'run', 'close']
+    with pytest.raises(Closed):
+        lifecycle.create()
+
+
+def test_bounded_queue_rejects_without_helper_submission():
+    f = Fake()
+    lifecycle = Lifecycle(f, queue_limit=1, io_timeout=.5)
+    owner = lifecycle.create()
+    session = lifecycle.run(owner, [1], 1)
+    assert session.event().kind == 'poll'
+    results = []
+    waiting = threading.Thread(target=lambda: _capture(results, lifecycle.create))
+    waiting.start()
+    with lifecycle._condition:
+        assert lifecycle._condition.wait_for(lambda: len(lifecycle._queue) == 1, timeout=1)
+    with pytest.raises(RuntimeError, match='queue full'):
+        lifecycle.create()
+    session.respond('cancel')
+    waiting.join(1)
+    assert len(results) == 1 and isinstance(results[0], str)
+    lifecycle.close()
+
+
+def _capture(results, operation):
+    try:
+        results.append(operation())
+    except Exception as exc:
+        results.append(exc)
 
 
 def test_finish_retains_and_exception_cancels_before_reuse():
@@ -140,7 +202,8 @@ def test_close_cancels_active_run_and_rejects_new_work():
     run = lifecycle.run(owner, [1], 1)
     assert run.event().kind == 'poll'
     lifecycle.close()
-    assert [name for name, _ in f.calls][-2:] == ['cancel', 'close']
+    names = [name for name, _ in f.calls]
+    assert names.index('cancel') < names.index('quit') < names.index('close')
     assert not f.slots
     with pytest.raises(Closed): lifecycle.create()
 
