@@ -56,17 +56,25 @@ def file_hash(path, git_blob=False):
     blob = hashlib.sha1() if git_blob else None
     if blob:
         blob.update(f'blob {st.st_size}\0'.encode())
-    with path.open('rb') as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        require(identity(st) == identity(before), f'file changed while opening: {path}')
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(chunk)
             if blob:
                 blob.update(chunk)
+        require(identity(before) == identity(os.fstat(stream.fileno())), f'file changed during digest: {path}')
     return h.hexdigest(), blob.hexdigest() if blob else None
 
 
 def inventory(root):
     result = []
-    for base, dirs, files in os.walk(root, followlinks=False):
+    def failed(error):
+        raise error
+    for base, dirs, files in os.walk(root, followlinks=False, onerror=failed):
         for name in dirs + files:
             p = Path(base) / name
             rel = relative(p.relative_to(root).as_posix())
@@ -80,8 +88,9 @@ def inventory(root):
 
 
 def git(git_dir, *args):
-    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS='1', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')
-    result = subprocess.run(['git', '--git-dir', str(git_dir), *args], capture_output=True, env=env)
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1',
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
+    result = subprocess.run(['/usr/bin/git', '--git-dir', str(git_dir), *args], capture_output=True, env=env)
     require(result.returncode == 0, 'git command failed: ' + ' '.join(args))
     return result.stdout
 
@@ -126,7 +135,9 @@ def record_file(root, rel):
 
 def audit(source, build, git_dir, commit, tree, entries, meta, receipt):
     source, build, git_dir = absolute(source, True), absolute(build, True), absolute(git_dir, True)
-    require(not (source == build or source in build.parents or build in source.parents), 'source and build must not overlap')
+    roots = (source, build, git_dir)
+    require(not any(a == b or a in b.parents or b in a.parents
+                    for i, a in enumerate(roots) for b in roots[i+1:]), 'source, build and Git roots must not overlap')
     entries = source_identity(source, git_dir, commit, tree, entries)
     keys(meta, ('configure_argv', 'compile_argv', 'working_directory', 'environment', 'tools', 'logs', 'compile_commands', 'cmake_cache'))
     cwd = absolute(meta['working_directory'], True)
@@ -152,7 +163,8 @@ def audit(source, build, git_dir, commit, tree, entries, meta, receipt):
         rel = relative(meta[field])
         require(Path(rel).name == basename and rel in bypath, 'required CMake output missing')
     exe = relative(receipt['executable'])
-    require(exe in bypath and bypath[exe]['sha256'] == receipt['executable_sha256'], 'receipt executable mismatch')
+    require(exe in bypath and int(bypath[exe]['mode'], 8) & 0o111 and
+            bypath[exe]['sha256'] == receipt['executable_sha256'], 'receipt executable mismatch')
     return {'format': FORMAT, 'source_root': str(source), 'build_root': str(build), 'git_dir': str(git_dir),
             'source': {'commit': commit, 'tree': tree, 'files': entries}, 'metadata': meta, 'receipt': receipt,
             'build_files': files, 'log_files': logs,
@@ -194,7 +206,7 @@ def main():
             output = Path(args.output)
             parent = absolute(str(output.parent), True)
             require(output.name not in ('', '.', '..') and str(output) == str(parent / output.name), 'invalid output path')
-            for root in (Path(doc['source_root']), Path(doc['build_root']), Path(doc['git_dir']), Path(doc['metadata']['working_directory'])):
+            for root in (Path(doc['source_root']), Path(doc['build_root']), Path(doc['git_dir'])):
                 require(output != root and root not in output.parents, 'output must be outside audited roots')
             with output.open('x', encoding='utf-8') as stream:
                 json.dump(doc, stream, indent=2, sort_keys=True)

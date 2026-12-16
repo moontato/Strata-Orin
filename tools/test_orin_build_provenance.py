@@ -51,6 +51,7 @@ def case(tmp_path):
     manifest.write_text(''.join(json.dumps(r) + '\n' for r in rows))
     for rel, data in [('compile_commands.json', b'[]'), ('CMakeCache.txt', b'cache'), ('bin/probe', b'binary')]:
         put(build / rel, data)
+    (build / 'bin/probe').chmod(0o755)
     put(phase / 'compile.log', b'ok'); put(phase / 'native.log', b'pass')
     tool = tmp_path / 'compiler'; put(tool, b'tool')
     meta = dict(configure_argv=['cmake', '-S', str(src), '-B', str(build)], compile_argv=['cmake', '--build', str(build)], working_directory=str(tmp_path / 'run'), environment={'TMPDIR': '/tmp', 'LD_LIBRARY_PATH': '/lib'}, tools=[dict(name='compiler', path=str(tool), sha256=sha(b'tool'))], logs=['phase/compile.log', 'phase/native.log'], compile_commands='compile_commands.json', cmake_cache='CMakeCache.txt')
@@ -108,9 +109,17 @@ def test_receipt_tool_and_output(case):
     assert run('verify', case['output']).returncode == 2
 
 
-def test_build_symlink_and_output_inside_run_refused(case):
+def test_build_symlink_and_output_inside_build_refused(case):
     (case['build'] / 'escape').symlink_to(case['tmp_path'], target_is_directory=True)
     assert run(*case['args']).returncode == 2
     (case['build'] / 'escape').unlink()
-    args = list(case['args']); args[-1] = case['tmp_path'] / 'run' / 'capture.json'
+    args = list(case['args']); args[-1] = case['build'] / 'capture.json'
     assert run(*args).returncode == 2
+    args[-1] = case['tmp_path'] / 'run' / 'capture.json'
+    assert run(*args).returncode == 0
+    assert run('verify', args[-1]).returncode == 0
+
+
+def test_receipt_without_executable_mode_refused(case):
+    (case['build'] / 'bin/probe').chmod(0o644)
+    assert run(*case['args']).returncode == 2
