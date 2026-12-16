@@ -73,7 +73,7 @@ MUTATIONS = [
      "    checkpoint_policy::LearnedPlain policy_learned;",
      "    // no parked policy state"),
     ("a park no longer stores the source conversation's learned targets", GEN,
-     "                image.policy_learned = src.policy_learned;   // the policy travels with the checkpoint chain it learned from",
+     "                image.policy_learned = src.policy_learned;",
      "                // no policy state copied into this image"),
     ("a parked restore no longer returns the parked conversation's targets", GEN,
      "ckpt_learn = strata::core::checkpoint_policy::Learned::from_plain(incoming->policy_learned);",
@@ -197,7 +197,12 @@ def main():
                 print(f"FAIL: the mutation '{what}' does not apply cleanly ({original.count(old)} matches): {rel}")
                 problems += 1
                 continue
-            path.write_text(original.replace(old, new, 1), encoding="utf-8")
+            mutated = original.replace(old, new, 1)
+            if mutated == original:
+                print(f"FAIL: the mutation '{what}' did not change bytes: {rel}")
+                problems += 1
+                continue
+            path.write_text(mutated, encoding="utf-8")
             g = run_guard(root)
             pure = run_pure_tests(root)
             out = g.stdout + g.stderr
