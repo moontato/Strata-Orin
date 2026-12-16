@@ -10,6 +10,7 @@ using namespace strata::program::orin_shared_serve;
 
 struct Fake {
     uint64_t current[4]{};
+    uint64_t next_generation[4]{};
     std::vector<std::string> events;
     std::vector<int64_t> committed;
     uint32_t prompt_tokens = 0;
@@ -17,10 +18,12 @@ struct Fake {
     uint32_t prefilled = 0;
     uint32_t decoded = 0;
     bool cancel_cleared = false;
+    bool incomplete_prefill = false;
     bool shutdown = false;
 
     bool create(uint32_t slot, uint64_t& generation) {
-        generation = ++current[slot];
+        generation = ++next_generation[slot];
+        current[slot] = generation;
         events.push_back("create:" + std::to_string(slot));
         return true;
     }
@@ -45,7 +48,7 @@ struct Fake {
     bool prefill_unit(uint32_t slot, uint64_t, std::string_view, bool& completed) {
         ++prefilled;
         events.push_back("prefill:" + std::to_string(slot));
-        completed = prefilled == prompt_tokens - reused;
+        completed = !incomplete_prefill && prefilled == prompt_tokens - reused;
         return true;
     }
     bool decode(uint32_t slot, uint64_t, int64_t& token) {
@@ -109,6 +112,24 @@ void decode_cancel_clears_only_target_generation() {
     check(output.str().find("S_DONE") == std::string::npos);
 }
 
+void final_token_cancel_continues_to_next_lifecycle_frame() {
+    Fake fake;
+    std::istringstream input("S_NEW 0\nS_RUN 0 1 1 10\nS_NEXT 0 1\nS_NEXT 0 1\nS_CANCEL 0 1\nS_NEW 0\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\nS_CANCELLED 0 1\nS_NEW 0 2\nS_BYE\n");
+    check(fake.cancel_cleared && fake.current[0] == 2 && output.str().find("S_DONE") == std::string::npos);
+}
+
+void incomplete_prefill_is_fatal_without_decode() {
+    Fake fake;
+    fake.incomplete_prefill = true;
+    std::istringstream input("S_NEW 0\nS_RUN 0 1 1 10\nS_NEXT 0 1\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::fatal);
+    check(fake.prefilled == 1 && fake.decoded == 0);
+}
+
 void malformed_control_is_fatal_without_extra_device_work() {
     Fake fake;
     std::istringstream input("S_NEW 0\nS_RUN 0 1 1 2\nS_NEXT 0 1\nwrong\n");
@@ -154,6 +175,8 @@ int main() {
     capacity_rejects_prompt_plus_requested_before_backend_work();
     exact_reuse_and_early_finish_reports_occupancy();
     decode_cancel_clears_only_target_generation();
+    final_token_cancel_continues_to_next_lifecycle_frame();
+    incomplete_prefill_is_fatal_without_decode();
     malformed_control_is_fatal_without_extra_device_work();
     reused_prefix_cannot_exceed_prompt();
     initial_decode_cancel_and_reused_bounds();

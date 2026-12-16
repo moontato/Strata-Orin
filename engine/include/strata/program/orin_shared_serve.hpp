@@ -155,6 +155,7 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
         }
         if (!write_line(output, "S_ACCEPT " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
         bool cancelled = false;
+        bool prefill_completed = reused == request.prompt_tokens;
         for (uint32_t unit = reused; unit < request.prompt_tokens; ++unit) {
             if (!write_line(output, "S_POLL " + std::to_string(request.slot) + " " + std::to_string(request.generation)) ||
                 !read_bounded(input, control_line, line_limit)) return Status::fatal;
@@ -169,9 +170,10 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (control_line != expected_next) return Status::fatal;
             bool completed = false;
             if (!backend.prefill_unit(request.slot, request.generation, request.prompt_csv, completed)) return Status::fatal;
-            if (completed) break;
+            if (completed) { prefill_completed = true; break; }
         }
         if (cancelled) continue;
+        if (!prefill_completed) return Status::fatal;
         // Even a fully reused prompt must be explicitly released for decode.
         if (!write_line(output, "S_POLL " + std::to_string(request.slot) + " " + std::to_string(request.generation)) ||
             !read_bounded(input, control_line, line_limit)) return Status::fatal;
@@ -185,6 +187,7 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
         if (control_line != decode_next) return Status::fatal;
         uint32_t produced = 0;
         bool terminal = false;
+        bool decode_cancelled = false;
         while (produced < request.max_new) {
             int64_t token = 0;
             if (!backend.decode(request.slot, request.generation, token) || token < 0 || token >= vocab ||
@@ -197,12 +200,13 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (control_line == expected_cancel) {
                 if (!backend.cancel_generation(request.slot, request.generation) ||
                     !write_line(output, "S_CANCELLED " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
-                terminal = false;
+                decode_cancelled = true;
                 break;
             }
             if (control_line == expected_finish) { terminal = true; break; }
             if (control_line != expected_next) return Status::fatal;
         }
+        if (decode_cancelled) continue;
         if (produced == request.max_new) terminal = true;
         if (terminal && !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
                                     std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
