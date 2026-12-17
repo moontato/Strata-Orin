@@ -1,0 +1,171 @@
+"""Protocol/lifecycle tests for the sampled-MTP wire client using a loopback child."""
+import json
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.request import Request as HttpRequest, urlopen
+
+from server_parts.orin_shared_http import create_handler
+from server_parts.orin_shared_lifecycle import Lifecycle
+from server_parts.orin_shared_mtp_wire import Client
+
+
+_FAKE_ENGINE = r'''
+import sys, time
+owners = {}
+generations = [0, 0, 0, 0]
+active = {}
+def emit(line):
+    print(line, flush=True)
+emit('S_READY 2 4 524288 262144')
+for line in sys.stdin:
+    fields = line.rstrip('\n').split(' ')
+    if fields[0] == 'S_NEW':
+        slot = int(fields[1]); generations[slot] += 1
+        owners[slot] = generations[slot]
+        emit(f'S_NEW {slot} {generations[slot]}')
+    elif fields[0] == 'S_BATCH':
+        count = int(fields[1]); clauses = fields[2:]
+        active.clear(); accepted = []
+        for clause in clauses:
+            f = clause.split(':', 13)
+            slot, gen, maximum = int(f[0]), int(f[1]), int(f[2])
+            prompt = f[13].split(',')
+            active[slot] = [gen, maximum, len(prompt), 0]
+            accepted.append(f'{slot}:{gen}:{len(prompt)}:0')
+        emit('S_ACCEPT_BATCH ' + str(count) + ' ' + ' '.join(accepted))
+        emit('S_POLL_BATCH')
+    elif fields[0] == 'S_NEXT_BATCH':
+        time.sleep(0.01)
+        for slot in list(sorted(active)):
+            gen, maximum, prompt, produced = active[slot]
+            produced += 1
+            active[slot][3] = produced
+            emit(f'S_T {slot} {gen} {20 + slot}')
+            if produced == maximum:
+                emit(f'S_DONE {slot} {gen} {prompt} 0 {produced} {prompt + produced}')
+                del active[slot]
+        if active:
+            emit('S_POLL_BATCH')
+    elif fields[0] == 'S_CANCEL':
+        slot, gen = int(fields[1]), int(fields[2])
+        active.pop(slot, None)
+        emit(f'S_CANCELLED {slot} {gen}')
+        if active:
+            emit('S_POLL_BATCH')
+    elif fields[0] == 'S_DROP':
+        slot, gen = int(fields[1]), int(fields[2])
+        owners.pop(slot, None)
+        emit(f'S_DROP {slot} {gen}')
+    elif fields[0] == 'S_QUIT':
+        emit('S_BYE')
+        break
+    else:
+        raise RuntimeError('unexpected frame: ' + line)
+'''
+
+
+def _client():
+    process = subprocess.Popen([sys.executable, '-u', '-c', _FAKE_ENGINE], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    client = Client(process, vocab_size=128)
+    client.ready(3)
+    return client
+
+
+class SampledMtpWireTests(unittest.TestCase):
+    def test_multi_owner_batch_roundtrip(self):
+        client = _client()
+        leases = [client.new(3), client.new(3)]
+        cursors = client.run_batch([
+            {'lease': leases[0], 'prompt': [1, 2], 'max_new': 2,
+             'sampling': {'seed': 11, 'temperature': 0.7, 'top_p': 0.9}},
+            {'lease': leases[1], 'prompt': [3], 'max_new': 1,
+             'sampling': {'seed': 12, 'temperature': 0.0}},
+        ], 3)
+        for lease, cursor, expected in ((leases[0], cursors[leases[0]], 2), (leases[1], cursors[leases[1]], 1)):
+            event = cursor.event(3)
+            self.assertEqual(event.kind, 'poll')
+            event = cursor.respond('next', 3)
+            tokens = []
+            while event.kind != 'done':
+                self.assertEqual(event.kind, 'token')
+                tokens.append(event.token)
+                event = cursor.respond('next', 3)
+            self.assertEqual(tokens, [20 + lease._slot] * expected)
+            self.assertEqual(event.generated, expected)
+            self.assertEqual(event.occupied, event.prompt + expected)
+        for lease in leases:
+            client.drop(lease, 3)
+        client.quit(3)
+
+    def test_lifecycle_batches_ephemeral_requests_and_drops_them(self):
+        client = _client()
+        lifecycle = Lifecycle(client, queue_limit=4, io_timeout=3)
+        results = lifecycle.run_batch([
+            {'prompt': [1, 2], 'max_new': 2, 'sampling': {'seed': 4}},
+            {'prompt': [3], 'max_new': 1, 'sampling': {'seed': 5}},
+        ], timeout=3)
+        self.assertEqual([result['tokens'] for result in results], [[20, 20], [21]])
+        self.assertEqual([result['generated'] for result in results], [2, 1])
+        lifecycle.close()
+
+    def test_batch_cancellation_retires_only_the_cancelled_lease(self):
+        client = _client()
+        lifecycle = Lifecycle(client, queue_limit=4, io_timeout=3)
+        lease = lifecycle.create(timeout=3)
+        cancel = threading.Event()
+        timer = threading.Timer(0.06, cancel.set)
+        timer.start()
+        with self.assertRaises(TimeoutError):
+            lifecycle.run_batch([{'lease': lease, 'prompt': [1], 'max_new': 100}], timeout=3, cancel=cancel)
+        timer.join()
+        self.assertTrue(lifecycle.available())
+        with self.assertRaises(ValueError):
+            lifecycle.drop(lease, timeout=3)
+        replacement = lifecycle.create(timeout=3)
+        lifecycle.drop(replacement, timeout=3)
+        lifecycle.close()
+
+    def test_http_batch_endpoint_returns_owner_local_choices(self):
+        class FakeLifecycle:
+            def run_batch(self, requests, *, timeout, cancel):
+                results = []
+                for index, item in enumerate(requests):
+                    tokens = [65, 66] if index == 0 else [67]
+                    results.append({'lease': None, 'epoch': None, 'prompt': len(item['prompt']), 'reused': 0,
+                                    'generated': len(tokens), 'occupied': len(item['prompt']) + len(tokens),
+                                    'tokens': tokens, 'submitted_prompt': list(item['prompt'])})
+                return results
+
+            def available(self):
+                return True
+
+        handler = create_handler(FakeLifecycle(), model='local', render_prompt=lambda messages: [len(messages)],
+                                 token_bytes=lambda token: bytes((token,)), ready=lambda: True)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = {'model': 'local', 'requests': [
+                {'messages': [{'role': 'user', 'content': 'one'}], 'max_tokens': 2},
+                {'messages': [{'role': 'user', 'content': 'two'}], 'max_tokens': 1, 'temperature': 0.5},
+            ]}
+            request = HttpRequest(f'http://127.0.0.1:{server.server_address[1]}/v1/orin/batch',
+                                  data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+            with urlopen(request, timeout=3) as response:
+                result = json.loads(response.read())
+            self.assertEqual([choice['message']['content'] for choice in result['choices']], ['AB', 'C'])
+            self.assertEqual([choice['finish_reason'] for choice in result['choices']], ['length', 'length'])
+            self.assertEqual(result['usage']['completion_tokens'], 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+if __name__ == '__main__':
+    unittest.main()

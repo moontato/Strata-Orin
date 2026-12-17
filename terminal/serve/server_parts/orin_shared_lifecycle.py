@@ -274,6 +274,138 @@ class Lifecycle:
 
         return self._submit(op, timeout, cancel, handoff=True)
 
+    def run_batch(self, requests, *, timeout=5, cancel=None):
+        """Run one explicit 1-4 owner sampled-MTP batch and return owner-local results.
+
+        This endpoint is intentionally a bounded non-streaming aggregate operation;
+        standard per-request streaming remains on `run()`.
+        """
+        def op():
+            if self._closing:
+                raise Closed('lifecycle closed')
+            batch_client = getattr(self._client, 'run_batch', None)
+            if batch_client is None:
+                raise RuntimeError('sampled-MTP batch endpoint is not enabled')
+            if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= 4:
+                raise ValueError('sampled-MTP batch requires one to four requests')
+            prepared, wire_requests, ephemeral = [], [], []
+            cursors = {}
+            try:
+                for item in requests:
+                    if not isinstance(item, dict) or set(item) - {'lease', 'prompt', 'max_new', 'sampling', 'prepare'}:
+                        raise ValueError('invalid sampled-MTP batch request')
+                    key = item.get('lease')
+                    is_ephemeral = key is None
+                    if is_ephemeral:
+                        key = self._create()
+                        ephemeral.append(key)
+                    wire = self._owner(key)
+                    if cancel is not None and cancel.is_set():
+                        raise TimeoutError('batch request cancelled before preflight')
+                    prompt = item.get('prompt')
+                    prepare = item.get('prepare')
+                    chosen = prompt
+                    if prepare is not None and not is_ephemeral:
+                        composed = prepare(self._records.get(key))
+                        if composed is not None:
+                            chosen = composed
+                    if not isinstance(chosen, (list, tuple)) or not chosen:
+                        raise ValueError('invalid prompt token list')
+                    maximum = item.get('max_new')
+                    if type(maximum) is not int or not 1 <= maximum <= 8192:
+                        raise ValueError('invalid batch output limit')
+                    sampling = item.get('sampling') or {}
+                    prepared.append({'key': key, 'wire': wire, 'prompt': chosen, 'max_new': maximum,
+                                     'sampling': sampling, 'ephemeral': is_ephemeral,
+                                     'previous_prompt': prompt})
+                    wire_requests.append({'lease': wire, 'prompt': chosen, 'max_new': maximum,
+                                          'sampling': sampling})
+                cursors = batch_client(wire_requests, self._io)
+            except Refused as exc:
+                for key in ephemeral:
+                    if key in self._owners:
+                        try:
+                            self._client.drop(self._owners[key], self._io)
+                        except Exception as cleanup_error:
+                            self._failed = True
+                            raise WireError('sampled-MTP rejected batch cleanup failed') from cleanup_error
+                        del self._owners[key]
+                if exc.reason == 'stale':
+                    raise WireError('engine rejected a live sampled-MTP lease') from exc
+                raise
+            except Exception:
+                for key in ephemeral:
+                    if key in self._owners:
+                        try:
+                            self._client.drop(self._owners[key], self._io)
+                        except Exception:
+                            self._failed = True
+                        self._owners.pop(key, None)
+                raise
+
+            prepared_by_wire = {item['wire']: item for item in prepared}
+            def forget_cancelled(item):
+                key = item['key']
+                self._owners.pop(key, None)
+                self._records.pop(key, None)
+                self._epochs.pop(key, None)
+
+            for item in prepared:
+                if not item['ephemeral']:
+                    epoch = object()
+                    item['epoch'] = epoch
+                    self._epochs[item['key']] = epoch
+                    self._forget(item['key'])
+                else:
+                    item['epoch'] = None
+            results = []
+            try:
+                for item in prepared:
+                    cursor = cursors[item['wire']]
+                    tokens = []
+                    event = cursor.event(self._io)
+                    while event.kind not in ('done', 'cancelled'):
+                        if self._closing or (cancel is not None and cancel.is_set()):
+                            event = cursor.respond('cancel', self._io)
+                            continue
+                        if event.kind in ('poll', 'token'):
+                            if event.kind == 'token':
+                                tokens.append(event.token)
+                            event = cursor.respond('next', self._io)
+                        else:
+                            raise WireError('unexpected sampled-MTP batch event')
+                    if event.kind == 'cancelled':
+                        forget_cancelled(item)
+                        raise TimeoutError('sampled-MTP batch request cancelled')
+                    result = {'lease': item['key'], 'epoch': item['epoch'], 'prompt': event.prompt,
+                              'reused': event.reused, 'generated': event.generated, 'occupied': event.occupied,
+                              'tokens': tokens, 'submitted_prompt': list(item['prompt'])}
+                    results.append(result)
+                    if item['ephemeral']:
+                        self._client.drop(item['wire'], self._io)
+                        del self._owners[item['key']]
+                        self._records.pop(item['key'], None)
+                        self._epochs.pop(item['key'], None)
+                return results
+            except Exception:
+                for wire, cursor in cursors.items():
+                    try:
+                        if not cursor._terminal:
+                            event = cursor.respond('cancel', self._io)
+                            if event.kind == 'cancelled':
+                                forget_cancelled(prepared_by_wire[wire])
+                    except Exception:
+                        self._failed = True
+                for key in ephemeral:
+                    if key in self._owners:
+                        try:
+                            self._client.drop(self._owners[key], self._io)
+                        except Exception:
+                            self._failed = True
+                        self._owners.pop(key, None)
+                raise
+        return self._submit(op, timeout, cancel)
+
     def available(self):
         with self._condition:
             return not (self._closing or self._failed)

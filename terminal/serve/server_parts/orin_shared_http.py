@@ -16,6 +16,10 @@ from .orin_shared_wire import OWNER_CELLS, Refused
 
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease'}
+_BATCH_ALLOWED = {'model', 'requests'}
+_BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
+                       'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
+                       'frequency_penalty', 'presence_penalty'}
 _MAX_OUTPUT = 8192
 
 
@@ -164,6 +168,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         self._lease_route(body, cancel)
                     elif self.path == '/v1/chat/completions':
                         self._chat(body, cancel)
+                    elif self.path == '/v1/orin/batch':
+                        self._batch(body, cancel)
                     else:
                         self._error(404, 'Not found')
             except OSError:
@@ -203,6 +209,118 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
         @staticmethod
         def _lease_id(value):
             return isinstance(value, str) and 0 < len(value) <= 128 and value.isascii()
+
+        def _batch(self, body, cancel):
+            if set(body) - _BATCH_ALLOWED or body.get('model', model) != model:
+                return self._error(400, 'Invalid sampled-MTP batch request')
+            requests = body.get('requests')
+            if not isinstance(requests, list) or not 1 <= len(requests) <= 4:
+                return self._error(400, 'A sampled-MTP batch must contain one to four requests')
+            work = []
+            messages_by_index = []
+            for item in requests:
+                if not isinstance(item, dict) or set(item) - _BATCH_ITEM_ALLOWED:
+                    return self._error(400, 'Unsupported sampled-MTP batch field')
+                lease = item.get('strata_lease')
+                if 'strata_lease' in item and not self._lease_id(lease):
+                    return self._error(400, 'Invalid lease')
+                messages = item.get('messages')
+                if not isinstance(messages, list) or not messages or any(
+                    not isinstance(m, dict) or set(m) != {'role', 'content'} or
+                    m['role'] not in ('system', 'user', 'assistant') or not isinstance(m['content'], str) for m in messages
+                ):
+                    return self._error(400, 'Only text chat messages are supported')
+                maximum = item.get('max_completion_tokens', item.get('max_tokens', 256))
+                if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
+                        ('max_completion_tokens' in item and 'max_tokens' in item)):
+                    return self._error(400, 'Invalid output token limit')
+                try:
+                    prompt = render_prompt(messages)
+                    if not isinstance(prompt, (list, tuple)) or not prompt:
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    return self._error(400, 'Could not render prompt')
+                if len(prompt) + maximum > OWNER_CELLS:
+                    return self._error(413, 'Request exceeds available context capacity')
+                temperature = item.get('temperature', 0.0)
+                top_k = item.get('top_k', 0)
+                min_keep = item.get('min_keep', 1)
+                last_n = item.get('penalty_last_n', 0)
+                seed = item.get('seed', secrets.randbits(64))
+                sampling = {
+                    'seed': seed, 'temperature': temperature, 'top_k': top_k,
+                    'top_p': item.get('top_p', 1.0), 'min_p': item.get('min_p', 0.0), 'min_keep': min_keep,
+                    'penalty_last_n': last_n, 'penalty_repeat': item.get('repetition_penalty', 1.0),
+                    'penalty_freq': item.get('frequency_penalty', 0.0),
+                    'penalty_present': item.get('presence_penalty', 0.0),
+                }
+                if (type(seed) is not int or not 0 <= seed < (1 << 64) or
+                        type(top_k) is not int or not 0 <= top_k <= 64 or
+                        type(min_keep) is not int or not 1 <= min_keep <= 64 or
+                        type(last_n) is not int or not 0 <= last_n <= 4096 or
+                        type(temperature) not in (int, float) or not 0 <= temperature <= 100 or
+                        type(sampling['top_p']) not in (int, float) or not 0 <= sampling['top_p'] <= 1 or
+                        type(sampling['min_p']) not in (int, float) or not 0 <= sampling['min_p'] <= 1 or
+                        type(sampling['penalty_repeat']) not in (int, float) or not 0.01 <= sampling['penalty_repeat'] <= 100 or
+                        type(sampling['penalty_freq']) not in (int, float) or not -100 <= sampling['penalty_freq'] <= 100 or
+                        type(sampling['penalty_present']) not in (int, float) or not -100 <= sampling['penalty_present'] <= 100):
+                    return self._error(400, 'Invalid sampled-MTP sampling parameters')
+                def prepare(record, _messages=messages):
+                    if record is None or continuation is None:
+                        return None
+                    composed = continuation(_messages, record)
+                    if composed is None:
+                        return None
+                    if not isinstance(composed, (list, tuple)) or not composed:
+                        raise Refused('invalid_request')
+                    return composed
+                work.append({'lease': lease, 'prompt': prompt, 'max_new': maximum, 'sampling': sampling,
+                             'prepare': prepare if lease is not None and continuation is not None else None})
+                messages_by_index.append(messages)
+            try:
+                results = lifecycle.run_batch(work, timeout=request_timeout, cancel=cancel)
+            except Refused as exc:
+                if exc.reason == 'capacity':
+                    return self._error(413, 'Request exceeds available context capacity')
+                if exc.reason == 'prefix':
+                    return self._error(409, 'Prompt does not extend the committed lease history')
+                return self._error(400, 'Request refused by engine')
+            except ValueError:
+                return self._error(404, 'Invalid lease')
+            except (RuntimeError, TimeoutError):
+                return self._error(503, 'Engine unavailable', 'server_error')
+            if cancel.is_set():
+                return
+            choices, usage_prompt, usage_completion = [], 0, 0
+            for index, result in enumerate(results):
+                decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
+                emitted = []
+                stopped = False
+                for token in result['tokens']:
+                    if token in end:
+                        stopped = True
+                        continue
+                    emitted.append(decoder.decode(token_bytes(token), final=False))
+                emitted.append(decoder.decode(b'', final=True))
+                content = ''.join(emitted)
+                if result['lease'] is not None and continuation is not None and result['epoch'] is not None:
+                    ids = array('i', result['submitted_prompt'])
+                    ids.extend(result['tokens'])
+                    if len(result['tokens']) == result['generated']:
+                        try:
+                            lifecycle.retain(result['lease'], epoch=result['epoch'], ids=ids,
+                                             prev_count=len(messages_by_index[index]),
+                                             prev_sha=_turn_digest(messages_by_index[index]), answer=content)
+                        except (ValueError, RuntimeError, TimeoutError, OverflowError):
+                            pass
+                choices.append({'index': index, 'message': {'role': 'assistant', 'content': content},
+                                'finish_reason': 'stop' if stopped else 'length'})
+                usage_prompt += result['prompt']
+                usage_completion += result['generated']
+            self._json(200, {'id': 'chatcmpl-' + uuid.uuid4().hex, 'created': int(time.time()), 'model': model,
+                             'object': 'chat.completion', 'choices': choices,
+                             'usage': {'prompt_tokens': usage_prompt, 'completion_tokens': usage_completion,
+                                       'total_tokens': usage_prompt + usage_completion}})
 
         def _chat(self, body, cancel):
             if set(body) - _ALLOWED:

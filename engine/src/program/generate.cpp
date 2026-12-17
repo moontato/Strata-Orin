@@ -53,6 +53,7 @@
 #if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL) && !defined(__HIPCC__)
 #define STRATA_ORIN_SHARED_PROBE 1
 #include "strata/program/orin_four_slot_cuda.hpp"
+#include "strata/program/orin_shared_mtp_cuda.hpp"
 #include "strata/program/orin_shared_serve_cuda.hpp"
 #include "strata/program/orin_shared_serve_guard.hpp"
 #include "strata/program/orin_shared_serve_launch.hpp"
@@ -1127,6 +1128,7 @@ struct Options {
     bool orin_two_owner_probe = false;  // explicit diagnostic protocol, not the normal server
     bool orin_four_slot_probe = false;
     bool orin_shared_kv = false;       // explicit normal serving on the serialized shared pool
+    bool orin_shared_mtp_batch = false; // separate opt-in multi-owner sampled-MTP protocol/backend
     bool orin_shared_checkpoints = false;   // opt-in per-owner adaptive checkpoint chain on the serving pool
     uint32_t orin_checkpoint_interval = 4096;
     uint32_t orin_checkpoint_slots = 3;
@@ -1539,6 +1541,7 @@ void usage() {
                  "  --orin-two-owner-probe  experimental serial native text owners; see docs/ORIN_TWO_OWNER_PROBE.md\n"
                  "  --orin-four-slot-probe  experimental Orin shared resident INT8 KV; see docs/ORIN_FOUR_SLOT_PROBE.md\n"
                  "  --orin-shared-kv        require --serve and the closed Orin shared INT8 KV profile\n"
+                 "  --orin-shared-mtp-batch opt in to sampled-MTP S_BATCH serving (requires --orin-shared-kv, --mtp, --stop-eos)\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -3870,7 +3873,8 @@ int main(int argc, char** argv) {
 #endif
     bool orin_shared_requested = false;
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--orin-shared-kv") == 0) orin_shared_requested = true;
+        if (std::strcmp(argv[i], "--orin-shared-kv") == 0 ||
+            std::strcmp(argv[i], "--orin-shared-mtp-batch") == 0) orin_shared_requested = true;
 #ifdef STRATA_ORIN_SHARED_PROBE
     // Keep monitoring through teardown, including owners, weights and CUDA views.
     std::optional<strata::program::orin_shared_serve_guard::HostWatchdog> orin_host_guard;
@@ -4402,6 +4406,7 @@ int main(int argc, char** argv) {
         else if (a == "--orin-two-owner-probe") { o.orin_two_owner_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--orin-four-slot-probe") { o.orin_four_slot_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--orin-shared-kv") { o.orin_shared_kv = true; }
+        else if (a == "--orin-shared-mtp-batch") { o.orin_shared_mtp_batch = true; }
         else if (a == "--orin-shared-checkpoints") { o.orin_shared_checkpoints = true; }
         else if (a == "--orin-checkpoint-interval" || a == "--orin-checkpoint-slots" ||
                  a == "--orin-checkpoint-min-target") {
@@ -4665,6 +4670,14 @@ int main(int argc, char** argv) {
     }
     if (o.orin_shared_checkpoints && !o.orin_shared_kv) {
         std::fprintf(stderr, "strata: --orin-shared-checkpoints requires --orin-shared-kv\n");
+        return 2;
+    }
+    if (o.orin_shared_mtp_batch && (!o.orin_shared_kv || !o.serve || o.mtp.empty() || o.spec != 2 || !o.stop_eos)) {
+        std::fprintf(stderr, "strata: --orin-shared-mtp-batch requires --serve --orin-shared-kv --mtp and --stop-eos with --spec 2\n");
+        return 2;
+    }
+    if (o.orin_shared_mtp_batch && o.orin_shared_checkpoints) {
+        std::fprintf(stderr, "strata: sampled-MTP serving does not support shared adaptive checkpoints\n");
         return 2;
     }
     if ((o.orin_checkpoint_interval_given || o.orin_checkpoint_slots_given || o.orin_checkpoint_min_target_given) &&
@@ -8756,11 +8769,23 @@ int main(int argc, char** argv) {
         const uint64_t experts_host = experts_host_bytes();
         const uint64_t later = experts_and_cache();
         if (later) add("experts' host bytes (upper bound) + conversation cache", 0, later, 0, false);
-        if (o.spec > 0 && !o.orin_probe() && !o.orin_shared_kv) {
-            const int64_t ring = strata::core::qsa_kv_resident();
-            const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring > 0 ? ring : -1);
-            add("drafter (MTP) K/V state, upper bound", sat_mul(draft, (uint64_t) priced), 0, 0, false);
-            arena_each = sat_add(arena_each, draft);
+        if (o.spec > 0 && !o.orin_probe() && (!o.orin_shared_kv || o.orin_shared_mtp_batch)) {
+            const int64_t ring = o.orin_shared_mtp_batch
+                ? (o.mtp_window > 0 && o.mtp_window < o.max_context
+                       ? o.mtp_window + 4 * std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) + 64 : 0)
+                : (strata::core::qsa_kv_resident() > 0 ? strata::core::qsa_kv_resident() : -1);
+            const uint64_t draft = strata::core::qsa_state_bytes(g, o.max_context, false, ring);
+            const uint64_t copies = o.orin_shared_mtp_batch ? 4ull : (uint64_t) priced;
+            add(o.orin_shared_mtp_batch ? "four owner-private MTP K/V states (upper bound)" :
+                "drafter (MTP) K/V state, upper bound", sat_mul(draft, copies), 0, 0, false);
+            if (o.orin_shared_mtp_batch) {
+                const uint64_t reserve_mib = (uint64_t) strata::core::MtpDrafter::reserve_mib(
+                    o.mtp, strata::program::stage_reserve::kDrafterMib);
+                add("four owner MTP compute/head reserves (conservative)", sat_mul(reserve_mib << 20, 4), 0, 0, false);
+                add("four owner MTP pinned staging reserves", 0, 4ull * (64ull << 20), 0, false);
+            } else {
+                arena_each = sat_add(arena_each, draft);
+            }
         }
         Plan plan = evaluate(facts, lines, adm, sat_add(arena_each, sat_add(conv_host, conv_elastic)), unit);
         if (o.orin_probe() || o.orin_shared_kv) {
@@ -8841,8 +8866,8 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if ((o.orin_probe() || o.orin_shared_kv) && (multi_gpu || o.batch != 0 || o.vision || !o.mtp.empty() ||
-            !o.draft.empty() || !stages.empty() || o.kv_resident != 0 || strata::core::qsa_kv_elastic() ||
+        if ((o.orin_probe() || o.orin_shared_kv) && (multi_gpu || o.batch != 0 || o.vision ||
+            (!o.mtp.empty() && !o.orin_shared_mtp_batch) || !o.draft.empty() || !stages.empty() || o.kv_resident != 0 || strata::core::qsa_kv_elastic() ||
             strata::core::qsa_kv_resident() != 0 || adm != strata::core::admission::Mode::Strict)) {
             std::fprintf(stderr, "strata: two-owner probe: resolved configuration is unsupported\n"); return 2;
         }
@@ -9359,7 +9384,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: KVA (the approximate late-layer prompt read) is off here: %s\n",
                                  ke.blocked.c_str());
             }
-            mtp.enable_cell_floor(kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
+            mtp.enable_cell_floor(!o.orin_shared_mtp_batch && kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
         }
     }
     // SHORT OF VRAM: THE DRAFT LAYER IS THE LAST THING TO GO.  The layer (about 0.9 GiB), the native head, the draft head and a working cache beside the
@@ -9437,7 +9462,8 @@ int main(int argc, char** argv) {
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
-        if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        if (o.pipeline_windows >= 2 || o.orin_shared_mtp_batch) mtp.set_force_capture(true);
+        if (o.orin_shared_mtp_batch) mtp.enable_coupled_draft(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -14066,12 +14092,18 @@ int main(int argc, char** argv) {
         using strata::prefill::Prefill;
         using strata::core::admission::Facts;
         using strata::core::admission::sat_add;
+        using strata::core::admission::sat_mul;
         if (!orin_shared.backing.base || !srcp || !ss.ple.ready() || !native_pack || !graph_hits ||
             !d_res || host_res.size() != (size_t) (g.n_layers * g.n_expert) || xcache.slots() || xcache.bytes() ||
-            o.prefill_chunk != 1024 || o.batch || !stages.empty() || !o.mtp.empty() || !o.draft.empty() ||
+            o.prefill_chunk != 1024 || o.batch || !stages.empty() ||
+            (!o.mtp.empty() && !o.orin_shared_mtp_batch) || !o.draft.empty() ||
             o.vision || o.kv_resident || strata::core::qsa_kv_elastic() || peer.valid() || remote_opt ||
             strata::core::tail_skip_rank() != 0 || o.pcie_frac != 1.0 || drive.d.lookahead ||
             o.spec != 2 || o.suffix_draft || o.lookup_chain || o.adapt_swaps || o.prompt_cache ||
+            (o.orin_shared_mtp_batch && (!o.serve || o.mtp.empty() || o.pipeline_windows || o.batch_mtp ||
+                o.spec_min_p != 0.0f || !o.mtp_q4.empty() || !o.mtp_draft_vocab.empty() || o.mtp_hnorm_stream ||
+                o.mtp_window < 0 || o.mtp_window > o.max_context || o.orin_shared_checkpoints ||
+                o.prefill_head_alias || !o.stop_eos || o.eos_ids.empty())) ||
             n_vocab != g.n_vocab || !Verifier::nan_guard_on() || o.max_context != Pool::conversation_cells) {
             std::fprintf(stderr, "strata: four-slot probe: unsupported actual engine configuration\n"); return 1;
         }
@@ -14138,11 +14170,28 @@ int main(int argc, char** argv) {
         uint64_t pf_total = 0, vf_total = 0;
         for (unsigned b = 0; b < owners.size(); ++b) {
             pf_bytes[b] = Prefill::bytes_needed_owned(g, *owners[b], o.prefill_chunk, true);
-            if (!pf_bytes[b] || !vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err) || !vf_bytes[b]) {
+            const bool price_verifier = !o.orin_shared_mtp_batch || b == 0;
+            if (!pf_bytes[b] || (price_verifier &&
+                (!vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err) || !vf_bytes[b]))) {
                 std::fprintf(stderr, "strata: four-slot execution pricing failed: %s\n", err.c_str()); return 1;
             }
-            pf_total = sat_add(pf_total, pf_bytes[b]); vf_total = sat_add(vf_total, vf_bytes[b]);
-            run_bytes[b] = sat_add(pf_bytes[b], vf_bytes[b]);
+            pf_total = sat_add(pf_total, pf_bytes[b]);
+            if (price_verifier) vf_total = sat_add(vf_total, vf_bytes[b]);
+            run_bytes[b] = sat_add(pf_bytes[b], price_verifier ? vf_bytes[b] : 0);
+        }
+        uint64_t slot_verifier_bytes = 0;
+        if (o.orin_shared_mtp_batch) {
+            const int64_t slots = (int64_t) owners.size();
+            const int64_t cb = 2 + 2;
+            const uint64_t ts = (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim;
+            const uint64_t nq = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
+            const uint64_t arena = ((slots * cb * 4ull + 255ull) & ~255ull) + slots * nq * ts * 4ull;
+            const uint64_t mapped = slots * cb * 4ull + 16ull;
+            slot_verifier_bytes = sat_add(arena, mapped);
+            vf_bytes[0] = sat_add(vf_bytes[0], slot_verifier_bytes);
+            vf_total = vf_bytes[0];
+            for (unsigned b = 0; b < owners.size(); ++b)
+                run_bytes[b] = sat_add(pf_bytes[b], b == 0 ? vf_bytes[0] : 0);
         }
         const uint64_t ple_emb = (uint64_t) strata::kernels::NG_N_EMBD * sizeof(float);
         const uint64_t ple_scratch = strata::core::ple_run_scratch_bytes();
@@ -14151,7 +14200,24 @@ int main(int argc, char** argv) {
         // request input, token histories and a bounded output buffer.
         constexpr uint64_t host_budget = 32ull << 20;
         const uint64_t private_budget = host_budget + 3 * (ple_emb + rounded(ple_emb) + rounded(ple_scratch));
-        const uint64_t execution_budget = sat_add(private_budget, sat_add(sat_add(pf_total, vf_total), backend.remaining));
+        uint64_t mtp_bind_budget = 0, mtp_owner_state_budget = 0;
+        if (o.orin_shared_mtp_batch) {
+            if (!head || !native_head.loaded()) {
+                std::fprintf(stderr, "strata: sampled-MTP serving requires the native output head\n"); return 1;
+            }
+            const int mtp_t = std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
+            const int64_t ring = o.mtp_window > 0 && o.mtp_window < o.max_context ? o.mtp_window + 4 * mtp_t + 64 : 0;
+            const uint64_t residual_bytes = (uint64_t) g.hc_dim() * sizeof(float);
+            const uint64_t one_bind = sat_add(mtp.bind_bytes(head->row_bytes(), g.n_vocab), 2 * residual_bytes);
+            mtp_bind_budget = sat_mul(one_bind, owners.size());
+            const uint64_t state_bytes = strata::core::qsa_state_bytes(draft_geometry, o.max_context, false, ring);
+            const uint64_t reserve_bytes = (uint64_t) strata::core::MtpDrafter::reserve_mib(
+                o.mtp, strata::program::stage_reserve::kDrafterMib) << 20;
+            mtp_owner_state_budget = sat_add(sat_mul(owners.size() - 1, sat_add(state_bytes, reserve_bytes)),
+                                                sat_mul(owners.size(), residual_bytes));
+        }
+        const uint64_t execution_budget = sat_add(private_budget,
+            sat_add(sat_add(sat_add(sat_add(pf_total, vf_total), mtp_bind_budget), mtp_owner_state_budget), backend.remaining));
         Facts start, prior, after;
         if (!memory("before execution", execution_budget, &start)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         Pool pool;
@@ -14189,6 +14255,45 @@ int main(int argc, char** argv) {
             strata::core::session_zero(s, g, nullptr, main_cs);
             return sync();
         };
+        using MtpDrafter = strata::core::MtpDrafter;
+        std::array<MtpDrafter*, Pool::slot_count> draft_slots{};
+        std::array<std::unique_ptr<MtpDrafter>, Pool::slot_count - 1> owned_drafters{};
+        std::array<float*, Pool::slot_count> mtp_last_R{};
+        if (o.orin_shared_mtp_batch) {
+            draft_slots[0] = &mtp;
+            const uint64_t residual_bytes = (uint64_t) g.hc_dim() * sizeof(float);
+            const int mtp_t = std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
+            const int64_t ring = o.mtp_window > 0 && o.mtp_window < o.max_context
+                ? o.mtp_window + 4 * mtp_t + 64 : 0;
+            const uint64_t state_bytes = strata::core::qsa_state_bytes(draft_geometry, o.max_context, false, ring);
+            const uint64_t reserve_bytes = (uint64_t) MtpDrafter::reserve_mib(
+                o.mtp, strata::program::stage_reserve::kDrafterMib) << 20;
+            const uint64_t buffer_bytes = sat_mul(Pool::slot_count, residual_bytes);
+            const uint64_t load_budget = sat_add(sat_mul(Pool::slot_count - 1, sat_add(state_bytes, reserve_bytes)), buffer_bytes);
+            Facts before_mtp, after_mtp;
+            if (!memory("before owner-private MTP states", sat_add(load_budget, backend.remaining), &before_mtp)) fatal("before owner-private MTP states");
+            const strata::core::OnDevice on_mtp(mtp.device());
+            for (unsigned b = 0; b < Pool::slot_count; ++b) {
+                if (cudaMalloc((void**) &mtp_last_R[b], (size_t) residual_bytes) != cudaSuccess) {
+                    err = "sampled-MTP residual buffers do not fit"; fatal("sampled-MTP residual allocation");
+                }
+                if (b == 0) continue;
+                owned_drafters[b - 1] = std::make_unique<MtpDrafter>();
+                auto* draft = owned_drafters[b - 1].get();
+                draft_slots[b] = draft;
+                draft->set_force_capture(true);
+                draft->enable_coupled_draft(true);
+                draft->set_hnorm_per_stream(o.mtp_hnorm_stream);
+                draft->set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");
+                if (!o.mtp_draft_vocab.empty()) draft->set_draft_vocab(o.mtp_draft_vocab);
+                if (!draft->load(o.mtp, draft_geometry, *owners[b], mtp_t, err, o.mtp_window, &mtp)) fatal("owner-private MTP load");
+                draft->set_ple_session(owners[b]);
+                draft->set_prompt_len(0);
+            }
+            mtp.set_prompt_len(0);
+            if (!memory("after owner-private MTP states", backend.remaining, &after_mtp)) fatal("after owner-private MTP states");
+            charge("owner-private MTP state", 0, before_mtp, after_mtp, load_budget);
+        }
         auto step = [&](unsigned b, int32_t token, int64_t pos, int32_t& next) {
             if (pos % 64 == 0 && !memory("decode boundary", 0)) return false;
             drive.d.plan = vf[b].plan_sink();
@@ -14204,10 +14309,64 @@ int main(int argc, char** argv) {
             }
             return vf[b].commit(1, err) && sync();
         };
+        auto run_batch_rows = [&](const int* row_slots, int row_count, const int32_t* input_tokens,
+                                  const int64_t* positions, int32_t* row_outputs, std::string& run_error) {
+            if (!memory("sampled-MTP target decode", backend.remaining)) { run_error = err; return false; }
+            drive.d.plan = vf[0].plan_sink();
+            drive.d.pcie_num = 256;
+            drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+            const auto cpu0 = drive.d.multi_entries;
+            if (!vf[0].run_slot_rows(row_slots, row_count, input_tokens, positions, &drive_pool_multi, &drive,
+                                     row_outputs, run_error) || drive.d.failed) {
+                if (drive.d.failed && drive.d.fail) run_error = drive.d.fail;
+                return false;
+            }
+            if (cpu0 != drive.d.multi_entries) { run_error = "unexpected CPU expert dispatch in sampled-MTP target rows"; return false; }
+            for (int i = 0; i < row_count; ++i) {
+                if (vf[0].nonfinite_in(i) || row_outputs[i] < 0 || row_outputs[i] >= g.n_vocab) {
+                    run_error = "invalid sampled-MTP target verifier row"; return false;
+                }
+            }
+            return sync();
+        };
+        auto setup_batch_mtp = [&]() {
+            const uint64_t residual_bytes = (uint64_t) g.hc_dim() * sizeof(float);
+            const uint64_t one_bind = sat_add(mtp.bind_bytes(head->row_bytes(), g.n_vocab), 2 * residual_bytes);
+            uint64_t bind_left = mtp_bind_budget;
+            for (unsigned b = 0; b < Pool::slot_count; ++b) {
+                if (one_bind > bind_left) { err = "sampled-MTP bind budget arithmetic mismatch"; return false; }
+                bind_left -= one_bind;
+                const uint64_t later = sat_add(bind_left, backend.remaining);
+                Facts before_bind, after_bind;
+                if (!memory("before sampled-MTP bind", sat_add(one_bind, later), &before_bind)) return false;
+                MtpDrafter* draft = draft_slots[b];
+                if (!draft || !draft->allocate_window_R(err) ||
+                    !draft->bind(wt, head, nullptr, err, b == 0 ? nullptr : &mtp) ||
+                    !memory("after sampled-MTP bind", later, &after_bind)) return false;
+                charge("sampled-MTP bind", b, before_bind, after_bind, one_bind);
+                Facts before_graphs, after_graphs;
+                if (!memory("before sampled-MTP graph setup", backend.remaining, &before_graphs) ||
+                    !draft->prepare_prefill(err) || !draft->prepare_chain(err, true) ||
+                    !memory("after sampled-MTP graph setup", backend.remaining, &after_graphs)) return false;
+                charge("sampled-MTP graphs", b, before_graphs, after_graphs, 0);
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "sampled-MTP graph setup fence failed"; return false; }
+            for (unsigned b = 0; b < Pool::slot_count; ++b) {
+                const strata::core::OnDevice on_draft(draft_slots[b]->device());
+                strata::core::qsa_state_zero(draft_slots[b]->kv_state(), draft_geometry, draft_slots[b]->stream());
+                if (cudaStreamSynchronize(draft_slots[b]->stream()) != cudaSuccess ||
+                    cudaMemset(mtp_last_R[b], 0, (size_t) g.hc_dim() * sizeof(float)) != cudaSuccess) {
+                    err = "sampled-MTP initial state reset failed"; return false;
+                }
+                draft_slots[b]->set_prompt_len(0);
+            }
+            return cudaDeviceSynchronize() == cudaSuccess;
+        };
         if (!sync() || !memory("after private PLE and host state", 0, &prior)) fatal("private PLE completion");
         charge("private", 0, start, prior, private_budget);
         std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.empty() ? 0 : o.tokens.front());
         uint64_t future = sat_add(pf_total, vf_total);
+        if (o.orin_shared_mtp_batch) future = sat_add(future, mtp_bind_budget);
         // --orin-shared-kv alone opts into this witness. graphs_made() counts Verifier instantiate_evicting
         // calls process-wide (including calls that fail); it is not a count of every CUDA capture or graph.
         const bool graph_witness = o.orin_shared_kv;
@@ -14221,30 +14380,65 @@ int main(int argc, char** argv) {
             four::MapTransaction reserve(pool,ticket);
             if (!reset(b)) reserve.fail("warmup initial zero");
             reserve.install(*owners[b],0,map);
-            Facts prefill_done, verifier_init_done, warm_done;
+            Facts prefill_done, verifier_init_done, warm_base, warm_done;
             if (!pf[b].init(wt,g,*owners[b],srcp,&xcache,host_res.data(),o.prefill_chunk,main_cs,err) ||
                 !pf[b].run(warm.data(),o.prefill_chunk,0,err) || !sync() ||
                 (o.orin_shared_kv && pf[b].stats().experts_cpu != 0) ||
                 !memory("after prefill",0,&prefill_done)) fatal("prefill init or warmup");
             charge("prefill", b, prior, prefill_done, pf_bytes[b]);
-            if (!memory("before verifier",sat_add(sat_add(vf_bytes[b],future),backend.remaining)) ||
-                !vf[b].init(wt,g,*owners[b],vh,head,2,err) || !sync() ||
-                !memory("after verifier init",0,&verifier_init_done)) fatal("verifier init");
-            charge("verifier", b, prefill_done, verifier_init_done, vf_bytes[b]);
-            if (!memory("before verifier warmup",sat_add(future,backend.remaining))) fatal("before verifier warmup");
-            strata::kernels::SamplerParams greedy;
-            greedy.greedy = true; greedy.temperature = 0.0f;
-            vf[b].set_sampling(greedy);
-            vf[b].set_pcie_mode(1);
-            int32_t next = -1;
-            if (!step(b,(int32_t) warm.back(),o.prefill_chunk,next)) fatal("verifier warmup");
+            if (o.orin_shared_mtp_batch) {
+                if (b == 0) {
+                    if (!memory("before batch verifier",sat_add(sat_add(vf_bytes[0],future),backend.remaining)))
+                        fatal("before batch verifier");
+                    vf[0].set_batch_graph_limit(16); // bound row-layout captures for arbitrary active-owner subsets
+                    if (!vf[0].init(wt,g,*owners[0],vh,head,2,err) || !sync() ||
+                        !vf[0].init_slots(std::vector<strata::core::SessionState*>(owners.begin(), owners.end()), err) ||
+                        !memory("after batch verifier init",0,&verifier_init_done)) fatal("batch verifier init");
+                    charge("batch verifier", 0, prefill_done, verifier_init_done, vf_bytes[0]);
+                    if (future < mtp_bind_budget) fatal("sampled-MTP bind budget underflow");
+                    future -= mtp_bind_budget;
+                    if (!setup_batch_mtp() || !memory("after sampled-MTP graph setup",future + backend.remaining,&warm_base))
+                        fatal("sampled-MTP graph setup");
+                } else {
+                    verifier_init_done = prefill_done;
+                    warm_base = prefill_done;
+                }
+                if (!memory("before batch verifier warmup",future + backend.remaining)) fatal("before batch verifier warmup");
+                strata::kernels::SamplerParams greedy;
+                greedy.greedy = true; greedy.temperature = 0.0f;
+                const int32_t empty_history = -1;
+                vf[0].set_slot_sampling((int) b, greedy);
+                vf[0].set_slot_history((int) b, &empty_history, 0);
+                const int row_slot[1] = {(int) b};
+                const int32_t input_token[1] = {(int32_t) warm.back()};
+                const int64_t row_position[1] = {o.prefill_chunk};
+                int32_t row_output[1] = {-1};
+                if (!run_batch_rows(row_slot,1,input_token,row_position,row_output,err)) fatal("batch verifier warmup");
+                std::array<int,Pool::slot_count> keep{};
+                keep[b] = 1;
+                if (!vf[0].commit_slot_prefixes(keep.data(),err)) fatal("batch verifier warmup commit");
+                if (b != 0) warm_base = prefill_done;
+            } else {
+                if (!memory("before verifier",sat_add(sat_add(vf_bytes[b],future),backend.remaining)) ||
+                    !vf[b].init(wt,g,*owners[b],vh,head,2,err) || !sync() ||
+                    !memory("after verifier init",0,&verifier_init_done)) fatal("verifier init");
+                charge("verifier", b, prefill_done, verifier_init_done, vf_bytes[b]);
+                if (!memory("before verifier warmup",sat_add(future,backend.remaining))) fatal("before verifier warmup");
+                strata::kernels::SamplerParams greedy;
+                greedy.greedy = true; greedy.temperature = 0.0f;
+                vf[b].set_sampling(greedy);
+                vf[b].set_pcie_mode(1);
+                int32_t next = -1;
+                if (!step(b,(int32_t) warm.back(),o.prefill_chunk,next)) fatal("verifier warmup");
+                warm_base = verifier_init_done;
+            }
             reserve.finish();
             if (!pool.release(h,ticket)) fatal("warmup release reservation");
             four::MapTransaction clear(pool,ticket);
             if (!reset(b)) clear.fail("warmup clear");
             clear.finish();
             if (!memory("after owner warmup",0,&warm_done)) fatal("after owner warmup");
-            charge("warmup", b, verifier_init_done, warm_done, 0);
+            charge("warmup", b, warm_base, warm_done, 0);
             if (!memory("after owner accounting",sat_add(future,backend.remaining))) fatal("after owner accounting");
             prior = warm_done;
         }
@@ -14258,8 +14452,52 @@ int main(int argc, char** argv) {
             pool.usable_physical_cells(),pool.physical_page_count(),Pool::conversation_cells,
             (unsigned long long) orin_shared.backing.bytes,(unsigned long long) (4*orin_shared.arena_bytes),
             (unsigned long long) pf_total,(unsigned long long) vf_total,(unsigned long long) backend.remaining);
-        // 262144 decimal token IDs and commas, plus the fixed request fields.
+        // 262144 decimal token IDs and commas, plus bounded request fields. The MTP batch line may carry four prompts.
         constexpr size_t max_line = (size_t) Pool::conversation_cells * 12 + 64;
+        if (o.orin_shared_mtp_batch) {
+            namespace batch_wire = strata::program::orin_shared_mtp_batch;
+            namespace batch_cuda = strata::program::orin_shared_mtp_cuda;
+            constexpr size_t max_batch_line = max_line * Pool::slot_count + 4096;
+            std::array<Prefill*, Pool::slot_count> prefill_ptrs{};
+            for (unsigned b = 0; b < owners.size(); ++b) prefill_ptrs[b] = &pf[b];
+            auto reset_model = [&](unsigned, strata::core::SessionState& s) {
+                strata::core::session_zero(s, g, nullptr, main_cs);
+                return sync();
+            };
+            auto headroom = [&](const char* point, uint64_t extra) { return memory(point, extra); };
+            std::vector<int32_t> eos_ids;
+            eos_ids.reserve(o.eos_ids.size());
+            for (const int64_t token : o.eos_ids) {
+                if (token < 0 || token >= g.n_vocab || token > INT32_MAX) fatal("sampled-MTP EOS id is outside the model vocabulary");
+                eos_ids.push_back((int32_t) token);
+            }
+            batch_wire::Status status = batch_wire::Status::fatal;
+            {
+                batch_cuda::Adapter adapter(pool, owners, prefill_ptrs, vf[0], draft_slots, mtp_last_R,
+                    draft_geometry, reset_model, headroom, run_batch_rows, o.prefill_chunk,
+                    Pool::conversation_cells, g.n_vocab, g.hc_dim(), std::move(map));
+                adapter.set_eos_ids(eos_ids.data(), eos_ids.size());
+                std::ostream wire(&orin_wire);
+                status = batch_wire::pump(std::cin, wire, adapter, Pool::conversation_cells, g.n_vocab, max_batch_line);
+                if (!adapter.shutdown_fence()) fatal("sampled-MTP serving shutdown fence");
+            }
+            drive.d.plan = nullptr;
+            if (status == batch_wire::Status::fatal) fatal("invalid or incomplete sampled-MTP serving transaction");
+            if (!sync()) fatal("sampled-MTP serving teardown fence");
+            if (graph_witness)
+                std::fprintf(stderr, "strata: sampled-MTP graph witness: scope=Verifier::instantiate_evicting_attempts "
+                    "before_warmup=%llu ready=%llu final=%llu\n",
+                    (unsigned long long) graph_witness_before_warmup,
+                    (unsigned long long) graph_witness_ready,
+                    (unsigned long long) Verifier::graphs_made());
+            for (unsigned b = 1; b < owners.size(); ++b) owned_drafters[b - 1].reset();
+            for (float*& residual : mtp_last_R) {
+                if (residual && cudaFree(residual) != cudaSuccess) fatal("sampled-MTP residual release");
+                residual = nullptr;
+            }
+            strata::core::session_graphs_free(gr);
+            return status == batch_wire::Status::quit || status == batch_wire::Status::idle_eof ? 0 : 1;
+        }
         if (o.orin_shared_kv) {
             namespace serving = strata::program::orin_shared_serve;
             namespace serving_cuda = strata::program::orin_shared_serve_cuda;

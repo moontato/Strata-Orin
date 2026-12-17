@@ -13,6 +13,7 @@ import threading
 from .orin_shared_http import _turn_digest, create_handler
 from .orin_shared_lifecycle import Lifecycle
 from .orin_shared_wire import Client, WireError
+from .orin_shared_mtp_wire import Client as MtpBatchClient
 
 
 @dataclass(frozen=True)
@@ -27,16 +28,23 @@ class Assets:
     checkpoint_interval: int = 4096
     checkpoint_slots: int = 3
     checkpoint_min_target: int = 2048
+    mtp_batch: bool = False
+    mtp_runtime: Path | None = None
 
     def __post_init__(self):
         if (not isinstance(self.checkpoints, bool) or
                 not isinstance(self.checkpoint_interval, int) or not isinstance(self.checkpoint_slots, int) or
                 not isinstance(self.checkpoint_min_target, int) or
                 not 1 <= self.checkpoint_interval <= 262144 or not 2 <= self.checkpoint_slots <= 4 or
-                not 1 <= self.checkpoint_min_target <= 262144):
-            raise ValueError('invalid Orin serving checkpoint configuration')
+                not 1 <= self.checkpoint_min_target <= 262144 or type(self.mtp_batch) is not bool):
+            raise ValueError('invalid Orin serving configuration')
+        if self.mtp_batch:
+            if self.checkpoints or self.mtp_runtime is None or not self.mtp_runtime.is_dir():
+                raise ValueError('sampled-MTP batch serving needs an existing runtime and no adaptive checkpoints')
+        elif self.mtp_runtime is not None:
+            raise ValueError('an MTP runtime requires sampled-MTP batch mode')
 
-    def command(self):
+    def command(self, eos_ids=()):
         if not os.access(self.engine, os.X_OK) or not self.engine.is_file():
             raise ValueError('the Orin engine must be an existing executable')
         if not self.pack.is_dir():
@@ -57,6 +65,12 @@ class Assets:
                         '--orin-checkpoint-interval', str(self.checkpoint_interval),
                         '--orin-checkpoint-slots', str(self.checkpoint_slots),
                         '--orin-checkpoint-min-target', str(self.checkpoint_min_target)]
+        if self.mtp_batch:
+            ids = sorted(set(eos_ids))
+            if not ids or any(type(token) is not int or token < 0 for token in ids):
+                raise ValueError('sampled-MTP serving needs tokenizer end-token ids')
+            command += ['--orin-shared-mtp-batch', '--mtp', str(self.mtp_runtime.resolve(strict=True)),
+                        '--stop-eos', '--eos-ids', ','.join(map(str, ids))]
         return command
 
 
@@ -220,10 +234,16 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--port', type=int, default=8095)
     parser.add_argument('--api-key', default=os.environ.get('STRATA_API_KEY', ''))
     parser.add_argument('--orin-shared-checkpoints', action='store_true')
+    parser.add_argument('--orin-shared-mtp-batch', action='store_true')
+    parser.add_argument('--mtp-runtime', type=Path, default=None)
     parser.add_argument('--orin-checkpoint-interval', type=int, default=None)
     parser.add_argument('--orin-checkpoint-slots', type=int, default=None)
     parser.add_argument('--orin-checkpoint-min-target', type=int, default=None)
     args = parser.parse_args(argv)
+    if args.orin_shared_mtp_batch and args.orin_shared_checkpoints:
+        parser.error('sampled-MTP batch mode does not support adaptive checkpoints')
+    if args.orin_shared_mtp_batch != (args.mtp_runtime is not None):
+        parser.error('--mtp-runtime is required only with --orin-shared-mtp-batch')
     checkpoint_bounds = (args.orin_checkpoint_interval is not None,
                          args.orin_checkpoint_slots is not None,
                          args.orin_checkpoint_min_target is not None)
@@ -235,7 +255,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     if sys.platform != 'linux' or not 0 <= args.port <= 65535 or not args.model or not args.api_key.isascii():
         parser.error('Orin serving requires Linux, a valid port and model name, and an ASCII API key if supplied')
     assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
-                    args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target)
+                    args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
+                    args.orin_shared_mtp_batch, args.mtp_runtime)
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = None
@@ -250,13 +271,14 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, terminate)
-        command = assets.command()
         env = engine_environment(args.home, args.library_dir)
         vocab, render, token_bytes, end_ids, compose = text_binding(assets)
+        command = assets.command(end_ids)
         if stop.is_set():
             raise InterruptedError
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=args.home)
-        client = Client(process, vocab_size=vocab)
+        client = (MtpBatchClient(process, vocab_size=vocab) if args.orin_shared_mtp_batch
+                  else Client(process, vocab_size=vocab))
         if stop.is_set():
             raise InterruptedError
         client.ready(timeout=1200.)

@@ -293,6 +293,7 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
+    if (owned_window_R_) cudaFree(owned_window_R_);
     if (owns_draft_head_ && dhead_) {
         strata::kernels::native_q6_k_unpack(dhead_);
         strata::kernels::native_q8_0_sm60_release(dhead_);
@@ -1038,9 +1039,9 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
         }
     }
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
-    // the split scratch (64 lists of 64 entries at most) and the parameters
-    if (coupled_draft_env() && cparams_ == nullptr)
+    // Coupled draft sampling (environment or explicit opt-in): an upper bound - the id -> subset map, the penalty ring,
+    // the split scratch (64 lists of 64 entries at most) and the parameters.
+    if ((coupled_draft_env() || coupled_requested_) && cparams_ == nullptr)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
     return bytes;
 }
@@ -1062,8 +1063,8 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
-                             "argmax drafts\n", (long long) nv);
+        std::fprintf(stderr, "strata mtp: %lld draft logits are too wide for the coupled sampler; argmax drafts\n",
+                     (long long) nv);
         return true;
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
@@ -1106,8 +1107,8 @@ bool MtpDrafter::setup_coupled(std::string& err) {
                          ? "pick gate: masked mu offers, min(1, p/mu) acceptance and (p-mu)+ rejection/NULL residuals"
                          : "top gate (compatibility): q offers, min(1, p/q) acceptance and (p-q)+ rejection residuals");
     else
-        std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
-                             "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+        std::fprintf(stderr, "strata mtp: coupled draft sampling on: sampled requests draft with the target's chain and "
+                             "Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
 
@@ -1164,6 +1165,28 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }
 }  // namespace
 
+bool MtpDrafter::allocate_window_R(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) err;
+    return true;
+#else
+    const OnDevice on_device(device_);
+    if (owned_window_R_ != nullptr) return true;
+    if (g_ == nullptr || max_t_ <= 0 || window_R_ != nullptr ||
+        (uint64_t) max_t_ > UINT64_MAX / ((uint64_t) g_->hc_dim() * sizeof(float))) {
+        err = "mtp: cannot allocate an owned residual window for this drafter";
+        return false;
+    }
+    const uint64_t bytes = (uint64_t) max_t_ * (uint64_t) g_->hc_dim() * sizeof(float);
+    if (cudaMalloc((void**) &owned_window_R_, (size_t) bytes) != cudaSuccess) {
+        err = "mtp: the owned residual staging window does not fit";
+        return false;
+    }
+    window_R_ = owned_window_R_;
+    return true;
+#endif
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
@@ -1173,7 +1196,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
-    window_R_ = window_R;
+    if (window_R != nullptr || owned_window_R_ == nullptr) window_R_ = window_R;
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -1301,7 +1324,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
-    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    if ((coupled_draft_env() || coupled_requested_) && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
 
@@ -2456,13 +2479,19 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
     return true;
 }
 
-bool MtpDrafter::prepare_chain(std::string& err) {
+bool MtpDrafter::prepare_chain(std::string& err, bool capture_coupled) {
     const OnDevice on_device(device_);
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
-    for (int T = 1; T <= max_t_; ++T)
+    if (capture_coupled && !coupled_ok_) { err = "mtp: coupled chain graphs need coupled sampling setup"; return false; }
+    const bool make_coupled = coupled_ok_;  // sampled chains need their own bank; argmax graphs remain unchanged
+    for (int T = 1; T <= max_t_; ++T) {
         if (!capture_round(T, false, err)) return false;
-    for (int j = 1; j <= max_t_ - 2; ++j)
+        if (make_coupled && !capture_round(T, true, err)) return false;
+    }
+    for (int j = 1; j <= max_t_ - 2; ++j) {
         if (!capture_step(j, false, err)) return false;
+        if (make_coupled && !capture_step(j, true, err)) return false;
+    }
     if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: event creation failed";
         return false;
@@ -2486,9 +2515,17 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         err = "mtp: chain arguments out of range";
         return false;
     }
-    if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    const bool cp = coupled_active_;
+    if (cp && n_force != 0) { err = "mtp: coupled chains do not accept forced draft tokens"; return false; }
+    if ((cp ? round_exec_c_[T] : round_exec_[T]) == nullptr) {
+        err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+        return false;
+    }
     for (int j = 1; j < n_out; ++j)
-        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if ((cp ? step_exec_c_[j] : step_exec_[j]) == nullptr) {
+            err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+            return false;
+        }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -2511,10 +2548,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
+    bool ok = cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) == cudaSuccess;
         if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
@@ -2525,6 +2562,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
+    chain_coupled_ = cp;
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
@@ -2535,13 +2573,18 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
     if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    const bool cp = chain_coupled_;
     for (int j = chain_n_; j < n_out; ++j)
-        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if ((cp ? step_exec_c_[j] : step_exec_[j]) == nullptr) {
+            err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+            return false;
+        }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch((cp ? step_exec_c_[j] : step_exec_[j]), cs_) == cudaSuccess &&
+             cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;

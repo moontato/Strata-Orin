@@ -35,6 +35,7 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
     struct Flag { std::string_view name; const char* value; };
     constexpr Flag profile[] = {
         {"--serve", nullptr}, {"--orin-shared-kv", nullptr},
+        {"--orin-shared-mtp-batch", nullptr}, {"--mtp", ""}, {"--stop-eos", nullptr}, {"--eos-ids", ""},
         {"--pack", ""}, {"--native", ""}, {"--native-dense-gguf", ""}, {"--ple-gguf", ""}, {"--expert-profile", ""},
         {"--expert-cache-zero", nullptr}, {"--no-prefill-borrow", nullptr},
         {"--max-context", "262144"}, {"--kv", "int8"}, {"--spec", "2"}, {"--prefill", "1024"},
@@ -97,11 +98,18 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
         return false;
     }
     if ((policy_seen || interval_seen || slots_seen || min_seen) && !checkpoint_seen) return false;
+    const bool batch_mtp = seen[2];
+    const bool mtp_path = seen[3];
+    const bool stop_eos = seen[4];
+    if (batch_mtp != mtp_path || (batch_mtp && (!stop_eos || checkpoint_seen))) return false;
     parsed.enabled = checkpoint_seen;
     parsed.interval_given = interval_seen;
     parsed.slots_given = slots_seen;
     parsed.min_given = min_seen;
-    for (const bool present : seen) if (!present) return false;
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (i >= 2 && i <= 5) continue; // sampled-MTP switches are optional on the serial profile
+        if (!seen[i]) return false;
+    }
     if (checkpoints) *checkpoints = parsed;
     return true;
 }

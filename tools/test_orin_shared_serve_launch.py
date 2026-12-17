@@ -67,7 +67,14 @@ def main():
                                   '--orin-checkpoint-min-target', '2048']
         checkpoint = subprocess.run([binary, *checkpoint_good], capture_output=True, check=True, timeout=5)
         assert checkpoint.stdout == good.stdout and checkpoint.stderr == good.stderr, checkpoint
+        mtp_good = ARGS + ['--orin-shared-mtp-batch', '--mtp', '/test/mtp', '--stop-eos',
+                           '--eos-ids', '248044,248046']
+        mtp = subprocess.run([binary, *mtp_good], capture_output=True, check=True, timeout=5)
+        assert mtp.stdout == good.stdout and mtp.stderr == good.stderr, mtp
         for bad in [ARGS[1:], ARGS[:-1], ARGS[:-2], ARGS + ['--serve'], ARGS + ['--help'],
+                    ARGS + ['--mtp', '/test/mtp'],
+                    ARGS + ['--orin-shared-mtp-batch'],
+                    mtp_good + ['--orin-shared-checkpoints'],
                     ARGS + ['--orin-four-slot-probe'], ARGS + ['--orin-two-owner-probe'],
                     checkpoint_good + ['--orin-shared-checkpoints'],
                     ARGS + ['--orin-shared-checkpoints', '--orin-shared-checkpoints'],
