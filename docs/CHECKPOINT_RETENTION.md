@@ -66,6 +66,29 @@ changes what a later request has to re-read, not what the model computes for a t
 unrecognised value is reported (`--checkpoint-policy adaptive1` prints that it is neither and keeps `fixed`) rather
 than silently running something else.
 
+## Separate opt-in shared-KV serving path
+
+The serialized four-slot Orin serving adapter also has an independent checkpoint chain. It is disabled unless the
+engine is launched with `--orin-shared-kv --orin-shared-checkpoints --checkpoint-policy adaptive`; its optional
+bounds are `--orin-checkpoint-interval N`, `--orin-checkpoint-slots N`, and `--orin-checkpoint-min-target N`. The
+web-server and normal serving defaults do not enable it. The adapter keeps records and learned targets per slot and
+resets them on drop/reuse, so a slot generation cannot inherit another lease's history. This is not the parked or
+SSD conversation cache described above and does not change their checkpoint schedule.
+
+A serving restore validates the saved IDs and physical page identities before beginning a transaction. It clears
+the unused device page-table suffix and waits for completion before returning those pages to the physical ledger.
+The same saved GDN buffer is joined before a background copy can be moved into a record, read for restore, evicted,
+or released. A failed or exceptional asynchronous completion is fail-stop for the opt-in serving path. Saved IDs,
+state vectors, page IDs and the restore's temporary suffix-page receipt are covered by memory admission. The host suite checks the
+ledger and adapter with a CUDA stand-in and checks the source ordering; it cannot establish device completion or
+model-state parity.
+
+The accompanying sealed board package has a dedicated checkpoint stage separate from the default capacity stage.
+It requires a fresh exact-prompt replay comparison at full physical occupancy, adaptive target persistence,
+page-reuse witnesses, survivor parity, memory sampling and clean shutdown. A package rehearsal is not a board run.
+No numerical or Orin qualification is claimed until that stage passes on the target with the built source and model
+hashes retained.
+
 ## How it was checked (host, no GPU, no model, no serve loop)
 
 - `src/program/conv_cache_test.cpp` (built by the CPU backend, and by any configure that builds tests) walks the same

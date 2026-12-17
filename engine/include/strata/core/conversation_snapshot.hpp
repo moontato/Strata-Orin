@@ -80,6 +80,9 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
 /// when nothing is in flight.
 /// `only` (non-null): wait only when the copy in flight is into that checkpoint's GDN bytes.
 void conversation_checkpoint_join(const void* only = nullptr);
+/// Like conversation_checkpoint_join, but report a failed or exceptional asynchronous copy. Callers that release,
+/// publish or restore checkpoint storage must refuse the state when this returns false.
+bool conversation_checkpoint_join_checked(const void* only = nullptr);
 /// STRATA_PARK_ASYNC: waits until the last parked image's K/V has landed in its host buffers (no-op otherwise); the
 /// readers of a parked image's K/V call it first, and the image itself before it frees them (SavedConversation::pending).
 void conversation_park_join();

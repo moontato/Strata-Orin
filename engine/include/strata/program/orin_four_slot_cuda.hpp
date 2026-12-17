@@ -182,6 +182,20 @@ public:
         if (cudaDeviceSynchronize() != cudaSuccess) fail("publish device map fence");
         return nonidentity;
     }
+    uint32_t clear_suffix(SessionState& s, uint32_t old_pages, std::vector<int32_t>& staging) {
+        const uint32_t kept_pages = pool_.pending_pages(ticket_);
+        if (done_ || kept_pages >= old_pages || staging.size() < old_pages) fail("bad logical checkpoint suffix");
+        for (uint32_t i = kept_pages; i < old_pages; ++i) staging[i] = -1;
+        const size_t bytes = (old_pages - kept_pages) * sizeof(int32_t);
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            const auto& q = s.qsa_states[s.qsa_ord0 + j];
+            if (!q.page_table || old_pages > q.n_pages || q.n_slots != pool_.physical_page_count() ||
+                cudaMemcpy(q.page_table + kept_pages, staging.data() + kept_pages, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                fail("clear device checkpoint map suffix");
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) fail("clear device checkpoint map suffix fence");
+        return old_pages - kept_pages;
+    }
     void finish() {
         if (cudaDeviceSynchronize() != cudaSuccess || !pool_.fence_success(ticket_)) fail("map completion fence");
         done_ = true;

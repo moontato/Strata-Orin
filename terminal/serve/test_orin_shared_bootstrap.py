@@ -6,6 +6,9 @@ import select
 import subprocess
 import sys
 
+import pytest
+
+from server_parts import orin_shared_bootstrap
 from server_parts.orin_shared_bootstrap import Assets, engine_environment
 
 
@@ -46,6 +49,46 @@ from serve.server_parts import orin_shared_bootstrap as boot
 boot.text_binding = lambda assets: (8, lambda messages: [4, 5], lambda token: b"hello", {7}, None)
 raise SystemExit(boot.main(sys.argv[1:]))
 '''
+
+
+def _assets(tmp_path):
+    engine = tmp_path / 'engine'
+    engine.write_text('#!/bin/sh\n')
+    engine.chmod(0o755)
+    pack = tmp_path / 'pack'
+    pack.mkdir()
+    names = ['native', 'ple', 'expert-profile', 'chat-template']
+    for name in names:
+        (tmp_path / name).touch()
+    return Assets(engine, pack, *(tmp_path / name for name in names))
+
+
+def test_bootstrap_checkpoint_command(tmp_path):
+    base = _assets(tmp_path)
+    closed = base.command()
+    assert '--orin-shared-checkpoints' not in closed
+    assert '--orin-checkpoint-slots' not in closed
+    opened = Assets(base.engine, base.pack, base.native, base.ple, base.expert_profile, base.chat_template,
+                    True, 1024, 2, 16).command()
+    for part in ('--orin-shared-checkpoints', '--checkpoint-policy', 'adaptive',
+                 '--orin-checkpoint-interval', '1024', '--orin-checkpoint-slots', '2',
+                 '--orin-checkpoint-min-target', '16'):
+        assert part in opened
+    idx = opened.index('--orin-checkpoint-slots')
+    assert opened[idx + 1] == '2'
+    with pytest.raises(ValueError):
+        Assets(base.engine, base.pack, base.native, base.ple, base.expert_profile, base.chat_template,
+               True, 1024, 1, 16)
+
+
+def test_bootstrap_rejects_checkpoint_bounds_without_the_switch(tmp_path):
+    argv = ['--engine', str(tmp_path / 'engine'), '--pack', str(tmp_path), '--native', str(tmp_path / 'native'),
+            '--ple', str(tmp_path / 'ple'), '--expert-profile', str(tmp_path / 'expert'),
+            '--chat-template', str(tmp_path / 'template'), '--home', str(tmp_path), '--model', 'fake',
+            '--port', '0', '--api-key', 'test-only', '--orin-checkpoint-slots', '3']
+    with pytest.raises(SystemExit) as exit_info:
+        orin_shared_bootstrap.main(argv)
+    assert exit_info.value.code == 2
 
 
 def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch):

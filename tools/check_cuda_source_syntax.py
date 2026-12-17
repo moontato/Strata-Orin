@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """tools/check_cuda_source_syntax.py - compile the engine's host sources, on a machine with no CUDA.
 
-WHAT THIS IS.  `engine/src/program/generate.cpp`, `src/core/layer.cpp`, `src/core/session.cpp`, `src/core/mtp.cpp`,
-`src/core/expert_cache.cpp` and `src/core/mem_admission.cpp` are compiled by the CUDA build as ordinary C++: they are
+WHAT THIS IS.  `engine/src/program/generate.cpp`, `src/core/layer.cpp`, `src/core/session.cpp`, `src/core/conversation_state.cpp`,
+`src/core/mtp.cpp`, `src/core/expert_cache.cpp` and `src/core/mem_admission.cpp` are compiled by the CUDA build as ordinary C++: they are
 host code that calls the CUDA API.  A development box with no CUDA toolkit cannot configure them at all, and that is
 how a start path with a broken string literal - `"STRATA_MEM_ADMIT="%s" is neither ...` , which is not C++ - sits
 committed for a whole round while every pure test on the box passes.
@@ -51,8 +51,8 @@ import tempfile
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent.parent / "engine"
-SOURCES = ["src/program/generate.cpp", "src/core/layer.cpp", "src/core/session.cpp", "src/core/verify.cpp", "src/core/mtp.cpp",
-           "src/core/expert_cache.cpp", "src/core/mem_admission.cpp"]
+SOURCES = ["src/program/generate.cpp", "src/core/layer.cpp", "src/core/session.cpp", "src/core/conversation_state.cpp",
+           "src/core/verify.cpp", "src/core/mtp.cpp", "src/core/expert_cache.cpp", "src/core/mem_admission.cpp"]
 SCAN_DIRS = ["include", "src/program", "src/core"]
 CXX = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
 

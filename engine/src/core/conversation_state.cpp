@@ -295,20 +295,33 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     return 1;
 }
 // the copy in flight (all of them: only == nullptr; else only the one writing `only`) has landed; the caller holds a.mu
-void join_locked(CkptAsync& a, const void* only) {
+bool join_locked(CkptAsync& a, const void* only) {
     if (a.pending.valid() && (only == nullptr || only == a.dst)) {
-        const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
+        try {
+            const cudaError_t e = a.pending.get();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
+                return false;
+            }
+        } catch (...) {
+            std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: checkpoint join raised an exception\n");
+            return false;
+        }
     }
+    return true;
 }
 }  // namespace
 
 void conversation_checkpoint_test_hook(void (*hook)(int point)) { ckpt_test_hook.store(hook, std::memory_order_release); }
 
-void conversation_checkpoint_join(const void* only) {
+bool conversation_checkpoint_join_checked(const void* only) {
     CkptAsync& a = ckpt_async();
     std::lock_guard<std::mutex> lk(a.mu);
-    join_locked(a, only);
+    return join_locked(a, only);
+}
+
+void conversation_checkpoint_join(const void* only) {
+    (void) conversation_checkpoint_join_checked(only);
 }
 
 namespace {

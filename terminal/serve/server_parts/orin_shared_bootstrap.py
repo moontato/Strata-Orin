@@ -23,6 +23,18 @@ class Assets:
     ple: Path
     expert_profile: Path
     chat_template: Path
+    checkpoints: bool = False
+    checkpoint_interval: int = 4096
+    checkpoint_slots: int = 3
+    checkpoint_min_target: int = 2048
+
+    def __post_init__(self):
+        if (not isinstance(self.checkpoints, bool) or
+                not isinstance(self.checkpoint_interval, int) or not isinstance(self.checkpoint_slots, int) or
+                not isinstance(self.checkpoint_min_target, int) or
+                not 1 <= self.checkpoint_interval <= 262144 or not 2 <= self.checkpoint_slots <= 4 or
+                not 1 <= self.checkpoint_min_target <= 262144):
+            raise ValueError('invalid Orin serving checkpoint configuration')
 
     def command(self):
         if not os.access(self.engine, os.X_OK) or not self.engine.is_file():
@@ -33,13 +45,19 @@ class Assets:
             raise ValueError('the native model, PLE, expert profile and chat template must be existing files')
         engine, pack, native, ple, expert = (str(p.resolve(strict=True)) for p in
                                               (self.engine, self.pack, self.native, self.ple, self.expert_profile))
-        return [engine, '--serve', '--orin-shared-kv', '--pack', pack, '--native', native,
-                '--native-dense-gguf', native, '--ple-gguf', ple, '--expert-profile', expert,
-                '--expert-cache-zero', '--no-prefill-borrow', '--max-context', '262144', '--kv', 'int8',
-                '--spec', '2', '--prefill', '1024', '--temperature', '0', '--pcie-mode', 'direct',
-                '--pcie-frac', '1', '--adapt-swaps', '0', '--suffix-draft', '0', '--lookup-chain', '0',
-                '--vram-reserve-mib', '8192', '--prompt-cache', '0', '--conversation-cache-mib', '0',
-                '--conversation-cache-slots', '0']
+        command = [engine, '--serve', '--orin-shared-kv', '--pack', pack, '--native', native,
+                   '--native-dense-gguf', native, '--ple-gguf', ple, '--expert-profile', expert,
+                   '--expert-cache-zero', '--no-prefill-borrow', '--max-context', '262144', '--kv', 'int8',
+                   '--spec', '2', '--prefill', '1024', '--temperature', '0', '--pcie-mode', 'direct',
+                   '--pcie-frac', '1', '--adapt-swaps', '0', '--suffix-draft', '0', '--lookup-chain', '0',
+                   '--vram-reserve-mib', '8192', '--prompt-cache', '0', '--conversation-cache-mib', '0',
+                   '--conversation-cache-slots', '0']
+        if self.checkpoints:
+            command += ['--orin-shared-checkpoints', '--checkpoint-policy', 'adaptive',
+                        '--orin-checkpoint-interval', str(self.checkpoint_interval),
+                        '--orin-checkpoint-slots', str(self.checkpoint_slots),
+                        '--orin-checkpoint-min-target', str(self.checkpoint_min_target)]
+        return command
 
 
 def engine_environment(home: Path, library_dirs=()):
@@ -201,10 +219,23 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--model', required=True)
     parser.add_argument('--port', type=int, default=8095)
     parser.add_argument('--api-key', default=os.environ.get('STRATA_API_KEY', ''))
+    parser.add_argument('--orin-shared-checkpoints', action='store_true')
+    parser.add_argument('--orin-checkpoint-interval', type=int, default=None)
+    parser.add_argument('--orin-checkpoint-slots', type=int, default=None)
+    parser.add_argument('--orin-checkpoint-min-target', type=int, default=None)
     args = parser.parse_args(argv)
+    checkpoint_bounds = (args.orin_checkpoint_interval is not None,
+                         args.orin_checkpoint_slots is not None,
+                         args.orin_checkpoint_min_target is not None)
+    if any(checkpoint_bounds) and not args.orin_shared_checkpoints:
+        parser.error('Orin checkpoint bounds require --orin-shared-checkpoints')
+    checkpoint_interval = 4096 if args.orin_checkpoint_interval is None else args.orin_checkpoint_interval
+    checkpoint_slots = 3 if args.orin_checkpoint_slots is None else args.orin_checkpoint_slots
+    checkpoint_min_target = 2048 if args.orin_checkpoint_min_target is None else args.orin_checkpoint_min_target
     if sys.platform != 'linux' or not 0 <= args.port <= 65535 or not args.model or not args.api_key.isascii():
         parser.error('Orin serving requires Linux, a valid port and model name, and an ASCII API key if supplied')
-    assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template)
+    assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
+                    args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target)
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = None

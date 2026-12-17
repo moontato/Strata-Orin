@@ -62,8 +62,22 @@ def main():
         good = subprocess.run([binary, *ARGS], capture_output=True, check=True, timeout=5)
         assert good.stdout == b'S_READY 1 4 524288 262144\n', good.stdout
         assert set(good.stderr.splitlines()) == {b'library stdout', b'ordinary stderr'}, good.stderr
+        checkpoint_good = ARGS + ['--orin-shared-checkpoints', '--checkpoint-policy', 'adaptive',
+                                  '--orin-checkpoint-interval', '4096', '--orin-checkpoint-slots', '3',
+                                  '--orin-checkpoint-min-target', '2048']
+        checkpoint = subprocess.run([binary, *checkpoint_good], capture_output=True, check=True, timeout=5)
+        assert checkpoint.stdout == good.stdout and checkpoint.stderr == good.stderr, checkpoint
         for bad in [ARGS[1:], ARGS[:-1], ARGS[:-2], ARGS + ['--serve'], ARGS + ['--help'],
                     ARGS + ['--orin-four-slot-probe'], ARGS + ['--orin-two-owner-probe'],
+                    checkpoint_good + ['--orin-shared-checkpoints'],
+                    ARGS + ['--orin-shared-checkpoints', '--orin-shared-checkpoints'],
+                    ARGS + ['--orin-shared-checkpoints', '--checkpoint-policy', 'fixed'],
+                    ARGS + ['--checkpoint-policy', 'adaptive'],
+                    ARGS + ['--orin-checkpoint-interval', '1'],
+                    ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-interval', '0'],
+                    ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-slots', '1'],
+                    ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-slots', '5'],
+                    ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-min-target', '0'],
                     ['8192garbage' if v == '8192' else v for v in ARGS],
                     ['--serve' if v == '/test/pack' else v for v in ARGS],
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:

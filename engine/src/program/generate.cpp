@@ -1127,6 +1127,13 @@ struct Options {
     bool orin_two_owner_probe = false;  // explicit diagnostic protocol, not the normal server
     bool orin_four_slot_probe = false;
     bool orin_shared_kv = false;       // explicit normal serving on the serialized shared pool
+    bool orin_shared_checkpoints = false;   // opt-in per-owner adaptive checkpoint chain on the serving pool
+    uint32_t orin_checkpoint_interval = 4096;
+    uint32_t orin_checkpoint_slots = 3;
+    uint32_t orin_checkpoint_min_target = 2048;
+    bool orin_checkpoint_interval_given = false;
+    bool orin_checkpoint_slots_given = false;
+    bool orin_checkpoint_min_target_given = false;
     bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
     bool orin_shared_storage() const { return orin_four_slot_probe || orin_shared_kv; }
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
@@ -3898,7 +3905,8 @@ int main(int argc, char** argv) {
     if (orin_shared_requested) {
         const char* strict = std::getenv("STRATA_MEM_ADMIT");
         const char* share = std::getenv("STRATA_PREFILL_CPU_SHARE");
-        if (!strata::program::orin_shared_serve::launch_arguments(argc, argv) ||
+        strata::program::orin_shared_serve::CheckpointLaunch orin_checkpoint_launch{};
+        if (!strata::program::orin_shared_serve::launch_arguments(argc, argv, &orin_checkpoint_launch) ||
             !strict || std::strcmp(strict, "strict") || !share || std::strcmp(share, "0")) {
             std::fprintf(stderr, "strata: --orin-shared-kv requires explicit --serve and the closed Orin profile\n");
             return 2;
@@ -3915,6 +3923,10 @@ int main(int argc, char** argv) {
                      (unsigned long long) strata::program::orin_shared_serve_guard::startup_min_kib,
                      (unsigned long long) strata::program::orin_shared_serve_guard::runtime_min_kib,
                      orin_host_guard->interval_ms());
+        if (orin_checkpoint_launch.enabled)
+            std::fprintf(stderr, "strata: Orin serving checkpoint chain armed (interval=%u cells, max_slots=%u, "
+                                 "min_target=%u cells)\n", orin_checkpoint_launch.interval,
+                         orin_checkpoint_launch.slots, orin_checkpoint_launch.min_target);
         if (!orin_wire.open()) {
             std::fprintf(stderr, "strata: could not reserve stdout for the Orin serving protocol\n"); return 2;
         }
@@ -4390,6 +4402,23 @@ int main(int argc, char** argv) {
         else if (a == "--orin-two-owner-probe") { o.orin_two_owner_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--orin-four-slot-probe") { o.orin_four_slot_probe = true; o.serve = true; strata::core::set_serve_error_line(true); }
         else if (a == "--orin-shared-kv") { o.orin_shared_kv = true; }
+        else if (a == "--orin-shared-checkpoints") { o.orin_shared_checkpoints = true; }
+        else if (a == "--orin-checkpoint-interval" || a == "--orin-checkpoint-slots" ||
+                 a == "--orin-checkpoint-min-target") {
+            const std::string value = next(a.c_str());
+            uint64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            const uint64_t low = a == "--orin-checkpoint-slots" ? 2 : 1;
+            const uint64_t high = a == "--orin-checkpoint-slots" ? 4 : 262144;
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < low || number > high) {
+                std::fprintf(stderr, "%s needs an integer in [%llu, %llu]\n", a.c_str(),
+                             (unsigned long long) low, (unsigned long long) high);
+                return 2;
+            }
+            if (a == "--orin-checkpoint-interval") { o.orin_checkpoint_interval = (uint32_t) number; o.orin_checkpoint_interval_given = true; }
+            else if (a == "--orin-checkpoint-slots") { o.orin_checkpoint_slots = (uint32_t) number; o.orin_checkpoint_slots_given = true; }
+            else { o.orin_checkpoint_min_target = (uint32_t) number; o.orin_checkpoint_min_target_given = true; }
+        }
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
@@ -4633,6 +4662,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    if (o.orin_shared_checkpoints && !o.orin_shared_kv) {
+        std::fprintf(stderr, "strata: --orin-shared-checkpoints requires --orin-shared-kv\n");
+        return 2;
+    }
+    if ((o.orin_checkpoint_interval_given || o.orin_checkpoint_slots_given || o.orin_checkpoint_min_target_given) &&
+        !o.orin_shared_checkpoints) {
+        std::fprintf(stderr, "strata: Orin checkpoint bounds require --orin-shared-checkpoints\n");
+        return 2;
     }
     if (o.orin_probe()) {
 #if !defined(__linux__) || defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_METAL) || defined(__HIPCC__)
@@ -14260,9 +14298,119 @@ int main(int argc, char** argv) {
                     "nonidentity_new=%u assigned_pages=%u dispatch=%s cpu_entries=0 gpu_expert_groups=%lld\n",
                     b, (unsigned long long) gen, old, now, nonidentity, assigned, dispatch, (long long) groups);
             };
-            auto headroom = [&](const char* point) { return memory(point, 0); };
+            auto headroom = [&](const char* point, uint64_t extra) { return memory(point, extra); };
+            std::array<Facts, Pool::slot_count> checkpoint_before{};
+            std::array<uint64_t, Pool::slot_count> checkpoint_price{};
+            auto checkpoint_admit = [&](unsigned b, const strata::core::SessionState& s, uint32_t cells) {
+                if (b >= checkpoint_price.size()) return false;
+                strata::core::ConversationStateSizes sizes;
+                if (!strata::core::conversation_session_sizes(g, s, sizes, err)) return false;
+                uint64_t price = 64ull << 10;  // bounded vector/object bookkeeping allowance
+                auto add = [&](uint64_t n) {
+                    if (n > UINT64_MAX - price) return false;
+                    price += n; return true;
+                };
+                auto product = [&](uint64_t n, uint64_t width, uint64_t& out) {
+                    if (width && n > UINT64_MAX / width) return false;
+                    out = n * width; return true;
+                };
+                const uint64_t qsa = (uint64_t) s.qsa_alloc;
+                uint64_t per_qsa = 0, qsa_total = 0, ids = 0, page_ids = 0;
+                if (!add((uint64_t) sizes.gdn) || !add((uint64_t) sizes.ple) ||
+                    !product(cells, sizeof(int32_t), ids) ||
+                    !product(cells / Pool::block_cells + (cells % Pool::block_cells != 0),
+                             sizeof(uint32_t), page_ids)) {
+                    err = "checkpoint retained byte count overflow"; return false;
+                }
+                per_qsa = (uint64_t) sizes.tail;
+                if ((uint64_t) sizes.dead > UINT64_MAX - per_qsa) {
+                    err = "checkpoint retained byte count overflow"; return false;
+                }
+                per_qsa += (uint64_t) sizes.dead;
+                if ((uint64_t) sizes.block_pos > UINT64_MAX - per_qsa) {
+                    err = "checkpoint retained byte count overflow"; return false;
+                }
+                per_qsa += (uint64_t) sizes.block_pos;
+                if (!product(qsa, per_qsa, qsa_total) || !add(qsa_total) || !add(ids) || !add(ids) ||
+                    !add(page_ids) || backend.remaining > UINT64_MAX - price) {
+                    err = "checkpoint retained byte count overflow"; return false;
+                }
+                if (!memory("before checkpoint save", price + backend.remaining, &checkpoint_before[b])) return false;
+                checkpoint_price[b] = price;
+                return true;
+            };
+            auto checkpoint_save = [&](unsigned b, const strata::core::SessionState& s,
+                                      const std::vector<int32_t>& ids, std::vector<uint8_t>& gdn,
+                                      std::vector<uint8_t>& ple, std::vector<uint8_t>& tails,
+                                      std::vector<uint8_t>& dead, std::vector<uint8_t>& block_pos) {
+                if (b >= checkpoint_price.size() || !checkpoint_price[b]) return false;
+                strata::core::ConversationCheckpoint checkpoint;
+                checkpoint.ids = ids;
+                if (!strata::core::conversation_checkpoint_save(checkpoint, s, g, err)) {
+                    if (!strata::core::conversation_checkpoint_join_checked(checkpoint.gdn.data()))
+                        strata::program::orin_four_slot::failstop("serving checkpoint save completion unknown");
+                    checkpoint_price[b] = 0;
+                    return false;
+                }
+                // The common checkpoint API can complete GDN copies on a background thread. Join the exact buffer
+                // before it becomes an owner record, can be restored, or can be released by eviction/drop. A failed
+                // completion makes the checkpoint unusable, so do not publish or destroy it on an uncertain result.
+                if (!strata::core::conversation_checkpoint_join_checked(checkpoint.gdn.data()))
+                    strata::program::orin_four_slot::failstop("serving checkpoint save completion unknown");
+                if (!checkpoint.imgs.empty() || !checkpoint.stage_parts.empty()) {
+                    checkpoint_price[b] = 0;
+                    return false;
+                }
+                gdn = std::move(checkpoint.gdn); ple = std::move(checkpoint.ple);
+                tails = std::move(checkpoint.tails); dead = std::move(checkpoint.dead);
+                block_pos = std::move(checkpoint.block_pos);
+                Facts after;
+                if (!memory("after checkpoint save", backend.remaining, &after)) {
+                    checkpoint_price[b] = 0;
+                    return false;
+                }
+                charge("checkpoint save", b, checkpoint_before[b], after, checkpoint_price[b]);
+                checkpoint_price[b] = 0;
+                return true;
+            };
+            auto checkpoint_restore = [&](unsigned b, strata::core::SessionState& s,
+                                         const std::vector<int32_t>& ids, const std::vector<uint8_t>& gdn,
+                                         const std::vector<uint8_t>& ple, const std::vector<uint8_t>& tails,
+                                         const std::vector<uint8_t>& dead, const std::vector<uint8_t>& block_pos,
+                                         uint64_t page_receipt_bytes) {
+                Facts from, to;
+                // Join the original owner buffer before copying it: the core async saver tracks that exact address.
+                if (!strata::core::conversation_checkpoint_join_checked(gdn.data()))
+                    strata::program::orin_four_slot::failstop("serving checkpoint restore completion unknown");
+                uint64_t price = 64ull << 10;
+                auto add = [&](uint64_t n) {
+                    if (n > UINT64_MAX - price) return false;
+                    price += n; return true;
+                };
+                const uint64_t bytes = uint64_t(ids.size()) * sizeof(int32_t);
+                if (!add(bytes) || !add(bytes) || !add(gdn.size()) || !add(ple.size()) || !add(tails.size()) ||
+                    !add(dead.size()) || !add(block_pos.size()) || !add(page_receipt_bytes) ||
+                    backend.remaining > UINT64_MAX - price ||
+                    !memory("before checkpoint restore", price + backend.remaining, &from)) return false;
+                strata::core::ConversationCheckpoint checkpoint;
+                checkpoint.ids = ids; checkpoint.gdn = gdn; checkpoint.ple = ple; checkpoint.tails = tails;
+                checkpoint.dead = dead; checkpoint.block_pos = block_pos;
+                if (!strata::core::conversation_checkpoint_restore(checkpoint, s, g, err) ||
+                    !memory("after checkpoint restore", backend.remaining, &to)) return false;
+                charge("checkpoint restore", b, from, to, price);
+                return true;
+            };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,
                                           witness, std::move(map));
+            if (o.orin_shared_checkpoints) {
+                serving_cuda::ServingCheckpointConfig cfg{true, o.orin_checkpoint_interval,
+                                                          o.orin_checkpoint_slots, o.orin_checkpoint_min_target};
+                if (!adapter.enable_checkpoints(cfg, checkpoint_admit, checkpoint_save, checkpoint_restore))
+                    fatal("Orin serving checkpoint chain refused");
+                std::fprintf(stderr, "strata: Orin serving checkpoint chain enabled (interval=%u cells, "
+                                     "max_slots=%u, min_target=%u cells)\n", o.orin_checkpoint_interval,
+                             o.orin_checkpoint_slots, o.orin_checkpoint_min_target);
+            }
             std::ostream wire(&orin_wire);
             const auto status = serving::pump(std::cin, wire, adapter, Pool::conversation_cells, g.n_vocab, max_line);
             drive.d.plan = nullptr;

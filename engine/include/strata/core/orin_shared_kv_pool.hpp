@@ -22,7 +22,7 @@ public:
     struct Geometry { uint32_t physical = physical_cells, per_slot = conversation_cells, block = block_cells; };
     struct Handle { uint64_t pool = 0, generation = 0; uint32_t slot = slot_count; };
     struct Ticket { uint64_t pool = 0, serial = 0; uint32_t slot = slot_count; };
-    enum class Operation { none, acquire, grow, reset, release };
+    enum class Operation { none, acquire, grow, reset, release, restore_checkpoint };
 
     OrinSharedKvPool() : OrinSharedKvPool(Geometry{}) {}
     explicit OrinSharedKvPool(Geometry g) : geometry_(g), id_(next_id()) {
@@ -59,6 +59,15 @@ public:
     }
     uint32_t cells(Handle h) const {
         return valid(h) && slots_[h.slot].op == Operation::none ? slots_[h.slot].cells : 0;
+    }
+    uint32_t committed_pages(Handle h) const {
+        return valid(h) && slots_[h.slot].op == Operation::none ? slots_[h.slot].committed_pages : 0;
+    }
+    // A checkpoint restore is a fenced contraction of the same handle.  The prefix page IDs remain owned by the
+    // slot; pages past the checkpoint are returned to the ledger only after the device completion fence succeeds.
+    bool checkpoint_restore(Handle h, uint32_t cells, Ticket& t) {
+        if (!valid(h) || !cells || cells >= slots_[h.slot].cells) return false;
+        return begin(h.slot, Operation::restore_checkpoint, cells, t);
     }
     bool acquire(uint32_t slot, uint32_t cells, Ticket& t, Handle& future) {
         if (poisoned_ || slot >= slot_count) return false;
@@ -115,6 +124,12 @@ public:
         auto& s = slots_[t.slot];
         if (s.op == Operation::reset || s.op == Operation::release) {
             while (!s.map.empty()) { free_.push_back(s.map.back()); s.map.pop_back(); }
+        }
+        if (s.op == Operation::restore_checkpoint) {
+            while (s.map.size() > s.target_pages) {
+                free_.push_back(s.map.back());
+                s.map.pop_back();
+            }
         }
         if (s.op == Operation::acquire) s.active = true;
         if (s.op == Operation::acquire || s.op == Operation::reset) s.generation = s.pending_generation;
