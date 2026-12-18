@@ -1,5 +1,6 @@
 """Protocol/lifecycle tests for the sampled-MTP wire client using a loopback child."""
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -76,6 +77,39 @@ def _client():
     return client
 
 
+class _StubPipe:
+    def __init__(self, fd):
+        self._fd = fd
+
+    def fileno(self):
+        return self._fd
+
+    def close(self):
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+class _StubProcess:
+    """A child that is still releasing its device memory when both reap bounds expire (no real process needed)."""
+
+    def __init__(self):
+        read_fd, write_fd = os.pipe()
+        self.stdin, self.stdout = _StubPipe(write_fd), _StubPipe(read_fd)
+        self.kills = 0
+        self.returncode = None
+
+    def kill(self):
+        self.kills += 1
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired('stub engine', timeout)
+
+
 class SampledMtpWireTests(unittest.TestCase):
     def test_multi_owner_batch_roundtrip(self):
         client = _client()
@@ -129,6 +163,28 @@ class SampledMtpWireTests(unittest.TestCase):
         replacement = lifecycle.create(timeout=3)
         lifecycle.drop(replacement, timeout=3)
         lifecycle.close()
+
+    def test_close_reports_a_child_still_releasing_memory_instead_of_raising(self):
+        # A fail-stopped engine spends real time releasing the device memory it registered.  close() must report that
+        # on the client rather than raise, so it cannot replace the error the run is already reporting.
+        process = _StubProcess()
+        client = Client(process, vocab_size=128)
+        client.close()                       # must not raise TimeoutExpired
+        self.assertFalse(client._reaped)
+        self.assertEqual(process.kills, 2)   # killed, waited, killed again, then reported
+
+    def test_close_reaps_a_child_that_quit_cleanly(self):
+        client = _client()
+        client.quit(3)                       # S_QUIT / S_BYE: the child exits on its own
+        client.close()
+        self.assertTrue(client._reaped)
+        self.assertEqual(client._process.returncode, 0)
+
+    def test_close_kills_a_child_that_is_still_running_and_still_reaps_it(self):
+        client = _client()                   # ready, never asked to quit: close() has to reap it
+        client.close()
+        self.assertTrue(client._reaped)
+        self.assertNotEqual(client._process.returncode, 0)
 
     def test_http_batch_endpoint_returns_owner_local_choices(self):
         class FakeLifecycle:

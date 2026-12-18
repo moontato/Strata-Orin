@@ -33,6 +33,8 @@ KNOWN = [
     "tools/check_mem_admission_block_compile.py",
     "tools/check_orin_probe_rules.py",
     "tools/check_orin_probe_rules_negative.py",
+    "tools/check_orin_sampled_mtp_charge_windows.py",
+    "tools/check_orin_sampled_mtp_charge_windows_negative.py",
 ]
 
 

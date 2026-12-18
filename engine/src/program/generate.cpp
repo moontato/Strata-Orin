@@ -14219,6 +14219,12 @@ int main(int argc, char** argv) {
         const uint64_t execution_budget = sat_add(private_budget,
             sat_add(sat_add(sat_add(sat_add(pf_total, vf_total), mtp_bind_budget), mtp_owner_state_budget), backend.remaining));
         Facts start, prior, after;
+        // With sampled MTP the bytes between the pre-execution read and the read taken after them are three windows
+        // that cover them exactly once: the private PLE and host allocations, the owner-private MTP states (charged
+        // as their own window below), and whatever the backend finishes after those allocations are fenced.  Measuring
+        // the private phase from the pre-execution read all the way to the read after the MTP states re-measures the
+        // MTP bytes that window already spent, which is the double charge that fail-stopped the Orin run.
+        Facts private_state_done, mtp_state_done;
         if (!memory("before execution", execution_budget, &start)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         Pool pool;
         std::vector<int32_t> map(Pool::conversation_cells / Pool::block_cells);
@@ -14272,6 +14278,7 @@ int main(int argc, char** argv) {
             const uint64_t load_budget = sat_add(sat_mul(Pool::slot_count - 1, sat_add(state_bytes, reserve_bytes)), buffer_bytes);
             Facts before_mtp, after_mtp;
             if (!memory("before owner-private MTP states", sat_add(load_budget, backend.remaining), &before_mtp)) fatal("before owner-private MTP states");
+            private_state_done = before_mtp;   // the private allocations are complete here; the MTP states are their own window
             const strata::core::OnDevice on_mtp(mtp.device());
             for (unsigned b = 0; b < Pool::slot_count; ++b) {
                 if (cudaMalloc((void**) &mtp_last_R[b], (size_t) residual_bytes) != cudaSuccess) {
@@ -14292,6 +14299,7 @@ int main(int argc, char** argv) {
             }
             mtp.set_prompt_len(0);
             if (!memory("after owner-private MTP states", backend.remaining, &after_mtp)) fatal("after owner-private MTP states");
+            mtp_state_done = after_mtp;
             charge("owner-private MTP state", 0, before_mtp, after_mtp, load_budget);
         }
         auto step = [&](unsigned b, int32_t token, int64_t pos, int32_t& next) {
@@ -14363,7 +14371,15 @@ int main(int argc, char** argv) {
             return cudaDeviceSynchronize() == cudaSuccess;
         };
         if (!sync() || !memory("after private PLE and host state", 0, &prior)) fatal("private PLE completion");
-        charge("private", 0, start, prior, private_budget);
+        if (o.orin_shared_mtp_batch) {
+            // Every phase is charged over the reads that bracket only its own allocations.  The second charge prices
+            // nothing: it is backend work that finished after the MTP allocations, and it spends the allowance the
+            // same way any other unpriced excess does.  `prior` stays the baseline the warmup charges from.
+            charge("private", 0, start, private_state_done, private_budget);
+            charge("state after the owner-private MTP allocations", 0, mtp_state_done, prior, 0);
+        } else {
+            charge("private", 0, start, prior, private_budget);   // the window the qualified probe has always used
+        }
         std::vector<int64_t> warm((size_t) o.prefill_chunk, o.tokens.empty() ? 0 : o.tokens.front());
         uint64_t future = sat_add(pf_total, vf_total);
         if (o.orin_shared_mtp_batch) future = sat_add(future, mtp_bind_budget);

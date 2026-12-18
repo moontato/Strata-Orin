@@ -126,6 +126,7 @@ class Client:
         self._state = 'starting'
         self._slots = [None] * 4
         self._run = None
+        self._reaped = True      # False when the child survived both kills in close()
 
     def _enter(self, timeout):
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
@@ -519,7 +520,13 @@ class Client:
                 self._process.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 self._process.kill()
-                self._process.wait(timeout=1)
+                try:
+                    self._process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    # An engine that fail-stopped can spend longer than a second releasing device memory.  The reap is
+                    # a teardown detail: it is reported on the client and must not replace the error the caller is
+                    # already reporting.
+                    self._reaped = False
             finally:
                 self._process.stdin.close()
                 self._process.stdout.close()

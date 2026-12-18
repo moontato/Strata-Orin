@@ -616,6 +616,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(orin_shared_mtp_batch_test tests/program/orin_shared_mtp_batch_test.cpp)
   target_include_directories(orin_shared_mtp_batch_test PRIVATE include)
   add_test(NAME orin_shared_mtp_batch_test COMMAND orin_shared_mtp_batch_test)
+  # The four-slot probe charges each phase over the reads that bracket it; a window that re-measures a phase already
+  # charged spends the conserved backend allowance twice (the board's "exceeded at private"; header-only, no GPU).
+  add_executable(orin_shared_mtp_private_window_test tests/program/orin_shared_mtp_private_window_test.cpp)
+  target_include_directories(orin_shared_mtp_private_window_test PRIVATE include)
+  add_test(NAME orin_shared_mtp_private_window_test COMMAND orin_shared_mtp_private_window_test)
   # #5822: the batch indexer append names the predicate that failed, with its values (header-only, no GPU)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)
