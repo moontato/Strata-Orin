@@ -99,6 +99,12 @@ private:
     uint64_t multi_owner_verifier_rows_ = 0;
     uint64_t max_verifier_rows_ = 0;
     uint64_t mtp_chain_calls_ = 0;
+    std::array<bool, Pool::slot_count> last_multi_owner_slots_{};
+    std::array<uint64_t, Pool::slot_count> multi_owner_mtp_by_slot_{};
+    uint64_t multi_owner_draft_attempts_ = 0;
+    uint64_t multi_owner_drafts_accepted_ = 0;
+    uint64_t multi_owner_drafts_rejected_ = 0;
+    std::array<uint64_t, Pool::slot_count> multi_owner_draft_attempts_by_slot_{};
     int64_t hcn_ = 0;
     int64_t vocab_ = 0;
     uint32_t capacity_ = 0;
@@ -196,6 +202,7 @@ private:
     void note_verifier_rows(const int* row_slots, int row_count) {
         if (!row_slots || row_count <= 0) four::failstop("sampled-MTP verifier witness has no rows");
         std::array<bool, Pool::slot_count> seen{};
+        last_multi_owner_slots_.fill(false);
         uint32_t owners = 0;
         for (int i = 0; i < row_count; ++i) {
             if (row_slots[i] < 0 || (size_t) row_slots[i] >= seen.size())
@@ -207,6 +214,7 @@ private:
         if (owners > 1) {
             ++multi_owner_verifier_calls_;
             multi_owner_verifier_rows_ += (uint64_t) row_count;
+            last_multi_owner_slots_ = seen;
         }
     }
     bool save_residual(unsigned slot, const float* rows, uint32_t row) {
@@ -293,6 +301,7 @@ private:
         owner.draft = candidate;
         owner.has_draft = true;
         ++mtp_chain_calls_;
+        if (last_multi_owner_slots_[slot]) ++multi_owner_mtp_by_slot_[slot];
         return true;
     }
     bool final_prompt_rows(const std::array<bool, Pool::slot_count>& needs_final, bool& ready) {
@@ -639,6 +648,12 @@ public:
         for (size_t i = 0; i < results.size(); ++i) {
             const auto& group = plan.groups[i];
             const auto& result = results[i];
+            if (group.count == 2 && last_multi_owner_slots_[result.slot]) {
+                ++multi_owner_draft_attempts_;
+                ++multi_owner_draft_attempts_by_slot_[result.slot];
+                if (result.accepted_draft) ++multi_owner_drafts_accepted_;
+                else ++multi_owner_drafts_rejected_;
+            }
             auto& owner = owners_[result.slot];
             const uint32_t accepted_last_row = (uint32_t) group.first + result.accepted_rows - 1;
             if (!save_residual(result.slot, verifier_.final_R_all(), accepted_last_row)) return false;
@@ -688,10 +703,24 @@ public:
         if (cudaDeviceSynchronize() != cudaSuccess || !check_memory("sampled-MTP shutdown fence", 0)) return false;
         if (!witness_printed_) {
             std::fprintf(stderr, "strata: sampled-MTP batch witness: verifier_calls=%llu multi_owner_calls=%llu "
-                                 "multi_owner_rows=%llu max_rows=%llu completed_mtp_chains=%llu checkpoint_mode=disabled\n",
+                                 "multi_owner_rows=%llu max_rows=%llu completed_mtp_chains=%llu "
+                                 "multi_owner_mtp_by_slot=%llu,%llu,%llu,%llu "
+                                 "multi_owner_draft_attempts=%llu accepted=%llu rejected=%llu "
+                                 "draft_attempts_by_slot=%llu,%llu,%llu,%llu checkpoint_mode=disabled\n",
                          (unsigned long long) verifier_calls_, (unsigned long long) multi_owner_verifier_calls_,
                          (unsigned long long) multi_owner_verifier_rows_, (unsigned long long) max_verifier_rows_,
-                         (unsigned long long) mtp_chain_calls_);
+                         (unsigned long long) mtp_chain_calls_,
+                         (unsigned long long) multi_owner_mtp_by_slot_[0],
+                         (unsigned long long) multi_owner_mtp_by_slot_[1],
+                         (unsigned long long) multi_owner_mtp_by_slot_[2],
+                         (unsigned long long) multi_owner_mtp_by_slot_[3],
+                         (unsigned long long) multi_owner_draft_attempts_,
+                         (unsigned long long) multi_owner_drafts_accepted_,
+                         (unsigned long long) multi_owner_drafts_rejected_,
+                         (unsigned long long) multi_owner_draft_attempts_by_slot_[0],
+                         (unsigned long long) multi_owner_draft_attempts_by_slot_[1],
+                         (unsigned long long) multi_owner_draft_attempts_by_slot_[2],
+                         (unsigned long long) multi_owner_draft_attempts_by_slot_[3]);
             std::fflush(stderr);
             witness_printed_ = true;
         }
