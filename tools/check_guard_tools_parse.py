@@ -39,6 +39,8 @@ KNOWN = [
     "tools/check_orin_sampled_mtp_refusal_diagnostics_negative.py",
     "tools/check_orin_sampled_mtp_prefill_order.py",
     "tools/check_orin_sampled_mtp_prefill_order_negative.py",
+    "tools/check_orin_sampled_mtp_wave_capacity.py",
+    "tools/check_orin_sampled_mtp_wave_capacity_negative.py",
 ]
 
 

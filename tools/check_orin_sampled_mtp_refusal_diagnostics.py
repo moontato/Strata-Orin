@@ -68,6 +68,7 @@ CRITICAL_BOUNDARIES = (
     "adapter: decode boundary state or admission",
     "adapter: owner is not ready at the decode boundary",
     "adapter: wave plan refused",
+    "adapter: wave rows exceed the batch window",
     "adapter: verifier rows refused",
     "adapter: sampled resolution refused",
     "adapter: wave output rejected",

@@ -1,10 +1,14 @@
 // Parallel sampled-MTP row, Philox, accepted-prefix, and owner-isolation contract (header-only; no GPU).
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <string>
 #include <vector>
 
+#include "strata/core/batch_rows.hpp"
 #include "strata/core/sampled_mtp_batch.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 using namespace strata::core::sampled_mtp;
 
@@ -196,9 +200,171 @@ static void malformed_samples_and_owner_penalties_fail_or_stay_isolated() {
     for (size_t i = 0; i < 12; ++i) CHECK(histories[i] == expected[i]);
 }
 
+// How many rows one wave can ask for, and the window that has to hold them.  The Orin run of candidate 4aeced3a7
+// reached a decode wave over two owners with a draft each, asked the verifier for four rows, and died inside
+// stage_batch with "verify: batch rows out of range (init_slots)" because the window had been built with max_t = 2
+// while the plan was built under 2 * four owners = 8.  Both sides of that disagreement are pinned here.
+static void wave_rows_match_the_batch_window_the_engine_builds() {
+    CHECK(kOwnerWaveRows == 2);
+    CHECK(wave_row_capacity(1) == 2);
+    CHECK(wave_row_capacity(2) == 4);
+    CHECK(wave_row_capacity(3) == 6);
+    CHECK(wave_row_capacity(4) == 8);
+    // 8 rows is the narrow window: the width every 0.2.7 kernel is compiled for, and the width the shipped
+    // --batch-mtp lane gives its verifier.  A wider window is not needed and is not taken.
+    CHECK(wave_row_capacity(4) == (size_t) strata::kernels::kVerifyNarrowT);
+    CHECK(wave_row_capacity(4) <= (size_t) strata::kernels::kWindowMaxT);
+}
+
+// One, two, three and four active owners, each with a draft pending: the wave is the owners' own row count, never
+// more, and the cap is the same window for every count.
+static void one_to_four_owners_each_take_their_own_rows() {
+    OwnerInput owners[4] = {
+        {0, 21, 100, 10, 11, 3, 0x0f0, true},
+        {1, 22, 200, 20, 21, 3, 0x1f0, true},
+        {2, 23, 300, 30, 31, 3, 0x2f0, true},
+        {3, 24, 400, 40, 41, 3, 0x3f0, true},
+    };
+    for (size_t count = 1; count <= 4; ++count) {
+        Plan plan;
+        Error error{};
+        CHECK(make_plan(owners, count, 1000, wave_row_capacity(4), nullptr, 0, plan, error));
+        CHECK(error == Error::none && plan.groups.size() == count && plan.rows.size() == 2 * count);
+        for (size_t g = 0; g < plan.groups.size(); ++g) {
+            const auto& group = plan.groups[g];
+            CHECK(group.count == kOwnerWaveRows && group.first == 2 * g);
+            CHECK(plan.rows[group.first].slot == group.slot && plan.rows[group.first + 1].slot == group.slot);
+            CHECK(plan.rows[group.first].local == 0 && plan.rows[group.first + 1].local == 1);
+            CHECK(plan.rows[group.first + 1].position == plan.rows[group.first].position + 1);
+            CHECK(plan.rows[group.first].philox_counter == (uint64_t) group.position &&
+                  plan.rows[group.first + 1].philox_counter == (uint64_t) group.position + 1);
+        }
+        // ... and with no draft pending, the same owners take one row each.
+        OwnerInput plain[4];
+        for (size_t i = 0; i < 4; ++i) { plain[i] = owners[i]; plain[i].has_draft = false; plain[i].draft = -1; }
+        Plan greedy;
+        CHECK(make_plan(plain, count, 1000, wave_row_capacity(4), nullptr, 0, greedy, error));
+        CHECK(greedy.rows.size() == count && greedy.groups.size() == count);
+        for (const auto& group : greedy.groups) CHECK(group.count == 1);
+    }
+}
+
+// The maximum speculative wave, and the window rule the batch verifier applies to it: four owners, two rows each,
+// every owner's rows contiguous at consecutive positions.  Under the capacity candidate 4aeced3a7 built (2 rows) the
+// same layout is refused; under the capacity it builds now (8) it is the layout the kernels are built for.
+static void maximum_speculative_wave_against_the_window_rule() {
+    const OwnerInput owners[4] = {
+        {0, 21, 100, 10, 11, 3, 0x0f0, true},
+        {1, 22, 200, 20, 21, 3, 0x1f0, true},
+        {2, 23, 300, 30, 31, 3, 0x2f0, true},
+        {3, 24, 400, 40, 41, 3, 0x3f0, true},
+    };
+    Plan plan;
+    Error error{};
+    CHECK(make_plan(owners, 4, 1000, wave_row_capacity(4), nullptr, 0, plan, error));
+    CHECK(plan.rows.size() == 8);
+    int rows[8];
+    int64_t pos[8];
+    for (size_t t = 0; t < plan.rows.size(); ++t) { rows[t] = (int) plan.rows[t].slot; pos[t] = plan.rows[t].position; }
+    const int slots = 4;
+    // What the failing candidate built: a two-row window.  The refusal is the board's, reproduced on a host.
+    const char* too_narrow = strata::core::batch_rows_error(rows, 8, pos, slots, std::min(2, strata::kernels::kWindowMaxT), 0,
+                                             false, strata::kernels::kVerifyNarrowT);
+    CHECK(too_narrow != nullptr && std::string(too_narrow) == "verify: batch rows out of range (init_slots)");
+    // What this candidate builds: a window for the whole wave.  No hand-off stage here (layers [0, 40)), so only the
+    // window capacity binds.
+    CHECK(strata::core::batch_rows_error(rows, 8, pos, slots, std::min(8, strata::kernels::kWindowMaxT), 0, false,
+                          strata::kernels::kVerifyNarrowT) == nullptr);
+    // A plan that would ask for more rows than the window holds is refused as a plan, before any row is asked for.
+    CHECK(!make_plan(owners, 4, 1000, wave_row_capacity(4) - 1, nullptr, 0, plan, error) && error == Error::row_limit);
+    CHECK(plan.rows.empty() && plan.groups.empty());
+    // A slot's rows must stay contiguous: the same eight rows interleaved between owners is not a batch layout.
+    const int shuffled[8] = {0, 1, 0, 1, 2, 3, 2, 3};
+    CHECK(strata::core::batch_rows_error(shuffled, 8, pos, slots, 8, 0, false, strata::kernels::kVerifyNarrowT) != nullptr);
+}
+
+// Owners finish at different times in the same wave: the one that reaches its output limit takes one row and ends,
+// the others keep speculating, and each owner's cells advance by the rows it accepted.
+static void uneven_owner_completion_in_one_wave() {
+    const OwnerInput owners[3] = {
+        {0, 31, 100, 10, 11, 3, 0xaa, true},   // two outputs left after this wave: speculates
+        {1, 32, 200, 20, 21, 1, 0xbb, true},   // its last output: no draft row
+        {2, 33, 300, 30, 31, 2, 0xcc, true},   // exactly room for current + draft
+    };
+    Plan plan;
+    Error error{};
+    CHECK(make_plan(owners, 3, 1000, wave_row_capacity(4), nullptr, 0, plan, error));
+    CHECK(plan.groups[0].count == 2 && plan.groups[1].count == 1 && plan.groups[2].count == 2);
+    CHECK(plan.rows.size() == 5);
+    int rows[5], slots = 4;
+    int64_t pos[5];
+    for (size_t t = 0; t < 5; ++t) { rows[t] = (int) plan.rows[t].slot; pos[t] = plan.rows[t].position; }
+    CHECK(strata::core::batch_rows_error(rows, 5, pos, slots, std::min(8, strata::kernels::kWindowMaxT), 0, false,
+                          strata::kernels::kVerifyNarrowT) == nullptr);
+    // Owner 0 accepts its draft (its row-0 sample equals the draft it proposed), owner 1 finishes on its single row,
+    // owner 2 rejects: its row-0 sample is 35, not the 31 it proposed, so 35 becomes its next pending input.
+    const int32_t target[] = {11, 12, 21, 35, 32};
+    std::vector<Result> result;
+    CHECK(resolve(plan, target, 5, 1000, nullptr, 0, result, error));
+    CHECK(result.size() == 3);
+    CHECK(result[0].slot == 0 && result[0].accepted_rows == 2 && result[0].emitted_count == 2 &&
+          result[0].committed_cells == 102 && !result[0].done && result[0].next == 12);
+    CHECK(result[1].slot == 1 && result[1].accepted_rows == 1 && result[1].emitted_count == 1 &&
+          result[1].committed_cells == 201 && result[1].done && result[1].next == 21);
+    CHECK(result[2].slot == 2 && !result[2].accepted_draft && result[2].accepted_rows == 1 &&
+          result[2].committed_cells == 301 && !result[2].done && result[2].next == 35);
+    // An owner with no output left does not join the wave at all.
+    const OwnerInput finished[1] = {{3, 34, 400, 40, 41, 0, 0xdd, true}};
+    Plan none;
+    CHECK(!make_plan(finished, 1, 1000, wave_row_capacity(4), nullptr, 0, none, error) && error == Error::invalid_owner);
+}
+
+// The eight-row wave with drafts accepted and rejected in the same step: the window holds the rows it ran, each
+// owner's counters and positions stay its own, and the cells each owner commits are the rows it accepted.
+static void full_wave_with_mixed_accepted_and_rejected_drafts() {
+    const OwnerInput owners[4] = {
+        {0, 41, 100, 10, 11, 4, 0x11, true},
+        {1, 42, 200, 20, 21, 4, 0x22, true},
+        {2, 43, 300, 30, 31, 4, 0x33, true},
+        {3, 44, 400, 40, 41, 4, 0x44, true},
+    };
+    Plan plan;
+    Error error{};
+    CHECK(make_plan(owners, 4, 1000, wave_row_capacity(4), nullptr, 0, plan, error));
+    CHECK(plan.rows.size() == 8 && plan.groups.size() == 4);
+    const int32_t target[] = {11, 12, 99, 98, 31, 32, 97, 96};   // 0 and 2 match their draft, 1 and 3 do not
+    std::vector<Result> result;
+    CHECK(resolve(plan, target, 8, 1000, nullptr, 0, result, error));
+    CHECK(result.size() == 4);
+    CHECK(result[0].accepted_draft && result[0].accepted_rows == 2 && result[0].committed_cells == 102 &&
+          result[0].emitted[0] == 10 && result[0].emitted[1] == 11 && result[0].next == 12);
+    CHECK(!result[1].accepted_draft && result[1].accepted_rows == 1 && result[1].committed_cells == 201 &&
+          result[1].emitted[0] == 20 && result[1].emitted[1] == -1 && result[1].next == 99);
+    CHECK(result[2].accepted_draft && result[2].accepted_rows == 2 && result[2].committed_cells == 302 &&
+          result[2].next == 32);
+    CHECK(!result[3].accepted_draft && result[3].accepted_rows == 1 && result[3].committed_cells == 401 &&
+          result[3].next == 97);
+    for (size_t g = 0; g < plan.groups.size(); ++g) {
+        CHECK(result[g].generation == owners[g].generation && result[g].slot == owners[g].slot);
+        CHECK(plan.groups[g].coupled_counter == (uint64_t) plan.groups[g].position);   // the draft shares its owner's draw
+    }
+    // The next wave for the rejecting owners carries the replacement as its current token, still at its own position.
+    const OwnerInput next_wave[2] = {{1, 42, 201, result[1].next, 100, 3, 0x22, true},
+                                     {3, 44, 401, result[3].next, 101, 3, 0x44, true}};
+    Plan again;
+    CHECK(make_plan(next_wave, 2, 1000, wave_row_capacity(4), nullptr, 0, again, error));
+    CHECK(again.rows.size() == 4 && again.rows[0].position == 201 && again.rows[2].position == 401 &&
+          again.rows[0].token == 99 && again.rows[2].token == 97);
+}
+
 int main() {
     planner_preserves_owner_rows_positions_and_seed();
     owner_validation_and_row_budget_are_atomic();
+    wave_rows_match_the_batch_window_the_engine_builds();
+    one_to_four_owners_each_take_their_own_rows();
+    maximum_speculative_wave_against_the_window_rule();
+    uneven_owner_completion_in_one_wave();
+    full_wave_with_mixed_accepted_and_rejected_drafts();
     sampled_match_accepts_and_mismatch_uses_target_sample();
     rejection_replacement_is_pending_until_the_next_wave_consumes_it();
     owner_order_permutation_keeps_slot_local_results();
@@ -206,6 +372,7 @@ int main() {
     malformed_plans_are_rejected_without_partial_results();
     malformed_samples_and_owner_penalties_fail_or_stay_isolated();
     if (failed) { std::fprintf(stderr, "sampled_mtp_batch_test: %d failed\n", failed); return 1; }
-    std::puts("sampled_mtp_batch_test: ok");
+    std::puts("sampled_mtp_batch_test: ok (rows, Philox, accepted prefixes, owner isolation, and the wave row cap "
+              "against the batch window the verifier holds)");
     return 0;
 }

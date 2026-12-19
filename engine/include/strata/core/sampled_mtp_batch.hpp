@@ -49,6 +49,19 @@ struct Plan {
     std::vector<Group> groups;
 };
 
+/// The rows one owner can put into one wave: its current token, plus its draft when one is pending and it still has
+/// two outputs to produce.  `Group::count` is 1 or 2 for exactly this reason.
+///
+/// ONE number, three users: the row cap a plan is built under (`make_plan`'s `max_rows`), the batch window the engine
+/// builds for it (`Verifier::init`'s `max_t`, capped in use by `kVerifyMaxT`), and the pricing of that window.  A wave
+/// of `kOwnerWaveRows * owners` rows and a window smaller than that is not a smaller batch - it is a plan the verifier
+/// cannot run, which is what stopped the Orin run of candidate 4aeced3a7 (`verify: batch rows out of range
+/// (init_slots)` after a wave of four rows over two owners).
+inline constexpr uint32_t kOwnerWaveRows = 2;
+
+/// The rows one wave can submit for `owners` owners, and therefore the rows the batch window must hold.
+inline constexpr size_t wave_row_capacity(size_t owners) { return (size_t) kOwnerWaveRows * owners; }
+
 enum class Error {
     none,
     owner_count,

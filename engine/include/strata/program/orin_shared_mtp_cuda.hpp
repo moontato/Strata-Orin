@@ -49,6 +49,15 @@ using WaveOutput = wire::WaveOutput;
 // only one published map transaction at a time.
 class Adapter {
 public:
+    // One wave's rows: every active owner's current token plus its draft.  The plan is built under this cap, the
+    // verifier window the engine builds must hold it, and the window's pricing uses it - all three read this number,
+    // because a plan the window cannot run is a fail-stop, not a smaller batch.  Candidate 4aeced3a7's Orin run died
+    // exactly there: an eight-row cap, a two-row window, and a four-row wave refused inside stage_batch.
+    static constexpr int kWaveRows = (int) sampled::kOwnerWaveRows * (int) Pool::slot_count;
+    static_assert(kWaveRows == 8, "a sampled-MTP wave holds two rows for each of the four shared owners");
+    static_assert(kWaveRows <= (int) strata::kernels::kVerifyNarrowT,
+                  "a sampled-MTP wave's rows must fit the narrow batch window the engine's kernels are built for");
+
     using Reset = std::function<bool(unsigned, SessionState&)>;
     using Memory = std::function<bool(const char*, uint64_t)>;
     using RunRows = std::function<bool(const int*, int, const int32_t*, const int64_t*, int32_t*, std::string&)>;
@@ -221,6 +230,23 @@ private:
                " cells_in_last_page=" + std::to_string(in_last_page) +
                " written_cells=" + std::to_string(owner.history.size()) +
                " pool_free_pages=" + std::to_string(pool_.free_pages());
+    }
+    // The rows the verifier's batch window can actually hold: the window the engine built, capped by what this build's
+    // kernels are compiled for.  The adapter compares a wave against this before it asks for the rows.
+    int window_row_capacity() const {
+        return std::min(verifier_.max_t(), (int) strata::kernels::kVerifyMaxT);
+    }
+    // What a wave asked for, per owner, against the window that has to hold it.
+    std::string rows_detail(const sampled::Plan& plan) const {
+        std::string per_owner;
+        for (const auto& group : plan.groups) {
+            if (!per_owner.empty()) per_owner += ",";
+            per_owner += std::to_string(group.slot) + ":" + std::to_string(group.count);
+        }
+        return "rows=" + std::to_string(plan.rows.size()) + " window_rows=" + std::to_string(window_row_capacity()) +
+               " window_limit=" + std::to_string(kWaveRows) + " owner_rows=" + per_owner +
+               " verifier_max_t=" + std::to_string(verifier_.max_t()) +
+               " kernel_window_max=" + std::to_string((int) strata::kernels::kVerifyMaxT);
     }
     // Phase one of a batch step: prove the whole group's page demand against the pool's free pages.  This reads the
     // ledger and changes nothing, so every owner's cells still mean the cells its rows have written.
@@ -768,8 +794,12 @@ public:
         (void) eos_storage;
         sampled::Plan plan;
         sampled::Error plan_error = sampled::Error::none;
-        if (!sampled::make_plan(inputs.data(), inputs.size(), vocab_, 2 * Pool::slot_count,
+        if (!sampled::make_plan(inputs.data(), inputs.size(), vocab_, (size_t) kWaveRows,
                                 eos, eos_count, plan, plan_error)) return refuse("adapter: wave plan refused");
+        // The window is built once, at start-up; the wave is made here, every step.  If they disagree, say so with the
+        // counts before asking the verifier for rows it cannot hold.
+        if ((int) plan.rows.size() > window_row_capacity())
+            return refuse("adapter: wave rows exceed the batch window", rows_detail(plan));
         slots_.clear(); tokens_.clear(); positions_.clear();
         slots_.reserve(plan.rows.size()); tokens_.reserve(plan.rows.size()); positions_.reserve(plan.rows.size());
         std::array<uint32_t, Pool::slot_count> ends{};
@@ -789,7 +819,8 @@ public:
             if (owners_[slot].run_active) set_sampling(slot);
         targets_.assign(plan.rows.size(), -1);
         if (!run_rows_(slots_.data(), (int) slots_.size(), tokens_.data(), positions_.data(), targets_.data(), err_)) {
-            refuse("adapter: verifier rows refused", ledger_report(grew));
+            refuse("adapter: verifier rows refused",
+                   rows_detail(plan) + " | " + ledger_report(grew));
             restore_ledgers(grew);
             return false;
         }

@@ -75,9 +75,11 @@ mutations = (
         (TX_FAIL, "                return refuse(\"adapter: prompt prefill refused\", ledger_detail(slot, begin));"),
     )),
     ("a refused verifier step leaves the cells it committed claimed", ADAPTER, (
-        ("            refuse(\"adapter: verifier rows refused\", ledger_report(grew));\n"
+        ("            refuse(\"adapter: verifier rows refused\",\n"
+         "                   rows_detail(plan) + \" | \" + ledger_report(grew));\n"
          "            restore_ledgers(grew);",
-         "            refuse(\"adapter: verifier rows refused\", ledger_report(grew));"),
+         "            refuse(\"adapter: verifier rows refused\",\n"
+         "                   rows_detail(plan) + \" | \" + ledger_report(grew));"),
     )),
     ("commit_reserved_maps stops recording the cells it committed", ADAPTER, (
         ("            grew.push_back({slot, old_cells});", "            // nothing records what this step committed"),

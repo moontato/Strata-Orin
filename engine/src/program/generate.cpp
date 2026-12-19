@@ -14168,11 +14168,17 @@ int main(int argc, char** argv) {
         const auto* head = native_head.loaded() ? &native_head : nullptr;
         std::array<uint64_t,4> pf_bytes{}, vf_bytes{}, run_bytes{};
         uint64_t pf_total = 0, vf_total = 0;
+        // The sampled-MTP lane's verifier window has to hold one wave's rows: two per owner (the current token and its
+        // draft) for each of the four shared owners.  `Adapter::kWaveRows` is the same number the wave plan is built
+        // under, so the window, its price and its row cap are one fact rather than three that can drift.  The serial
+        // shared-KV lane keeps the 2-token window it has always had.
+        const int mtp_window_rows = strata::program::orin_shared_mtp_cuda::Adapter::kWaveRows;
         for (unsigned b = 0; b < owners.size(); ++b) {
             pf_bytes[b] = Prefill::bytes_needed_owned(g, *owners[b], o.prefill_chunk, true);
             const bool price_verifier = !o.orin_shared_mtp_batch || b == 0;
+            const int window_rows = o.orin_shared_mtp_batch && b == 0 ? mtp_window_rows : 2;
             if (!pf_bytes[b] || (price_verifier &&
-                (!vf[b].price_serial_init(wt, g, *owners[b], vh, head, 2, vf_bytes[b], err) || !vf_bytes[b]))) {
+                (!vf[b].price_serial_init(wt, g, *owners[b], vh, head, window_rows, vf_bytes[b], err) || !vf_bytes[b]))) {
                 std::fprintf(stderr, "strata: four-slot execution pricing failed: %s\n", err.c_str()); return 1;
             }
             pf_total = sat_add(pf_total, pf_bytes[b]);
@@ -14182,7 +14188,7 @@ int main(int argc, char** argv) {
         uint64_t slot_verifier_bytes = 0;
         if (o.orin_shared_mtp_batch) {
             const int64_t slots = (int64_t) owners.size();
-            const int64_t cb = 2 + 2;
+            const int64_t cb = 2 + (int64_t) mtp_window_rows;   // Verifier::init_slots sizes each slot's commit entry as 2 + max_t
             const uint64_t ts = (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim;
             const uint64_t nq = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
             const uint64_t arena = ((slots * cb * 4ull + 255ull) & ~255ull) + slots * nq * ts * 4ull;
@@ -14407,9 +14413,19 @@ int main(int argc, char** argv) {
                     if (!memory("before batch verifier",sat_add(sat_add(vf_bytes[0],future),backend.remaining)))
                         fatal("before batch verifier");
                     vf[0].set_batch_graph_limit(16); // bound row-layout captures for arbitrary active-owner subsets
-                    if (!vf[0].init(wt,g,*owners[0],vh,head,2,err) || !sync() ||
+                    if (!vf[0].init(wt,g,*owners[0],vh,head,mtp_window_rows,err) || !sync() ||
                         !vf[0].init_slots(std::vector<strata::core::SessionState*>(owners.begin(), owners.end()), err) ||
                         !memory("after batch verifier init",0,&verifier_init_done)) fatal("batch verifier init");
+                    // The window a wave runs in, proved against the wave it is asked to hold, before any owner is served.
+                    // A build whose kernels hold fewer rows than one wave is refused here, not in the middle of a step.
+                    if (vf[0].max_t() != mtp_window_rows ||
+                        std::min(vf[0].max_t(), (int) strata::kernels::kVerifyMaxT) < mtp_window_rows ||
+                        vf[0].n_slots() != (int) Pool::slot_count) {
+                        std::fprintf(stderr, "strata: sampled-MTP batch window cannot hold one wave's rows: "
+                                             "window_max_t=%d kernel_window_max=%d wave_rows=%d owners=%d\n",
+                                     vf[0].max_t(), (int) strata::kernels::kVerifyMaxT, mtp_window_rows, vf[0].n_slots());
+                        fatal("sampled-MTP batch window row capacity");
+                    }
                     charge("batch verifier", 0, prefill_done, verifier_init_done, vf_bytes[0]);
                     if (future < mtp_bind_budget) fatal("sampled-MTP bind budget underflow");
                     future -= mtp_bind_budget;
