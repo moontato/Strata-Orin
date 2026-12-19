@@ -202,6 +202,26 @@ private:
         }
         return out;
     }
+    // A suffix reclaim is a page operation while the ledger moves in cells, so a suffix report gives both sides of it:
+    // the cells and pages the owner holds now, the cells and pages it would keep, how many pages that actually frees,
+    // and how full the last page is.  Candidate aac05ab88 died on the Orin with the four-slot guard's bare
+    // "bad logical checkpoint suffix" because a rejected draft that stayed inside the page it was written in has no
+    // page to release; these are the numbers that say so.
+    std::string suffix_detail(unsigned slot, uint32_t kept_cells) const {
+        const auto& owner = owners_[slot];
+        const uint32_t committed_cells = pool_.cells(owner.handle);
+        const uint32_t committed_pages = pool_.committed_pages(owner.handle);
+        const uint32_t kept_pages = pages(kept_cells);
+        const uint32_t in_last_page = committed_cells % Pool::block_cells ? committed_cells % Pool::block_cells
+                                                                         : Pool::block_cells;
+        return "owner=" + std::to_string(slot) + " generation=" + std::to_string(owner.generation) +
+               " committed_cells=" + std::to_string(committed_cells) + " kept_cells=" + std::to_string(kept_cells) +
+               " committed_pages=" + std::to_string(committed_pages) + " kept_pages=" + std::to_string(kept_pages) +
+               " pages_to_release=" + std::to_string(committed_pages > kept_pages ? committed_pages - kept_pages : 0) +
+               " cells_in_last_page=" + std::to_string(in_last_page) +
+               " written_cells=" + std::to_string(owner.history.size()) +
+               " pool_free_pages=" + std::to_string(pool_.free_pages());
+    }
     // Phase one of a batch step: prove the whole group's page demand against the pool's free pages.  This reads the
     // ledger and changes nothing, so every owner's cells still mean the cells its rows have written.
     bool reserve_pages(const std::array<uint32_t, Pool::slot_count>& ends,
@@ -245,7 +265,7 @@ private:
             if (now == cells) continue;
             if (!cells) continue;   // the pool contracts an owner to a positive cell count; zero is a release
             if (!contract_map(slot, cells))
-                return refuse("adapter: ledger restore refused", ledger_detail(slot, cells));
+                return refuse("adapter: ledger restore refused", suffix_detail(slot, cells));
         }
         return true;
     }
@@ -253,11 +273,22 @@ private:
         auto& owner = owners_[slot];
         const uint32_t old_cells = pool_.cells(owner.handle);
         if (cells == old_cells) return true;
-        if (cells > old_cells) return refuse("adapter: contraction asks for more cells than the ledger holds");
+        if (cells > old_cells)
+            return refuse("adapter: contraction asks for more cells than the ledger holds", suffix_detail(slot, cells));
+        const uint32_t old_pages = pages(old_cells), kept_pages = pages(cells);
+        // Cells are contracted one at a time; a suffix is reclaimed a page at a time.  When the accepted prefix still
+        // ends inside the page the rejected cell was written in, no page is released and the device map is already
+        // right for every page the owner keeps, so there is no suffix to clear.  Asking for one is what made the
+        // four-slot guard poison the ledger and stop the process on the Orin; the guard's own rule (a suffix must
+        // shrink the page count) stays exactly as the serialized path relies on it - this step simply does not call
+        // it without a page to release.
+        if (kept_pages > old_pages)
+            return refuse("adapter: contraction would grow the page map", suffix_detail(slot, cells));
         Pool::Ticket ticket;
-        if (!pool_.checkpoint_restore(owner.handle, cells, ticket)) return refuse("adapter: page contraction refused");
+        if (!pool_.checkpoint_restore(owner.handle, cells, ticket))
+            return refuse("adapter: page contraction refused", suffix_detail(slot, cells));
         four::MapTransaction tx(pool_, ticket);
-        tx.clear_suffix(*views_[slot], pages(old_cells), map_);
+        if (kept_pages < old_pages) tx.clear_suffix(*views_[slot], old_pages, map_);
         tx.finish();
         return true;
     }
@@ -803,7 +834,8 @@ public:
             const uint32_t committed = (uint32_t) (group.position + result.accepted_rows);
             if (!save_residual(result.slot, verifier_.final_R_all(), accepted_last_row))
                 return refuse("adapter: wave residual after the verifier commit", ledger_detail(result.slot, committed));
-            if (!contract_map(result.slot, committed)) return refuse("adapter: page contraction after the wave refused");
+            if (!contract_map(result.slot, committed))
+                return refuse("adapter: page contraction after the wave refused", suffix_detail(result.slot, committed));
             for (uint32_t j = 0; j < result.emitted_count; ++j) owner.history.push_back(result.emitted[j]);
             owner.next = result.next;
             owner.next_ready = true;

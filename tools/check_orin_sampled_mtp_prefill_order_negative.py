@@ -2,10 +2,12 @@
 """check_orin_sampled_mtp_prefill_order_negative.py - each ordering rule is tested by staging its defect.
 
 check_orin_sampled_mtp_prefill_order.py claims that a sampled-MTP step publishes its K/V cells only after the rows that
-earned them ran, that a batch step contracts the cells it committed when it refuses, that a ledger refusal reports the
-counts it compared, and that a map transaction left open or a device failure that does not poison the ledger stays
-fatal.  This file stages each of those defects in a copy of the tree - including the exact one that cost candidate
-931124468d2 its board run - and fails unless the guard refuses it and says which rule it refused.
+earned them ran, that a batch step contracts the cells it committed when it refuses, that a contraction asks
+MapTransaction::clear_suffix for a map suffix only when it actually releases a page, that a ledger or contraction
+refusal reports the counts it compared, and that a map transaction left open or a device failure that does not poison
+the ledger stays fatal.  This file stages each of those defects in a copy of the tree - including the exact ones that
+cost candidate 931124468d2 (the fence before the rows) and candidate aac05ab88 (a suffix reclaim with no page to
+release) their board runs - and fails unless the guard refuses it and says which rule it refused.
 """
 import subprocess
 import sys
@@ -20,6 +22,7 @@ SERVE = "engine/include/strata/program/orin_shared_serve_cuda.hpp"
 ADAPTER = "engine/include/strata/program/orin_shared_mtp_cuda.hpp"
 GENERATE = "engine/src/program/generate.cpp"
 TEST = "engine/tests/program/orin_shared_mtp_prefill_ledger_test.cpp"
+SUFFIX_TEST = "engine/tests/program/orin_shared_mtp_suffix_test.cpp"
 CMAKE = "engine/CMakeLists.txt"
 
 LEDGER_CHECK = (
@@ -80,11 +83,11 @@ mutations = (
         ("            grew.push_back({slot, old_cells});", "            // nothing records what this step committed"),
     )),
     ("restore_ledgers no longer contracts the cells it committed", ADAPTER, (
-        ('            if (!contract_map(slot, cells))\n                return refuse("adapter: ledger restore refused", ledger_detail(slot, cells));',
-         '            if (false)\n                return refuse("adapter: ledger restore refused", ledger_detail(slot, cells));'),
+        ('            if (!contract_map(slot, cells))\n                return refuse("adapter: ledger restore refused", suffix_detail(slot, cells));',
+         '            if (false)\n                return refuse("adapter: ledger restore refused", suffix_detail(slot, cells));'),
     )),
     ("a ledger it cannot take back stops naming the counts it was taking back", ADAPTER, (
-        ('return refuse("adapter: ledger restore refused", ledger_detail(slot, cells));', "return false;"),
+        ('return refuse("adapter: ledger restore refused", suffix_detail(slot, cells));', "return false;"),
     )),
     ("the page proof and the pool disagreeing is no longer named", ADAPTER, (
         ('four::failstop("sampled-MTP aggregate page preflight diverged");', "return false;"),
@@ -141,6 +144,51 @@ mutations = (
         ("  add_test(NAME orin_shared_mtp_prefill_ledger_test COMMAND orin_shared_mtp_prefill_ledger_test)",
          "  # the ledger replay is no longer run"),
     )),
+    ("the adapter asked for a map suffix even when the contraction released no page (the shape that stopped "
+     "candidate aac05ab88)", ADAPTER, (
+        ("        if (kept_pages < old_pages) tx.clear_suffix(*views_[slot], old_pages, map_);",
+         "        tx.clear_suffix(*views_[slot], old_pages, map_);"),
+    )),
+    ("contract_map stopped comparing the page counts on both sides of a contraction", ADAPTER, (
+        ("        const uint32_t old_pages = pages(old_cells), kept_pages = pages(cells);\n",
+         "        const uint32_t kept_pages = old_pages;\n"),
+    )),
+    ("the contraction boundary stopped reporting its counts", ADAPTER, (
+        ('return refuse("adapter: page contraction after the wave refused", suffix_detail(result.slot, committed));',
+         'return refuse("adapter: page contraction after the wave refused");'),
+    )),
+    ("a suffix report lost the numbers that say whether a page is released", ADAPTER, (
+        ('               " pages_to_release=" + std::to_string(committed_pages > kept_pages ? committed_pages - kept_pages : 0) +\n',
+         ""),
+        ('               " cells_in_last_page=" + std::to_string(in_last_page) +\n', ""),
+    )),
+    ("MapTransaction::clear_suffix had its page rule relaxed instead of the adapter asking only when a page frees",
+     FOUR, (
+        ("        if (done_ || kept_pages >= old_pages || staging.size() < old_pages)",
+         "        if (done_ || kept_pages > old_pages || staging.size() < old_pages)"),
+    )),
+    ("the adapter's page count became a floor instead of a ceiling", ADAPTER, (
+        ("        return cells / Pool::block_cells + (cells % Pool::block_cells != 0);",
+         "        return cells / Pool::block_cells;"),
+    )),
+    ("the suffix replay no longer restates the map transaction's rule", SUFFIX_TEST, (
+        ("    return kept_pages >= old_pages || staging_pages < old_pages;",
+         "    return kept_pages > old_pages || staging_pages < old_pages;"),
+    )),
+    ("the suffix replay stopped running the alignment arithmetic", SUFFIX_TEST, (
+        ("        every_alignment();\n", ""),
+    )),
+    ("the suffix replay stopped running the shape the board reached", SUFFIX_TEST, (
+        ("        the_boards_shape();\n", ""),
+    )),
+    ("the suffix replay left the host battery", CMAKE, (
+        ("  add_test(NAME orin_shared_mtp_suffix_test COMMAND orin_shared_mtp_suffix_test)\n", ""),
+    )),
+    ("the suffix replay is dropped from the battery entirely", CMAKE, (
+        ("  add_executable(orin_shared_mtp_suffix_test tests/program/orin_shared_mtp_suffix_test.cpp)\n",
+         "  # the suffix replay is no longer built\n"),
+        ("  add_test(NAME orin_shared_mtp_suffix_test COMMAND orin_shared_mtp_suffix_test)\n", ""),
+    )),
 )
 
 
@@ -160,7 +208,7 @@ def main():
     caught = 0
     with tempfile.TemporaryDirectory(prefix="sampled-mtp-order-negative-") as tmp:
         root = Path(tmp)
-        for rel in {m[1] for m in mutations} | {CMAKE}:
+        for rel in {m[1] for m in mutations} | {CMAKE, SUFFIX_TEST, FOUR}:
             dst = root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
@@ -192,7 +240,8 @@ def main():
             output = result.stdout + result.stderr
             mentioned = any(rule.lower() in output.lower() for rule in
                             ("map", "fence", "grow", "ledger", "reserve_pages", "restore_ledgers", "detail=",
-                             "refuse", "pool", "grew", "replay", "add_test", "transaction"))
+                             "refuse", "pool", "grew", "replay", "add_test", "transaction", "suffix", "page",
+                             "contraction", "must be present"))
             if result.returncode == 0 or not mentioned:
                 print(f"  FAIL: {name} was accepted")
                 print("         guard said: " + (output.strip().splitlines() or ["(nothing)"])[0])

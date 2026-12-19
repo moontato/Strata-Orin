@@ -631,6 +631,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(orin_shared_mtp_prefill_ledger_test tests/program/orin_shared_mtp_prefill_ledger_test.cpp)
   target_include_directories(orin_shared_mtp_prefill_ledger_test PRIVATE include)
   add_test(NAME orin_shared_mtp_prefill_ledger_test COMMAND orin_shared_mtp_prefill_ledger_test)
+  # Speculative suffix reclamation on the real pool: a rejected draft is a cell contraction, and a suffix is a page
+  # reclaim, so the adapter asks MapTransaction::clear_suffix only when a page is released (no CUDA, no GPU).
+  add_executable(orin_shared_mtp_suffix_test tests/program/orin_shared_mtp_suffix_test.cpp)
+  target_include_directories(orin_shared_mtp_suffix_test PRIVATE include)
+  add_test(NAME orin_shared_mtp_suffix_test COMMAND orin_shared_mtp_suffix_test)
   # #5822: the batch indexer append names the predicate that failed, with its values (header-only, no GPU)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)

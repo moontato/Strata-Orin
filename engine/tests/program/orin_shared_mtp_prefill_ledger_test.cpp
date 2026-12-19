@@ -252,8 +252,18 @@ void fixed_order() {
     Pool::Ticket shrink;
     if (!edge_pool.checkpoint_restore(exact.handle, 40, shrink)) throw std::runtime_error("contraction refused");
     { Transaction back(edge_pool, shrink); back.finish(); }
-    check(exact.ledger() == 40 && exact.pages() == 10, "a rejected cell inside the last page releases that page");
+    check(exact.ledger() == 40 && exact.pages() == 10, "a rejected cell that was the only cell in its page releases that page");
     check(exact.ledger() == exact.written - 1, "the ledger ends on the cells that were written");
+
+    // The alignment candidate aac05ab88 met on the Orin: the discarded tail was not the only cell in its page, so the
+    // contraction releases no page and there is no map suffix to clear (orin_shared_mtp_suffix_test.cpp).
+    chunk_write_then_commit(exact, 43, seen);
+    check(exact.ledger() == 43 && exact.pages() == 11, "three cells in the last page still owns the same eleven pages");
+    Pool::Ticket mid;
+    if (!edge_pool.checkpoint_restore(exact.handle, 42, mid)) throw std::runtime_error("mid-page contraction refused");
+    { Transaction mid_back(edge_pool, mid); mid_back.finish(); }
+    check(exact.ledger() == 42 && exact.pages() == 11, "a rejected cell inside the last page releases no page at all");
+    check(exact.pages() == pages_of(exact.written - 1), "and the ledger still equals the cells that were written");
 }
 
 void ledger_constants() {
