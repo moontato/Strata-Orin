@@ -19,6 +19,7 @@ import sys, time
 owners = {}
 generations = [0, 0, 0, 0]
 active = {}
+prefilled = False
 def emit(line):
     print(line, flush=True)
 emit('S_READY 2 4 524288 262144')
@@ -30,7 +31,7 @@ for line in sys.stdin:
         emit(f'S_NEW {slot} {generations[slot]}')
     elif fields[0] == 'S_BATCH':
         count = int(fields[1]); clauses = fields[2:]
-        active.clear(); accepted = []
+        active.clear(); accepted = []; prefilled = False
         for clause in clauses:
             f = clause.split(':', 13)
             slot, gen, maximum = int(f[0]), int(f[1]), int(f[2])
@@ -41,6 +42,12 @@ for line in sys.stdin:
         emit('S_POLL_BATCH')
     elif fields[0] == 'S_NEXT_BATCH':
         time.sleep(0.01)
+        if not prefilled:
+            # The engine fills every accepted prompt as its own unit, reports it, and polls before the first wave.
+            prefilled = True
+            emit('S_PREFILLED_BATCH')
+            emit('S_POLL_BATCH')
+            continue
         for slot in list(sorted(active)):
             gen, maximum, prompt, produced = active[slot]
             produced += 1
@@ -98,6 +105,7 @@ class _StubProcess:
         read_fd, write_fd = os.pipe()
         self.stdin, self.stdout = _StubPipe(write_fd), _StubPipe(read_fd)
         self.kills = 0
+        self.waits = []
         self.returncode = None
 
     def kill(self):
@@ -107,6 +115,7 @@ class _StubProcess:
         return None
 
     def wait(self, timeout=None):
+        self.waits.append(timeout)
         raise subprocess.TimeoutExpired('stub engine', timeout)
 
 
@@ -221,6 +230,56 @@ class SampledMtpWireTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_prefill_completion_frame_is_part_of_the_batch_protocol(self):
+        # The batch pump reports S_PREFILLED_BATCH once every accepted prompt is in the ledger, before the poll that
+        # follows it.  A driver that treated it as an unknown frame closed the wire and fail-stopped the engine at
+        # the first transaction, with no verifier row ever run.
+        client = _client()
+        lease = client.new(3)
+        cursors = client.run_batch([{'lease': lease, 'prompt': [1, 2, 3], 'max_new': 2,
+                                     'sampling': {'seed': 7, 'temperature': 0.8}}], 3)
+        cursor = cursors[lease]
+        event, tokens = cursor.event(3), []
+        while event.kind != 'done':
+            if event.kind == 'token':
+                tokens.append(event.token)
+            event = cursor.respond('next', 3)
+        self.assertEqual(tokens, [20 + lease._slot] * 2)
+        self.assertEqual(client.prefill_completions, 1)
+        client.drop(lease, 3)
+        client.quit(3)
+
+    def test_a_frame_outside_the_batch_protocol_still_fails_closed(self):
+        # Only S_PREFILLED_BATCH is the frame the driver may not know: any other unknown frame still stops the lane and
+        # reaches the owner as a failure rather than a timeout.
+        engine = _FAKE_ENGINE.replace("emit('S_PREFILLED_BATCH')", "emit('S_WAT')")
+        process = subprocess.Popen([sys.executable, '-u', '-c', engine], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        client = Client(process, vocab_size=128)
+        client.ready(3)
+        lease = client.new(3)
+        cursors = client.run_batch([{'lease': lease, 'prompt': [1], 'max_new': 2,
+                                     'sampling': {'seed': 7, 'temperature': 0.8}}], 3)
+        raised = False
+        try:
+            for _ in range(10):
+                if cursors[lease].event(3).kind == 'done':
+                    break
+        except RuntimeError:
+            raised = True
+        self.assertTrue(raised, 'an unknown frame must reach the owner as a failure')
+        self.assertEqual(client.prefill_completions, 0)
+        client.close()
+
+    def test_close_records_the_reap_bound_it_used(self):
+        process = _StubProcess()
+        client = Client(process, vocab_size=128)
+        client.close()
+        self.assertFalse(client._reaped)
+        # close() asked for two one-second bounds and reported the miss instead of raising.
+        self.assertEqual(process.waits, [1, 1])
+        self.assertGreaterEqual(client.reap_seconds, 0.0)
 
 
 if __name__ == '__main__':

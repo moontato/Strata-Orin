@@ -193,11 +193,22 @@ inline bool write_line(std::ostream& output, const std::string& line) {
 // that owner's in-flight MTP work before releasing its lease. shutdown_fence() drains all remaining work before quit/EOF
 // can return to teardown. The backend retains the shared pool's global transaction serialization and fail-stop rules;
 // this pump does not make GPU calls concurrent.
+// A refused transaction names the boundary that stopped the lane.  Every Status::fatal below carries one, so a run
+// reports which invariant refused instead of one generic line; the caller prints it beside the backend's own words.
+struct Refusal {
+    const char* boundary = nullptr;
+};
+
 template<class Backend>
 Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_t capacity, int64_t vocab,
-           size_t line_limit) {
-    if (!capacity || capacity > 262144 || vocab <= 0 || line_limit == 0) return Status::fatal;
-    if (!write_line(output, "S_READY 2 4 524288 262144")) return Status::fatal;
+           size_t line_limit, Refusal* refusal = nullptr) {
+    auto refuse = [&](const char* boundary) {
+        if (refusal) refusal->boundary = boundary;
+        return Status::fatal;
+    };
+    if (!capacity || capacity > 262144 || vocab <= 0 || line_limit == 0)
+        return refuse("pump: handshake capacity, vocabulary or line bound");
+    if (!write_line(output, "S_READY 2 4 524288 262144")) return refuse("pump: ready frame write");
     std::string line;
     bool active = false, prefilling = false;
     std::array<bool, 4> live{};
@@ -206,17 +217,17 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
     for (;;) {
         if (!strata::program::orin_four_slot::read_line(input, line, line_limit)) {
             const bool partial_frame = !line.empty();
-            if (!backend.shutdown_fence()) return Status::fatal;
-            return partial_frame ? Status::fatal : Status::idle_eof;
+            if (!backend.shutdown_fence()) return refuse("pump: shutdown fence after the wire ended");
+            return partial_frame ? refuse("pump: unterminated control frame") : Status::idle_eof;
         }
         if (line.empty()) {
-            if (active) return Status::fatal;
-            if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+            if (active) return refuse("pump: empty control line during a batch");
+            if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: empty frame rejection write");
             continue;
         }
         if (!active) {
             if (line == "S_QUIT") {
-                if (!backend.shutdown_fence() || !write_line(output, "S_BYE")) return Status::fatal;
+                if (!backend.shutdown_fence() || !write_line(output, "S_BYE")) return refuse("pump: quit fence or bye frame");
                 return Status::quit;
             }
             const auto space = line.find(' ');
@@ -224,14 +235,14 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
             if (op == "S_BATCH") {
                 std::vector<Request> requests;
                 if (!parse_batch(line, requests)) {
-                    if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+                    if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: invalid batch rejection write");
                     continue;
                 }
                 bool capacity_ok = true;
                 for (const auto& r : requests)
                     capacity_ok = capacity_ok && r.prompt_tokens <= capacity && r.max_new <= capacity - r.prompt_tokens;
                 if (!capacity_ok) {
-                    if (!write_line(output, "S_ERR capacity")) return Status::fatal;
+                    if (!write_line(output, "S_ERR capacity")) return refuse("pump: capacity rejection write");
                     continue;
                 }
                 std::array<uint32_t, 4> reused_by_slot{};
@@ -239,7 +250,7 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
                 if (!backend.preflight_batch(requests, capacity, vocab, error, reused_by_slot)) {
                     if (!strata::program::orin_shared_serve::valid_error(error) ||
                         !write_line(output, std::string("S_ERR ") + strata::program::orin_shared_serve::error_name(error)))
-                        return Status::fatal;
+                        return refuse("pump: batch preflight error name or write");
                     continue;
                 }
                 active = true;
@@ -252,7 +263,8 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
                 produced.fill(0);
                 std::string accepted = "S_ACCEPT_BATCH " + std::to_string(requests.size());
                 for (const auto& r : requests) {
-                    if (reused_by_slot[r.slot] > r.prompt_tokens) return Status::fatal;
+                    if (reused_by_slot[r.slot] > r.prompt_tokens)
+                        return refuse("pump: accepted reused cells exceed the accepted prompt");
                     live[r.slot] = true;
                     generations[r.slot] = r.generation;
                     prompt_counts[r.slot] = r.prompt_tokens;
@@ -261,33 +273,34 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
                     accepted += " " + std::to_string(r.slot) + ":" + std::to_string(r.generation) + ":" +
                                 std::to_string(r.prompt_tokens) + ":" + std::to_string(reused[r.slot]);
                 }
-                if (!write_line(output, accepted) || !write_line(output, "S_POLL_BATCH")) return Status::fatal;
+                if (!write_line(output, accepted) || !write_line(output, "S_POLL_BATCH"))
+                    return refuse("pump: batch acceptance frame write");
                 continue;
             }
             strata::program::orin_shared_serve::Request request;
             if (!strata::program::orin_shared_serve::parse_request(line, request)) {
-                if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+                if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: invalid request rejection write");
                 continue;
             }
             if (request.kind == strata::program::orin_shared_serve::Request::Kind::create) {
                 uint64_t generation = 0;
                 if (!backend.create(request.slot, generation) || generation == 0 ||
                     !write_line(output, "S_NEW " + std::to_string(request.slot) + " " + std::to_string(generation)))
-                    return Status::fatal;
+                    return refuse("pump: owner create refusal or new frame write");
                 continue;
             }
             if (request.kind == strata::program::orin_shared_serve::Request::Kind::drop) {
                 if (!backend.drop(request.slot, request.generation) ||
                     !write_line(output, "S_DROP " + std::to_string(request.slot) + " " + std::to_string(request.generation)))
-                    return Status::fatal;
+                    return refuse("pump: owner drop refusal or drop frame write");
                 continue;
             }
-            if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+            if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: unsupported request rejection write");
             continue;
         }
 
         if (line == "S_QUIT") {
-            if (!backend.shutdown_fence() || !write_line(output, "S_BYE")) return Status::fatal;
+            if (!backend.shutdown_fence() || !write_line(output, "S_BYE")) return refuse("pump: quit fence or bye frame during a batch");
             return Status::quit;
         }
         if (line.rfind("S_CANCEL ", 0) == 0) {
@@ -301,48 +314,58 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
                 !strata::program::orin_four_slot::number(generation_text, generation) || !live[slot] ||
                 generations[slot] != generation || !backend.cancel_generation(slot, generation) ||
                 !write_line(output, "S_CANCELLED " + std::to_string(slot) + " " + std::to_string(generation)))
-                return Status::fatal;
+                return refuse("pump: cancellation frame, owner lease, or generation fence");
             live[slot] = false;
         } else if (line != "S_NEXT_BATCH") {
-            return Status::fatal;
+            return refuse("pump: control frame outside the batch protocol");
         } else if (prefilling) {
             bool ready = false;
-            if (!backend.prefill_batch_unit(ready)) return Status::fatal;
+            if (!backend.prefill_batch_unit(ready)) return refuse("pump: prefill unit refusal");
             if (ready) {
                 prefilling = false;
-                if (!write_line(output, "S_PREFILLED_BATCH")) return Status::fatal;
+                if (!write_line(output, "S_PREFILLED_BATCH")) return refuse("pump: prefill completion frame write");
             }
         } else {
             std::vector<WaveOutput> wave;
-            if (!backend.decode_batch_wave(wave)) return Status::fatal;
+            if (!backend.decode_batch_wave(wave)) return refuse("pump: decode wave refusal");
             std::array<const WaveOutput*, 4> by_slot{};
             for (const auto& item : wave) {
                 const uint32_t slot = item.slot;
-                if (slot >= live.size() || !live[slot] || by_slot[slot] != nullptr || generations[slot] != item.generation ||
-                    item.prompt_tokens != prompt_counts[slot] || item.reused != reused[slot] || item.tokens.empty() ||
-                    item.tokens.size() > 2 || produced[slot] > limits[slot] ||
-                    item.tokens.size() > limits[slot] - produced[slot] ||
-                    item.produced != produced[slot] + item.tokens.size() ||
-                    (!item.done && item.produced == limits[slot]) ||
-                    item.occupied != prompt_counts[slot] + item.produced || item.occupied > capacity) return Status::fatal;
-                for (int32_t token : item.tokens) if (token < 0 || token >= vocab) return Status::fatal;
+                if (slot >= live.size()) return refuse("pump: wave names a slot outside the owner set");
+                if (!live[slot]) return refuse("pump: wave names an owner that is not live");
+                if (by_slot[slot] != nullptr) return refuse("pump: wave names one owner twice");
+                if (generations[slot] != item.generation) return refuse("pump: wave generation differs from the accepted lease");
+                if (item.prompt_tokens != prompt_counts[slot]) return refuse("pump: wave prompt length differs from the accepted prompt");
+                if (item.reused != reused[slot]) return refuse("pump: wave reused cells differ from the accepted reuse");
+                if (item.tokens.empty()) return refuse("pump: wave emits no token for an active owner");
+                if (item.tokens.size() > 2) return refuse("pump: wave emits more than two tokens for one owner");
+                if (produced[slot] > limits[slot]) return refuse("pump: owner already exceeds its output limit");
+                if (item.tokens.size() > limits[slot] - produced[slot]) return refuse("pump: wave exceeds the owner's output limit");
+                if (item.produced != produced[slot] + item.tokens.size()) return refuse("pump: wave produced count is inconsistent");
+                if (!item.done && item.produced == limits[slot]) return refuse("pump: owner reached its limit without done");
+                if (item.occupied != prompt_counts[slot] + item.produced) return refuse("pump: wave occupancy is inconsistent");
+                if (item.occupied > capacity) return refuse("pump: wave occupancy exceeds the owner capacity");
+                for (int32_t token : item.tokens)
+                    if (token < 0 || token >= vocab) return refuse("pump: wave token outside the vocabulary");
                 by_slot[slot] = &item;
             }
             for (size_t slot = 0; slot < live.size(); ++slot) {
-                if (live[slot] && by_slot[slot] == nullptr) return Status::fatal;
+                if (live[slot] && by_slot[slot] == nullptr) return refuse("pump: active owner missing from its wave");
                 if (by_slot[slot] != nullptr && by_slot[slot]->done &&
-                    !backend.finish_run((uint32_t) slot, generations[slot], by_slot[slot]->occupied)) return Status::fatal;
+                    !backend.finish_run((uint32_t) slot, generations[slot], by_slot[slot]->occupied))
+                    return refuse("pump: owner completion refusal");
             }
             for (const auto& item : wave) {
                 const uint32_t slot = item.slot;
                 for (int32_t token : item.tokens)
                     if (!write_line(output, "S_T " + std::to_string(slot) + " " + std::to_string(item.generation) + " " +
-                                        std::to_string(token))) return Status::fatal;
+                                        std::to_string(token))) return refuse("pump: token frame write");
                 produced[slot] = item.produced;
                 if (item.done) {
                     if (!write_line(output, "S_DONE " + std::to_string(slot) + " " + std::to_string(item.generation) + " " +
                                             std::to_string(item.prompt_tokens) + " " + std::to_string(item.reused) + " " +
-                                            std::to_string(item.produced) + " " + std::to_string(item.occupied))) return Status::fatal;
+                                            std::to_string(item.produced) + " " + std::to_string(item.occupied)))
+                        return refuse("pump: done frame write");
                     live[slot] = false;
                 }
             }
@@ -350,11 +373,11 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
         bool any_live = false;
         for (bool is_live : live) any_live = any_live || is_live;
         if (!any_live) {
-            if (!backend.finish_batch()) return Status::fatal;
+            if (!backend.finish_batch()) return refuse("pump: batch completion refusal");
             active = false;
             prefilling = false;
         } else if (!write_line(output, "S_POLL_BATCH")) {
-            return Status::fatal;
+            return refuse("pump: batch poll frame write");
         }
     }
 }

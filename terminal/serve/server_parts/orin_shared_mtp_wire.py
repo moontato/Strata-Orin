@@ -105,6 +105,7 @@ class _BatchRun:
         self.seen = {slot: 0 for slot in self.cursors}
         self.done = set()
         self.accepted = accepted
+        self.prefilled = False      # set when the engine reports every owner's prompt prefilled
         self.thread = None
 
 
@@ -127,6 +128,8 @@ class Client:
         self._slots = [None] * 4
         self._run = None
         self._reaped = True      # False when the child survived both kills in close()
+        self._reap_seconds = 0.0  # how long close() waited to reap the child, whether or not it succeeded
+        self._prefill_completions = 0   # batches the engine reported as fully prefilled
 
     def _enter(self, timeout):
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
@@ -225,6 +228,16 @@ class Client:
         if (not isinstance(lease, _Lease) or lease._owner is not self or not lease._live or
                 self._slots[lease._slot] is not lease):
             raise ValueError('invalid lease')
+
+    @property
+    def prefill_completions(self):
+        """How many batches the engine reported as fully prefilled (S_PREFILLED_BATCH seen)."""
+        return self._prefill_completions
+
+    @property
+    def reap_seconds(self):
+        """How long close() waited for the child, so a slow exit is not reported as a surviving one."""
+        return self._reap_seconds
 
     def ready(self, timeout):
         deadline = self._enter(timeout)
@@ -419,6 +432,11 @@ class Client:
                     if line == 'S_POLL_BATCH':
                         saw_poll = True
                         break
+                    if line == 'S_PREFILLED_BATCH':
+                        # The lane finished every owner's prompt. It is not a poll: the poll that follows it is what
+                        # the driver waits for before asking for the next wave.
+                        run.prefilled = True
+                        continue
                     fields = line.split(' ')
                     if fields and fields[0] == 'S_T' and len(fields) == 4:
                         try:
@@ -461,6 +479,8 @@ class Client:
                     self._fail('unexpected sampled-MTP batch frame')
                 if run.active and not saw_poll:
                     self._fail('sampled-MTP batch omitted its poll frame')
+            if run.prefilled:
+                self._prefill_completions += 1
             self._state = 'idle'
         except Exception as exc:
             if not isinstance(exc, WireError):
@@ -516,19 +536,22 @@ class Client:
             if run is not None:
                 for cursor in run.cursors.values():
                     cursor._cancel.set()
+            reaped_from = time.monotonic()
             try:
-                self._process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
                 try:
                     self._process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    # An engine that fail-stopped can spend longer than a second releasing device memory.  The reap is
-                    # a teardown detail: it is reported on the client and must not replace the error the caller is
-                    # already reporting.
-                    self._reaped = False
+                    self._process.kill()
+                    try:
+                        self._process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        # An engine that fail-stopped can spend longer than a second releasing device memory.  The reap
+                        # is a teardown detail: it is reported on the client and must not replace the error the caller
+                        # is already reporting.
+                        self._reaped = False
             finally:
                 self._process.stdin.close()
                 self._process.stdout.close()
+            self._reap_seconds = time.monotonic() - reaped_from
         finally:
             self._lock.release()

@@ -35,6 +35,8 @@ KNOWN = [
     "tools/check_orin_probe_rules_negative.py",
     "tools/check_orin_sampled_mtp_charge_windows.py",
     "tools/check_orin_sampled_mtp_charge_windows_negative.py",
+    "tools/check_orin_sampled_mtp_refusal_diagnostics.py",
+    "tools/check_orin_sampled_mtp_refusal_diagnostics_negative.py",
 ]
 
 

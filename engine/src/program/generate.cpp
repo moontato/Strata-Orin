@@ -14488,17 +14488,35 @@ int main(int argc, char** argv) {
                 eos_ids.push_back((int32_t) token);
             }
             batch_wire::Status status = batch_wire::Status::fatal;
+            batch_wire::Refusal pump_refusal{};
+            std::string adapter_boundary, adapter_reason;
             {
                 batch_cuda::Adapter adapter(pool, owners, prefill_ptrs, vf[0], draft_slots, mtp_last_R,
                     draft_geometry, reset_model, headroom, run_batch_rows, o.prefill_chunk,
                     Pool::conversation_cells, g.n_vocab, g.hc_dim(), std::move(map));
                 adapter.set_eos_ids(eos_ids.data(), eos_ids.size());
                 std::ostream wire(&orin_wire);
-                status = batch_wire::pump(std::cin, wire, adapter, Pool::conversation_cells, g.n_vocab, max_batch_line);
+                status = batch_wire::pump(std::cin, wire, adapter, Pool::conversation_cells, g.n_vocab, max_batch_line,
+                                          &pump_refusal);
+                // Read what stopped the lane before the shutdown fence runs: the fence is a step of its own and starts
+                // with no refusal recorded, so reading it later would lose the boundary that refused.
+                if (adapter.refusal()) adapter_boundary = adapter.refusal();
+                adapter_reason = adapter.reason();
                 if (!adapter.shutdown_fence()) fatal("sampled-MTP serving shutdown fence");
+                // The witness the adapter prints during that fence lands on stderr before the refusal line below, so a
+                // failed run reports the counters and the boundary in one place.
             }
             drive.d.plan = nullptr;
-            if (status == batch_wire::Status::fatal) fatal("invalid or incomplete sampled-MTP serving transaction");
+            if (status == batch_wire::Status::fatal) {
+                std::fprintf(stderr, "strata: sampled-MTP batch refusal: protocol=%s backend=%s reason=%s\n",
+                             pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary",
+                             adapter_boundary.empty() ? "none" : adapter_boundary.c_str(),
+                             adapter_reason.empty() ? "none" : adapter_reason.c_str());
+                std::fflush(stderr);
+                err = std::string("sampled-MTP batch refusal at ") +
+                      (pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary");
+                fatal("invalid or incomplete sampled-MTP serving transaction");
+            }
             if (!sync()) fatal("sampled-MTP serving teardown fence");
             if (graph_witness)
                 std::fprintf(stderr, "strata: sampled-MTP graph witness: scope=Verifier::instantiate_evicting_attempts "

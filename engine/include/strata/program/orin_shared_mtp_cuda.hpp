@@ -110,6 +110,7 @@ private:
     uint32_t capacity_ = 0;
     int64_t prefill_chunk_ = 0;
     std::string err_;
+    const char* refusal_ = nullptr;   // the boundary that refused the last backend call
 
     static uint32_t pages(uint32_t cells) {
         return cells / Pool::block_cells + (cells % Pool::block_cells != 0);
@@ -117,6 +118,15 @@ private:
     bool check_memory(const char* point, uint64_t extra = 0) {
         return memory_ && memory_(point, extra);
     }
+    // Records the boundary that refused, then returns false so the caller's shape does not change.  The first
+    // refusal in a step wins: when one step calls another and that one refuses, the report keeps the inner boundary
+    // rather than the wider condition that noticed it.
+    bool refuse(const char* boundary) {
+        if (!refusal_) refusal_ = boundary;
+        return false;
+    }
+    // Each pump-facing step starts with no refusal recorded, so a step's report describes that step alone.
+    void begin_step() { refusal_ = nullptr; }
     bool live(unsigned slot, uint64_t generation) const {
         return slot < owners_.size() && owners_[slot].generation == generation &&
                pool_.valid(owners_[slot].handle);
@@ -167,12 +177,12 @@ private:
         uint64_t extra = 0;
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             if (!needed[slot]) continue;
-            if (!live(slot, owners_[slot].generation)) return false;
+            if (!live(slot, owners_[slot].generation)) return refuse("adapter: map reservation owner lease");
             const uint32_t current_pages = pool_.committed_pages(owners_[slot].handle);
             const uint32_t target_pages = pages(ends[slot]);
             if (target_pages > current_pages) extra += target_pages - current_pages;
         }
-        if (extra > pool_.free_pages()) return false;
+        if (extra > pool_.free_pages()) return refuse("adapter: map reservation page budget");
         // Capacity was proven for the whole group before the first map changes.
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             if (!needed[slot] || ends[slot] <= pool_.cells(owners_[slot].handle)) continue;
@@ -191,9 +201,9 @@ private:
         auto& owner = owners_[slot];
         const uint32_t old_cells = pool_.cells(owner.handle);
         if (cells == old_cells) return true;
-        if (cells > old_cells) return false;
+        if (cells > old_cells) return refuse("adapter: contraction asks for more cells than the ledger holds");
         Pool::Ticket ticket;
-        if (!pool_.checkpoint_restore(owner.handle, cells, ticket)) return false;
+        if (!pool_.checkpoint_restore(owner.handle, cells, ticket)) return refuse("adapter: page contraction refused");
         four::MapTransaction tx(pool_, ticket);
         tx.clear_suffix(*views_[slot], pages(old_cells), map_);
         tx.finish();
@@ -218,7 +228,8 @@ private:
         }
     }
     bool save_residual(unsigned slot, const float* rows, uint32_t row) {
-        if (slot >= last_R_.size() || !last_R_[slot] || !rows || row > (uint32_t) std::numeric_limits<int32_t>::max()) return false;
+        if (slot >= last_R_.size() || !last_R_[slot] || !rows || row > (uint32_t) std::numeric_limits<int32_t>::max())
+            return refuse("adapter: residual target is invalid");
         const size_t bytes = (size_t) hcn_ * sizeof(float);
         const float* source = rows + (size_t) row * (size_t) hcn_;
         if (cudaMemcpy(last_R_[slot], source, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
@@ -266,7 +277,8 @@ private:
         mtp_next_.resize((size_t) count);
         for (int64_t i = 0; i < count; ++i)
             mtp_next_[(size_t) i] = owner.prompt[(size_t) (pos0 + i + 1)];
-        if (!mtp_[slot]->prefill(rows, mtp_next_.data(), count, pos0, err, true)) return false;
+        if (!mtp_[slot]->prefill(rows, mtp_next_.data(), count, pos0, err, true))
+            return refuse("adapter: owner-private drafter prompt prefill refused");
         const float* last = rows + (size_t) (count - 1) * (size_t) hcn_;
         if (cudaMemcpy(last_R_[slot], last, (size_t) hcn_ * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
             err = "saving the sampled-MTP prompt residual failed";
@@ -279,9 +291,10 @@ private:
                           const float* residual_rows) {
         auto& owner = owners_[slot];
         auto& drafter = *mtp_[slot];
-        if (!set_mtp_history(slot, owner.next)) return false;
+        if (!set_mtp_history(slot, owner.next)) return refuse("adapter: drafter history refused");
         drafter.set_source_R(residual_rows);
-        if (!drafter.chain_launch(T, target_rows, position, accepted, nullptr, 0, 1, 1, err_)) return false;
+        if (!drafter.chain_launch(T, target_rows, position, accepted, nullptr, 0, 1, 1, err_))
+            return refuse("adapter: drafter chain launch refused");
         int state = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (state == 0) {
@@ -292,7 +305,7 @@ private:
                 std::this_thread::yield();
             }
         }
-        if (state < 0 || drafter.chain_tok() == nullptr) return false;
+        if (state < 0 || drafter.chain_tok() == nullptr) return refuse("adapter: drafter chain reached no candidate");
         const int32_t candidate = drafter.chain_tok()[0];
         if (candidate < 0 || candidate >= vocab_) {
             err_ = "sampled-MTP drafter returned an invalid token";
@@ -314,9 +327,9 @@ private:
             if (!needs_final[slot]) continue;
             auto& owner = owners_[slot];
             if (!owner.run_active || owner.prompt.empty() || owner.history.size() + 1 != owner.prompt.size() ||
-                owner.prefill_pos + 1 != owner.prompt.size()) return false;
+                owner.prefill_pos + 1 != owner.prompt.size()) return refuse("adapter: final prompt row state");
             const uint32_t pos = (uint32_t) owner.history.size();
-            if (pool_.cells(owner.handle) != pos) return false;
+            if (pool_.cells(owner.handle) != pos) return refuse("adapter: final prompt row page ledger");
             ends[slot] = pos + 1;
             needed[slot] = true;
             rows.push_back((int) slot);
@@ -328,15 +341,17 @@ private:
         for (unsigned slot = 0; slot < owners_.size(); ++slot)
             if (needed[slot]) set_sampling(slot, true);
         std::vector<int32_t> target(rows.size(), -1);
-        if (!run_rows_(rows.data(), (int) rows.size(), tokens.data(), positions.data(), target.data(), err_)) return false;
+        if (!run_rows_(rows.data(), (int) rows.size(), tokens.data(), positions.data(), target.data(), err_))
+            return refuse("adapter: target prompt row refused");
         note_verifier_rows(rows.data(), (int) rows.size());
         keep_.assign(owners_.size(), 0);
         for (size_t i = 0; i < rows.size(); ++i) {
             const unsigned slot = (unsigned) rows[i];
             keep_[slot] = 1;
-            if (target[i] < 0 || target[i] >= vocab_ || !save_residual(slot, verifier_.final_R_all(), (uint32_t) i)) return false;
+            if (target[i] < 0 || target[i] >= vocab_ || !save_residual(slot, verifier_.final_R_all(), (uint32_t) i))
+                return refuse("adapter: target prompt row output or residual");
         }
-        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return false;
+        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return refuse("adapter: prompt row commit refused");
         for (size_t i = 0; i < rows.size(); ++i) {
             auto& owner = owners_[(unsigned) rows[i]];
             owner.history.push_back(owner.prompt.back());
@@ -355,10 +370,10 @@ private:
     }
     bool drop_owner(unsigned slot) {
         auto& owner = owners_[slot];
-        if (!pool_.valid(owner.handle)) return false;
+        if (!pool_.valid(owner.handle)) return refuse("adapter: owner handle is not valid");
         if (!reset_mtp(slot)) four::failstop("sampled-MTP owner draft reset failed");
         Pool::Ticket ticket;
-        if (!pool_.release(owner.handle, ticket)) return false;
+        if (!pool_.release(owner.handle, ticket)) return refuse("adapter: owner page release refused");
         four::MapTransaction tx(pool_, ticket);
         clear_full_map(slot, tx);
         tx.finish();
@@ -408,10 +423,16 @@ public:
         for (auto* pf : prefill_) if (pf) pf->on_chunk = {};
     }
 
+    // What stopped the last transaction: the boundary this adapter refused at, and, when the step kept one, its own
+    // words.  Neither is printed here; the serving caller reads both and prints them beside the protocol boundary.
+    const char* refusal() const { return refusal_; }
+    const std::string& reason() const { return err_; }
+
     bool create(uint32_t slot, uint64_t& generation) {
+        begin_step();
         generation = 0;
         if (batch_active_ || slot >= owners_.size() || pool_.valid(owners_[slot].handle) ||
-            !check_memory("before sampled-MTP create", 0)) return false;
+            !check_memory("before sampled-MTP create", 0)) return refuse("adapter: create state, slot, or admission");
         if (!reset_mtp(slot)) four::failstop("sampled-MTP create reset failed");
         Pool::Ticket ticket;
         Pool::Handle handle;
@@ -429,19 +450,21 @@ public:
     }
 
     bool drop(uint32_t slot, uint64_t generation) {
+        begin_step();
         if (batch_active_ || slot >= owners_.size() || !live(slot, generation) ||
-            !check_memory("before sampled-MTP drop", 0)) return false;
+            !check_memory("before sampled-MTP drop", 0)) return refuse("adapter: drop state, lease, or admission");
         return drop_owner(slot);
     }
 
     bool preflight_batch(const std::vector<Request>& requests, uint32_t capacity, int64_t vocab,
                          Error& error, std::array<uint32_t, Pool::slot_count>& reused_by_slot) {
+        begin_step();
         error = Error::invalid_request;
         reused_by_slot.fill(0);
         if (batch_active_ || pool_.poisoned() || requests.empty() || requests.size() > Pool::slot_count ||
             capacity != capacity_ || vocab != vocab_ || !check_memory("sampled-MTP batch preflight", 0)) {
             error = Error::capacity;
-            return false;
+            return refuse("adapter: batch preflight handshake or admission");
         }
         struct Candidate {
             const Request* request = nullptr;
@@ -495,7 +518,10 @@ public:
             const uint32_t have = pool_.committed_pages(owner.handle);
             if (wanted > have) extra_pages += wanted - have;
         }
-        if (extra_pages > pool_.free_pages()) { error = Error::capacity; return false; }
+        if (extra_pages > pool_.free_pages()) {
+            error = Error::capacity;
+            return refuse("adapter: batch preflight page budget");
+        }
         // All members and the aggregate physical page budget are proven before any MTP state changes.
         for (unsigned slot = 0; slot < candidates.size(); ++slot) {
             auto& candidate = candidates[slot];
@@ -532,8 +558,10 @@ public:
     }
 
     bool prefill_batch_unit(bool& all_prompts_ready) {
+        begin_step();
         all_prompts_ready = false;
-        if (!batch_active_ || pool_.poisoned() || !check_memory("before sampled-MTP prefill", 0)) return false;
+        if (!batch_active_ || pool_.poisoned() || !check_memory("before sampled-MTP prefill", 0))
+            return refuse("adapter: prefill unit state or admission");
         std::array<uint32_t, Pool::slot_count> ends{};
         std::array<bool, Pool::slot_count> needed{};
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
@@ -555,11 +583,14 @@ public:
                 const uint32_t count = ends[slot] - begin;
                 std::vector<int64_t> ids(count);
                 for (uint32_t i = 0; i < count; ++i) ids[i] = owner.prompt[(size_t) begin + i];
-                if (pool_.cells(owner.handle) != begin || !prefill_[slot]->run(ids.data(), count, begin, err_)) return false;
+                if (pool_.cells(owner.handle) != begin)
+                    return refuse("adapter: prompt page ledger disagrees with the prefill position");
+                if (!prefill_[slot]->run(ids.data(), count, begin, err_))
+                    return refuse("adapter: prompt prefill refused");
                 owner.history.insert(owner.history.end(), owner.prompt.begin() + begin, owner.prompt.begin() + ends[slot]);
                 owner.prefill_pos = ends[slot];
             }
-            if (!check_memory("after sampled-MTP prompt unit", 0)) return false;
+            if (!check_memory("after sampled-MTP prompt unit", 0)) return refuse("adapter: memory after the prompt unit");
             return true;
         }
         std::array<bool, Pool::slot_count> needs_final{};
@@ -568,7 +599,8 @@ public:
             auto& owner = owners_[slot];
             if (!owner.run_active) continue;
             if (owner.next_ready && owner.history.size() == owner.prompt_count) continue;
-            if (owner.history.size() + 1 != owner.prompt_count || owner.prefill_pos + 1 != owner.prompt_count) return false;
+            if (owner.history.size() + 1 != owner.prompt_count || owner.prefill_pos + 1 != owner.prompt_count)
+                return refuse("adapter: prompt tail is not one unfilled cell from the accepted prompt");
             needs_final[slot] = true;
             any_final = true;
         }
@@ -582,15 +614,18 @@ public:
     }
 
     bool decode_batch_wave(std::vector<WaveOutput>& output) {
+        begin_step();
         output.clear();
-        if (!batch_active_ || pool_.poisoned() || !check_memory("sampled-MTP decode boundary", 0)) return false;
+        if (!batch_active_ || pool_.poisoned() || !check_memory("sampled-MTP decode boundary", 0))
+            return refuse("adapter: decode boundary state or admission");
         std::vector<sampled::OwnerInput> inputs;
         inputs.reserve(Pool::slot_count);
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             const auto& owner = owners_[slot];
             if (!owner.run_active) continue;
             if (!owner.next_ready || owner.history.size() != pool_.cells(owner.handle) || owner.next < 0 ||
-                owner.next >= vocab_ || owner.produced >= owner.max_new) return false;
+                owner.next >= vocab_ || owner.produced >= owner.max_new)
+                return refuse("adapter: owner is not ready at the decode boundary");
             sampled::OwnerInput item;
             item.slot = slot;
             item.generation = owner.generation;
@@ -602,7 +637,7 @@ public:
             item.has_draft = owner.has_draft;
             inputs.push_back(item);
         }
-        if (inputs.empty()) return false;
+        if (inputs.empty()) return refuse("adapter: no owner is active for this wave");
         const int32_t* eos = nullptr;
         size_t eos_count = 0;
         std::array<int32_t, 2> eos_storage{};
@@ -612,7 +647,7 @@ public:
         sampled::Plan plan;
         sampled::Error plan_error = sampled::Error::none;
         if (!sampled::make_plan(inputs.data(), inputs.size(), vocab_, 2 * Pool::slot_count,
-                                eos, eos_count, plan, plan_error)) return false;
+                                eos, eos_count, plan, plan_error)) return refuse("adapter: wave plan refused");
         slots_.clear(); tokens_.clear(); positions_.clear();
         slots_.reserve(plan.rows.size()); tokens_.reserve(plan.rows.size()); positions_.reserve(plan.rows.size());
         std::array<uint32_t, Pool::slot_count> ends{};
@@ -629,22 +664,24 @@ public:
         for (unsigned slot = 0; slot < owners_.size(); ++slot)
             if (owners_[slot].run_active) set_sampling(slot);
         targets_.assign(plan.rows.size(), -1);
-        if (!run_rows_(slots_.data(), (int) slots_.size(), tokens_.data(), positions_.data(), targets_.data(), err_)) return false;
+        if (!run_rows_(slots_.data(), (int) slots_.size(), tokens_.data(), positions_.data(), targets_.data(), err_))
+            return refuse("adapter: verifier rows refused");
         note_verifier_rows(slots_.data(), (int) slots_.size());
         std::vector<sampled::Result> results;
         sampled::Error resolve_error = sampled::Error::none;
         if (!sampled::resolve(plan, targets_.data(), targets_.size(), vocab_, eos, eos_count, results, resolve_error) ||
-            results.size() != plan.groups.size()) return false;
+            results.size() != plan.groups.size()) return refuse("adapter: sampled resolution refused");
         output.reserve(results.size());
         for (const auto& result : results) {
             const auto& owner = owners_[result.slot];
             WaveOutput wave;
-            if (!wire::to_wave_output(result, owner.prompt_count, owner.reused, owner.produced, vocab_, wave)) return false;
+            if (!wire::to_wave_output(result, owner.prompt_count, owner.reused, owner.produced, vocab_, wave))
+                return refuse("adapter: wave output rejected");
             output.push_back(std::move(wave));
         }
         keep_.assign(owners_.size(), 0);
         for (const auto& result : results) keep_[result.slot] = (int) result.accepted_rows;
-        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return false;
+        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return refuse("adapter: verifier commit refused");
         for (size_t i = 0; i < results.size(); ++i) {
             const auto& group = plan.groups[i];
             const auto& result = results[i];
@@ -658,49 +695,59 @@ public:
             const uint32_t accepted_last_row = (uint32_t) group.first + result.accepted_rows - 1;
             if (!save_residual(result.slot, verifier_.final_R_all(), accepted_last_row)) return false;
             const uint32_t committed = (uint32_t) (group.position + result.accepted_rows);
-            if (!contract_map(result.slot, committed)) return false;
+            if (!contract_map(result.slot, committed)) return refuse("adapter: page contraction after the wave refused");
             for (uint32_t j = 0; j < result.emitted_count; ++j) owner.history.push_back(result.emitted[j]);
             owner.next = result.next;
             owner.next_ready = true;
             owner.produced += result.emitted_count;
             owner.has_draft = false;
             owner.draft = -1;
-            if (owner.history.size() != committed || pool_.cells(owner.handle) != committed) return false;
+            if (owner.history.size() != committed || pool_.cells(owner.handle) != committed)
+                return refuse("adapter: owner ledger after the wave");
             if (!result.done) {
                 const float* residual = verifier_.final_R_all() + group.first * (size_t) hcn_;
                 if (!launch_one_chain(result.slot, (int) result.accepted_rows, targets_.data() + group.first,
-                                      group.position, (int) result.accepted_rows - 1, residual)) return false;
+                                      group.position, (int) result.accepted_rows - 1, residual))
+                    return refuse("adapter: drafter chain after the wave refused");
             }
         }
-        return check_memory("after sampled-MTP wave", 0);
+        return check_memory("after sampled-MTP wave", 0) ? true : refuse("adapter: memory after the wave");
     }
 
     bool finish_run(uint32_t slot, uint64_t generation, uint32_t occupied) {
-        if (!batch_active_ || !live(slot, generation)) return false;
+        begin_step();
+        if (!batch_active_ || !live(slot, generation)) return refuse("adapter: completion lease");
         auto& owner = owners_[slot];
         if (!owner.run_active || !owner.next_ready || owner.history.size() != occupied ||
-            pool_.cells(owner.handle) != occupied || owner.produced > owner.max_new) return false;
+            pool_.cells(owner.handle) != occupied || owner.produced > owner.max_new)
+            return refuse("adapter: completion ledger");
         owner.run_active = false;
         return true;
     }
     bool cancel_generation(uint32_t slot, uint64_t generation) {
-        if (!batch_active_ || !live(slot, generation) || !owners_[slot].run_active) return false;
+        begin_step();
+        if (!batch_active_ || !live(slot, generation) || !owners_[slot].run_active)
+            return refuse("adapter: cancellation lease");
         return drop_owner(slot);
     }
     bool finish_batch() {
-        if (!batch_active_) return false;
-        for (const auto& owner : owners_) if (owner.run_active) return false;
-        if (cudaDeviceSynchronize() != cudaSuccess || !check_memory("after sampled-MTP batch", 0)) return false;
+        begin_step();
+        if (!batch_active_) return refuse("adapter: no batch to finish");
+        for (const auto& owner : owners_) if (owner.run_active) return refuse("adapter: an owner is still running");
+        if (cudaDeviceSynchronize() != cudaSuccess || !check_memory("after sampled-MTP batch", 0))
+            return refuse("adapter: batch completion fence");
         batch_active_ = false;
         return true;
     }
     bool shutdown_fence() {
+        begin_step();
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             if (!pool_.valid(owners_[slot].handle)) continue;
             if (!drop_owner(slot)) return false;
         }
         batch_active_ = false;
-        if (cudaDeviceSynchronize() != cudaSuccess || !check_memory("sampled-MTP shutdown fence", 0)) return false;
+        if (cudaDeviceSynchronize() != cudaSuccess || !check_memory("sampled-MTP shutdown fence", 0))
+            return refuse("adapter: shutdown fence");
         if (!witness_printed_) {
             std::fprintf(stderr, "strata: sampled-MTP batch witness: verifier_calls=%llu multi_owner_calls=%llu "
                                  "multi_owner_rows=%llu max_rows=%llu completed_mtp_chains=%llu "
