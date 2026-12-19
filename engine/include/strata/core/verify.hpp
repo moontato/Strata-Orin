@@ -512,6 +512,18 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// The expert groups this verifier's windows may hand the device for one layer.  A group takes a staging blob in
+    /// the modes that stage it (0, 2), so those windows keep `staging_cap` blobs whatever is asked here; in direct
+    /// mode (1) a group is a device-alias read and a lane whose window routes more distinct experts than the verifier
+    /// has staging blobs - a batch window over a cold expert cache - states its own bound.  0 (every lane that does
+    /// not ask) keeps the staging blobs.  Set before the first run; window_group_limit() reports what applies.
+    void set_pcie_group_cap(int64_t groups) { pcie_group_cap_ = groups; sink_.pcie_group_cap = groups; }
+    int64_t pcie_group_cap() const { return pcie_group_cap_; }
+    /// The group bound this verifier's windows actually get, after pcie_group_limit's caps (strata/core/expert_source.hpp).
+    int64_t window_group_limit() const { return strata::core::pcie_group_limit(sink_); }
+    int64_t staging_blobs() const { return sink_.staging_cap; }
+    int64_t plan_group_capacity() const { return sink_.cap; }
+    int expert_route_mode() const { return sink_.pcie_mode; }
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).
@@ -910,6 +922,7 @@ private:
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
+    int64_t pcie_group_cap_ = 0;                                  // this verifier's own expert-group bound (0: staging blobs)
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);

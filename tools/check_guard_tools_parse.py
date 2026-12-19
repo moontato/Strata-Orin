@@ -31,6 +31,7 @@ KNOWN = [
     "tools/check_cuda_source_syntax.py",
     "tools/check_cuda_source_syntax_negative.py",
     "tools/check_mem_admission_block_compile.py",
+    "tools/check_mem_admission_block_compile_negative.py",
     "tools/check_orin_probe_rules.py",
     "tools/check_orin_probe_rules_negative.py",
     "tools/check_orin_sampled_mtp_charge_windows.py",
@@ -41,6 +42,8 @@ KNOWN = [
     "tools/check_orin_sampled_mtp_prefill_order_negative.py",
     "tools/check_orin_sampled_mtp_wave_capacity.py",
     "tools/check_orin_sampled_mtp_wave_capacity_negative.py",
+    "tools/check_orin_sampled_mtp_expert_route.py",
+    "tools/check_orin_sampled_mtp_expert_route_negative.py",
 ]
 
 

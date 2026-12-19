@@ -40,6 +40,13 @@ AND batch slots would test a state the engine cannot be in.
       cudaMalloc'd
   19  strict, --orin-shared-kv fits with the 8 GiB board reserve   the start continues, priced as four private
       arenas plus one preallocated resident INT8 payload
+  20  strict, --orin-shared-kv --orin-shared-mtp-batch, fits   the batch ledger prices FOUR owner-private MTP K/V states
+      (not the serialized drafter line), four MTP compute/head reserves and four pinned staging reserves, and the state is
+      priced with the drafter's own window ring, which the stub prints
+  21  strict, a fixture a serialized shared-KV run fits (21 GiB free, 8 GiB kept)   the batch lane's own charge is what a
+      serialized run did not need: it refuses, with the four-state line on the ledger
+  22  strict, no batch flag, resident off   the serialized drafter line prices with ring=-1 (the whole context) - the
+      expression the batch flag switches, kept in front of the batch cases
 
 Exit 0 when every case behaves as stated.  No GPU, no CUDA, no model, no download.
 """
@@ -122,7 +129,20 @@ uint64_t orin_shared_q8_payload_bytes(const ModelGeometry&) { return CASE_SHARED
 int session_init(const ModelGeometry&, int64_t, int64_t, void*, SessionState&, int64_t, int64_t) { return CASE_INIT_OK; }
 void session_zero(SessionState&, const ModelGeometry&, void*, void*) {}
 uint64_t qsa_kv_host_bytes() { return CASE_HOST_MEASURED; }
-uint64_t qsa_state_bytes(const ModelGeometry&, int64_t, bool, int64_t) { return CASE_DRAFTER; }
+uint64_t qsa_state_bytes(const ModelGeometry&, int64_t cells, bool shared, int64_t ring) {
+    // What the caller priced the state WITH: the batch lane hands the drafter's window ring, the serialized lane hands its
+    // resident length or -1.  Printing it lets a case tell the two expressions apart instead of trusting a total.
+    std::fprintf(stderr, "STUB: drafter state priced with cells=%lld ring=%lld shared=%d\n",
+                 (long long) cells, (long long) ring, shared ? 1 : 0);
+    return CASE_DRAFTER;
+}
+// generate.cpp:8782 prices each owner's MTP compute/head reserve with this; a case states the figure it answers with.
+class MtpDrafter {
+  public:
+    static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib) {
+        return rt_dir.empty() ? base_mib : CASE_MTP_RESERVE_MIB;
+    }
+};
 uint64_t vmm_granularity() { return 2ull << 20; }
 bool qsa_kv_elastic() { return CASE_ELASTIC; }              // --kv-grow's pools: only with --batch 0
 int64_t qsa_kv_elastic_cells() { return CASE_ELASTIC_CELLS; }
@@ -131,6 +151,9 @@ bool qsa_kv_q4() { return false; }
 bool qsa_kv_int8() { return true; }                          // --kv int8, the configuration the board runs
 int64_t qsa_kv_resident() { return CASE_RESIDENT; }         // 0 = KV streaming (pinned host copies)
 }  // namespace strata::core
+
+// The reserve the drafter's own stage asks for, as include/strata/program/stage_reserve.hpp states it.
+namespace strata::program::stage_reserve { constexpr int64_t kDrafterMib = 1000; }
 
 namespace strata::kernels {
 static const int kVerifyMaxT = 3;                            // a batch window's rows - the cap --batch is cut to
@@ -186,6 +209,9 @@ DRIVER = r"""
                   bool orin_shared_kv = CASE_SHARED_KV;  // --orin-shared-kv: serving on the shared pool
                   bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
                   bool orin_shared_storage() const { return orin_four_slot_probe || orin_shared_kv; }
+                  bool orin_shared_mtp_batch = CASE_MTP_BATCH;   // --orin-shared-mtp-batch (generate.cpp:1131)
+                  int64_t mtp_window = CASE_MTP_WINDOW;          // --mtp-window (generate.cpp:1084)
+                  std::string mtp = CASE_MTP_PATH;               // the draft runtime directory (empty = none)
                   int64_t vram_reserve_mib = 8192; } o{};
     const int64_t K = 8;
     struct Stage { int dev; int64_t lb, le; };
@@ -236,7 +262,8 @@ def main():
     # Each piece must be the code the decision is made with, not a look-alike.
     for name, text in pieces:
         for needle in {"S1 machinery": ["STRATA_MEM_ADMIT", "mode_from_env", "ask_admission", "strict_keeps_what_was_asked",
-                                        "experts_and_cache", "read_facts", "kv_elastic_reserve_bytes", "plan.admit"],
+                                        "experts_and_cache", "read_facts", "kv_elastic_reserve_bytes", "plan.admit",
+                                        "orin_shared_mtp_batch", "four owner-private MTP K/V states (upper bound)"],
                        "S2 batch normalization": ["strict_keeps_what_was_asked", "o.batch = 0", "slots_in_windows"],
                        "S3 the second ask and the carve loop": ["ask_admission(fit", "strict_keeps_what_was_asked", "fit = b"],
                        "S4 not two slots fit": ["strict_keeps_what_was_asked", "bslot_ss.clear()"]}[name]:
@@ -333,6 +360,31 @@ def main():
               must=["four private session arenas", "one preallocated resident INT8 payload", "AFTER-ADMISSION"],
               must_not=["drafter (MTP) K/V state", "before the batch slots", "refusing",
                         "two persistent owner session arenas"])),
+        # The sampled-MTP lane's own admission.  Case 20 and case 21 are the same fixture except for the device figure,
+        # and case 19 is the same fixture without the batch flag: what the four owner-private MTP states, the four
+        # drafter reserves and the four pinned staging reserves cost on top of a run the serialized lane fits.
+        (20, "strict, --orin-shared-kv --orin-shared-mtp-batch fits with the 8 GiB board reserve",
+         dict(CASE_SHARED_KV=1, CASE_MTP_BATCH=1, CASE_MTP_PATH='"mtp-rt-533901b"', CASE_MTP_WINDOW=32768,
+              CASE_MTP_RESERVE_MIB=1000, CASE_DRAFTER=900 * MiB, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0,
+              CASE_RESERVE=8 * GiB, CASE_DEVICE_FREE=24 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["four owner-private MTP K/V states (upper bound)", "four owner MTP compute/head reserves (conservative)",
+                    "four owner MTP pinned staging reserves", "ring=32840", "AFTER-ADMISSION"],
+              must_not=["drafter (MTP) K/V state, upper bound", "refusing", "two persistent owner session arenas"])),
+        (21, "strict, the fixture case 19 fits, with --orin-shared-mtp-batch",
+         dict(CASE_SHARED_KV=1, CASE_MTP_BATCH=1, CASE_MTP_PATH='"mtp-rt-533901b"', CASE_MTP_WINDOW=32768,
+              CASE_MTP_RESERVE_MIB=1000, CASE_DRAFTER=900 * MiB, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0,
+              CASE_RESERVE=8 * GiB, CASE_DEVICE_FREE=21 * GiB),   # 13.00 GiB usable: the four states (3.52) + reserves (3.91) push past it
+         dict(exit=1, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["four owner-private MTP K/V states (upper bound)", "four owner MTP compute/head reserves (conservative)",
+                    "four owner MTP pinned staging reserves", "ring=32840", "refusing to start"],
+              must_not=["AFTER-ADMISSION", "drafter (MTP) K/V state, upper bound"])),
+        (22, "strict, no batch flag, resident off: the serialized drafter line prices with the whole context",
+         dict(CASE_SHARED_KV=0, CASE_MTP_BATCH=0, CASE_BATCH=0, CASE_RESIDENT=0, CASE_EXPERTS=0,
+              CASE_RESERVE=8 * GiB, CASE_DEVICE_FREE=24 * GiB),
+         dict(exit=0, env={"STRATA_MEM_ADMIT": "strict"},
+              must=["drafter (MTP) K/V state, upper bound", "ring=-1", "AFTER-ADMISSION"],
+              must_not=["four owner-private MTP K/V states", "four owner MTP pinned staging reserves", "refusing"])),
     ]
 
     defaults = dict(CASE_TWO_OWNER=0, CASE_SHARED_KV=0, CASE_BATCH=2, CASE_ELASTIC="false", CASE_ELASTIC_CELLS=16384, CASE_RESIDENT=4096,
@@ -342,7 +394,8 @@ def main():
                     CASE_RAM_AVAILABLE=45 * GiB, CASE_RESERVE=8 * GiB, CASE_DEVICE_TOTAL=61 * GiB,
                     CASE_DEVICE_FREE=13 * GiB,            # tight on purpose: the batch cases must not fit
                     CASE_INTEGRATED=1, CASE_MALLOC_FAILS="~0ull", CASE_INIT_OK=1, CASE_FIT="o.batch",
-                    CASE_FIGURES_MISSING=0)
+                    CASE_FIGURES_MISSING=0, CASE_MTP_BATCH=0, CASE_MTP_WINDOW=32768, CASE_MTP_PATH='""',
+                    CASE_MTP_RESERVE_MIB=1000)
 
     problems = 0
     with tempfile.TemporaryDirectory() as td:

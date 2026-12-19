@@ -1576,6 +1576,7 @@ bool Verifier::init_impl(const WeightTable& wt, const ModelGeometry& g, SessionS
     }
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
+    sink_.pcie_group_cap = pcie_group_cap_;   // 0 until a lane asks for more groups than its staging blobs
     (void) TS;
     // STRATA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
     // nodes keep (the window graph is instantiated with cudaGraphInstantiateFlagUseNodePriority): the GDN gates / QSA
@@ -5715,6 +5716,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
+    sink_.pcie_group_cap = pcie_group_cap_;   // re-applied every group: pcie_group_limit decides which of the two binds
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
     // buffer over P2P (expert_pool_dispatch_multi); unset, they come back through the host as before.

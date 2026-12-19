@@ -233,6 +233,12 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(kv_backing_parity_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     add_test(NAME mem_admission_block_compile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_mem_admission_block_compile.py)
     set_tests_properties(mem_admission_block_compile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    # tools/check_mem_admission_block_compile_negative.py stages eight defects in a copy of generate.cpp - one owner-private
+    # MTP state instead of four, the drafter's state priced over the whole context, each of the batch lane's reserve lines
+    # missing or counted once, the batch flag dropped from the admission condition, the serialized ring expression replaced -
+    # and requires every one named.
+    add_test(NAME mem_admission_block_compile_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_mem_admission_block_compile_negative.py)
+    set_tests_properties(mem_admission_block_compile_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     # The engine's host sources compiled, on a machine with no CUDA toolkit: stand-in CUDA headers (declarations only)
     # and g++ -fsyntax-only over src/program/generate.cpp, src/core/layer.cpp, src/core/session.cpp, src/core/mtp.cpp,
     # src/core/expert_cache.cpp and src/core/mem_admission.cpp, in the flash_next and the q4_lite configurations.
@@ -636,6 +642,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(orin_shared_mtp_suffix_test tests/program/orin_shared_mtp_suffix_test.cpp)
   target_include_directories(orin_shared_mtp_suffix_test PRIVATE include)
   add_test(NAME orin_shared_mtp_suffix_test COMMAND orin_shared_mtp_suffix_test)
+  # One sampled-MTP wave's routed experts reach the device as groups instead of falling through to the CPU expert pool:
+  # the group capacity rule, the board's refusal replayed under the route it ran and the route the shared route uses,
+  # and 1..8 rows over 1..4 owners (no CUDA, no GPU).
+  add_executable(orin_expert_route_test tests/core/orin_expert_route_test.cpp)
+  target_include_directories(orin_expert_route_test PRIVATE include)
+  add_test(NAME orin_expert_route_test COMMAND orin_expert_route_test)
   # #5822: the batch indexer append names the predicate that failed, with its values (header-only, no GPU)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)

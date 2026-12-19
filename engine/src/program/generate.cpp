@@ -14323,6 +14323,10 @@ int main(int argc, char** argv) {
             }
             return vf[b].commit(1, err) && sync();
         };
+        // The expert route's counters over every target-row window this lane ran: what the device computed and what it
+        // could not hold.  A wave whose experts all reached the device leaves cpu_expert_entries at 0, which is what
+        // the guard below requires and what the totals line reports.
+        uint64_t route_windows = 0, route_cpu = 0, route_groups = 0, route_no_group = 0, route_no_alias = 0;
         auto run_batch_rows = [&](const int* row_slots, int row_count, const int32_t* input_tokens,
                                   const int64_t* positions, int32_t* row_outputs, std::string& run_error) {
             if (!memory("sampled-MTP target decode", backend.remaining)) { run_error = err; return false; }
@@ -14330,12 +14334,29 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = 256;
             drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
             const auto cpu0 = drive.d.multi_entries;
+            const auto gpu0 = drive.d.pcie_experts, nog0 = drive.d.miss_no_group, noa0 = drive.d.miss_no_alias;
             if (!vf[0].run_slot_rows(row_slots, row_count, input_tokens, positions, &drive_pool_multi, &drive,
                                      row_outputs, run_error) || drive.d.failed) {
                 if (drive.d.failed && drive.d.fail) run_error = drive.d.fail;
                 return false;
             }
-            if (cpu0 != drive.d.multi_entries) { run_error = "unexpected CPU expert dispatch in sampled-MTP target rows"; return false; }
+            const int64_t cpu_rows = drive.d.multi_entries - cpu0, gpu_groups = drive.d.pcie_experts - gpu0;
+            const int64_t no_group = drive.d.miss_no_group - nog0, no_alias = drive.d.miss_no_alias - noa0;
+            ++route_windows; route_cpu += (uint64_t) cpu_rows; route_groups += (uint64_t) gpu_groups;
+            route_no_group += (uint64_t) no_group; route_no_alias += (uint64_t) no_alias;
+            if (cpu_rows != 0) {
+                // The named fact behind the refusal: how many routed experts the CPU computed, how many expert groups
+                // the device read, and which limit the window hit - its group list or a blob with no device alias.
+                std::fprintf(stderr, "strata: sampled-MTP target-row expert route: refused rows=%d "
+                                     "cpu_expert_entries=%lld device_expert_groups=%lld group_limit=%lld "
+                                     "staging_blobs=%lld plan_groups=%lld misses_without_group=%lld "
+                                     "misses_without_alias=%lld wave_expert_groups=%d\n",
+                             row_count, (long long) cpu_rows, (long long) gpu_groups,
+                             (long long) vf[0].window_group_limit(), (long long) vf[0].staging_blobs(),
+                             (long long) vf[0].plan_group_capacity(), (long long) no_group, (long long) no_alias,
+                             (int) (row_count * (int) owners[0]->k));
+                run_error = "unexpected CPU expert dispatch in sampled-MTP target rows"; return false;
+            }
             for (int i = 0; i < row_count; ++i) {
                 if (vf[0].nonfinite_in(i) || row_outputs[i] < 0 || row_outputs[i] >= g.n_vocab) {
                     run_error = "invalid sampled-MTP target verifier row"; return false;
@@ -14413,11 +14434,22 @@ int main(int argc, char** argv) {
                     if (!memory("before batch verifier",sat_add(sat_add(vf_bytes[0],future),backend.remaining)))
                         fatal("before batch verifier");
                     vf[0].set_batch_graph_limit(16); // bound row-layout captures for arbitrary active-owner subsets
+                    // The route a target row's experts take, held the same way the qualified shared route holds them:
+                    // the grouped kernel reads each blob through its device alias (--pcie-mode direct, the mode this
+                    // lane's launch profile requires), not through one of the verifier's 16 staging blobs.  A wave
+                    // routes rows x experts a row reads per layer, so the lane states that many groups; a mode that
+                    // stages a blob per group ignores it and keeps its staging blobs.
+                    vf[0].set_pcie_mode(1);
+                    const int route_experts = (int) owners[0]->k;
+                    const int64_t wave_group_bound = (int64_t) mtp_window_rows * (int64_t) route_experts;
+                    vf[0].set_pcie_group_cap(wave_group_bound);
                     if (!vf[0].init(wt,g,*owners[0],vh,head,mtp_window_rows,err) || !sync() ||
                         !vf[0].init_slots(std::vector<strata::core::SessionState*>(owners.begin(), owners.end()), err) ||
                         !memory("after batch verifier init",0,&verifier_init_done)) fatal("batch verifier init");
                     // The window a wave runs in, proved against the wave it is asked to hold, before any owner is served.
                     // A build whose kernels hold fewer rows than one wave is refused here, not in the middle of a step.
+                    // The expert route is proved the same way: a wave whose groups the device route cannot hold would
+                    // leave its extra experts to the CPU pool, and the lane refuses CPU-served experts.
                     if (vf[0].max_t() != mtp_window_rows ||
                         std::min(vf[0].max_t(), (int) strata::kernels::kVerifyMaxT) < mtp_window_rows ||
                         vf[0].n_slots() != (int) Pool::slot_count) {
@@ -14426,6 +14458,26 @@ int main(int argc, char** argv) {
                                      vf[0].max_t(), (int) strata::kernels::kVerifyMaxT, mtp_window_rows, vf[0].n_slots());
                         fatal("sampled-MTP batch window row capacity");
                     }
+                    // The route proof is its own boundary: a lane whose experts the device cannot all reach leaves the
+                    // rest to the CPU expert pool, and this lane refuses a CPU-served expert.
+                    if (vf[0].expert_route_mode() != 1 || route_experts < 1 ||
+                        wave_group_bound > (int64_t) strata::core::kMaxPcieGroups ||
+                        vf[0].window_group_limit() < wave_group_bound) {
+                        std::fprintf(stderr, "strata: sampled-MTP expert route cannot hold one wave's groups: "
+                                             "route=%s group_bound=%lld group_limit=%lld plan_groups=%lld "
+                                             "staging_blobs=%lld experts_per_row=%d wave_rows=%d group_table=%lld\n",
+                                     vf[0].expert_route_mode() == 1 ? "direct" :
+                                     vf[0].expert_route_mode() == 0 ? "staged" : "copy kernel",
+                                     (long long) wave_group_bound, (long long) vf[0].window_group_limit(),
+                                     (long long) vf[0].plan_group_capacity(), (long long) vf[0].staging_blobs(),
+                                     route_experts, mtp_window_rows, (long long) strata::core::kMaxPcieGroups);
+                        fatal("sampled-MTP expert route group capacity");
+                    }
+                    std::fprintf(stderr, "strata: sampled-MTP expert route: rows=%d experts_per_row=%d "
+                                         "wave_expert_groups=%d group_limit=%d plan_groups=%d staging_blobs=%d\n",
+                                 mtp_window_rows, route_experts, (int) wave_group_bound,
+                                 (int) vf[0].window_group_limit(), (int) vf[0].plan_group_capacity(),
+                                 (int) vf[0].staging_blobs());
                     charge("batch verifier", 0, prefill_done, verifier_init_done, vf_bytes[0]);
                     if (future < mtp_bind_budget) fatal("sampled-MTP bind budget underflow");
                     future -= mtp_bind_budget;
@@ -14524,6 +14576,15 @@ int main(int argc, char** argv) {
                 // failed run reports the counters and the boundary in one place.
             }
             drive.d.plan = nullptr;
+            std::fprintf(stderr, "strata: sampled-MTP expert route witness: windows=%llu cpu_expert_entries=%llu "
+                                 "device_expert_groups=%llu misses_without_group=%llu misses_without_alias=%llu "
+                                 "group_limit=%lld staging_blobs=%lld mode=%s\n",
+                         (unsigned long long) route_windows, (unsigned long long) route_cpu,
+                         (unsigned long long) route_groups, (unsigned long long) route_no_group,
+                         (unsigned long long) route_no_alias, (long long) vf[0].window_group_limit(),
+                         (long long) vf[0].staging_blobs(),
+                         vf[0].expert_route_mode() == 1 ? "direct" : vf[0].expert_route_mode() == 0 ? "staged" : "copy");
+            std::fflush(stderr);
             if (status == batch_wire::Status::fatal) {
                 std::fprintf(stderr, "strata: sampled-MTP batch refusal: protocol=%s backend=%s reason=%s detail=%s\n",
                              pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary",

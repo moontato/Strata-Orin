@@ -5629,9 +5629,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        const uint8_t* dma_src[64];
-        const uint8_t* mapped_src[64];
-        int64_t pcie_i0[64];
+        // How many expert groups this window-layer can hold on the device.  A group consumes a staging blob only in a
+        // mode that stages it (0: the copy engine, 2: a copy kernel); in direct mode (1) the grouped kernel reads the
+        // blob through its device alias, so a window wider than one row's experts asks for the groups its rows route
+        // (Verifier::set_pcie_group_cap, pcie_group_limit).  A plan that does not ask keeps staging_cap.
+        const int64_t group_cap = pcie_group_limit(P);
+        const uint8_t* dma_src[kMaxPcieGroups];
+        const uint8_t* mapped_src[kMaxPcieGroups];
+        int64_t pcie_i0[kMaxPcieGroups];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
@@ -5674,7 +5679,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    const bool in_share = fetch_on ? pick[q] : miss_rank >= nmiss - m;
+                    if (in_share && fetches < group_cap) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         // Pinning alone does not prove that this blob has a device alias.  Direct and
                         // copy-kernel modes consume the alias; leave a missing one as a CPU miss.
@@ -5686,8 +5692,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             mapped_src[fetches] = mapped;
                             pcie_i0[fetches] = i0;
                             ++fetches;
-                        }
-                    }
+                        } else ++d.miss_no_alias;   // the blob cannot reach the device: the pool computes this expert
+                    } else if (in_share && !fetch_on)
+                        ++d.miss_no_group;          // the share wanted it on the device; the window's groups are full
                     ++miss_rank;
                 }
             }
@@ -5720,7 +5727,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.pcie_experts;
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
-            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
+            for (int q = 0; q < fetches && q < P.staging_cap; ++q) P.dst2[q] = 0;   // staging (dst2 holds staging_cap)
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert

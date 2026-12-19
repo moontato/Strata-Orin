@@ -52,10 +52,6 @@ CMAKE_REL = "engine/CMakeLists.txt"
 STAGED = (GENERATE_REL, ADAPTER_REL, PLAN_REL, VERIFY_REL, BATCH_ROWS_REL, LIMITS_REL, TEST_REL, CMAKE_REL)
 
 PROOF_BLOCK = (
-    "                    // The window a wave runs in, proved against the wave it is asked to hold, before any owner "
-    "is served.\n"
-    "                    // A build whose kernels hold fewer rows than one wave is refused here, not in the middle of "
-    "a step.\n"
     "                    if (vf[0].max_t() != mtp_window_rows ||\n"
     "                        std::min(vf[0].max_t(), (int) strata::kernels::kVerifyMaxT) < mtp_window_rows ||\n"
     "                        vf[0].n_slots() != (int) Pool::slot_count) {\n"
