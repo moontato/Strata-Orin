@@ -53,14 +53,17 @@ CMAKE_REL = "engine/CMakeLists.txt"
 STAGED = (BATCH_REL, ADAPTER_REL, GENERATE_REL, CLIENT_REL, SERVE_TEST_REL, TEST_REL, CMAKE_REL)
 
 PRINT_BLOCK = (
-    '                std::fprintf(stderr, "strata: sampled-MTP batch refusal: protocol=%s backend=%s reason=%s\\n",\n'
+    '                std::fprintf(stderr, "strata: sampled-MTP batch refusal: protocol=%s backend=%s reason=%s detail=%s\\n",\n'
     '                             pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary",\n'
     '                             adapter_boundary.empty() ? "none" : adapter_boundary.c_str(),\n'
-    '                             adapter_reason.empty() ? "none" : adapter_reason.c_str());\n'
+    '                             adapter_reason.empty() ? "none" : adapter_reason.c_str(),\n'
+    '                             adapter_detail.empty() ? "none" : adapter_detail.c_str());\n'
 )
 ERR_BLOCK = (
     '                err = std::string("sampled-MTP batch refusal at ") +\n'
-    '                      (pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary");\n'
+    '                      (pump_refusal.boundary ? pump_refusal.boundary : "unnamed boundary") +\n'
+    '                      " backend " + (adapter_boundary.empty() ? std::string("none") : adapter_boundary) +\n'
+    '                      (adapter_detail.empty() ? std::string() : " " + adapter_detail);\n'
 )
 
 MUTATIONS = [
@@ -167,8 +170,8 @@ MUTATIONS = [
      "the refusal test must run with the host test battery"),
     ("a wider condition overwrites the boundary the inner check already named",
      ADAPTER_REL,
-     "        if (!refusal_) refusal_ = boundary;\n        return false;\n    }",
-     "        refusal_ = boundary;\n        return false;\n    }",
+     "        if (!refusal_) {\n            refusal_ = boundary;\n            detail_ = std::move(detail);\n        }\n        return false;\n    }",
+     "        refusal_ = boundary;\n        detail_ = std::move(detail);\n        return false;\n    }",
      "only the first refusal in a step may name the boundary"),
     ("the decode step no longer starts a fresh refusal, so a stale boundary can be reported",
      ADAPTER_REL,
@@ -179,10 +182,12 @@ MUTATIONS = [
      GENERATE_REL,
      "                if (adapter.refusal()) adapter_boundary = adapter.refusal();\n"
      "                adapter_reason = adapter.reason();\n"
+     "                adapter_detail = adapter.refusal_detail();\n"
      '                if (!adapter.shutdown_fence()) fatal("sampled-MTP serving shutdown fence");',
      '                if (!adapter.shutdown_fence()) fatal("sampled-MTP serving shutdown fence");\n'
      "                if (adapter.refusal()) adapter_boundary = adapter.refusal();\n"
-     "                adapter_reason = adapter.reason();",
+     "                adapter_reason = adapter.reason();\n"
+     "                adapter_detail = adapter.refusal_detail();",
      "must read the adapter's refusal before the shutdown fence"),
 ]
 

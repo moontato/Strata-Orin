@@ -43,7 +43,8 @@ CMAKE_REL = "engine/CMakeLists.txt"
 
 # The steps the batch pump calls on the adapter.  Each must name the boundary it refused at.
 ADAPTER_STEPS = (
-    "create", "drop", "preflight_batch", "reserve_maps", "contract_map", "prefill_batch_unit", "final_prompt_rows",
+    "create", "drop", "preflight_batch", "reserve_pages", "commit_reserved_maps", "restore_ledgers",
+    "contract_map", "prefill_batch_unit", "final_prompt_rows",
     "decode_batch_wave", "launch_one_chain", "save_residual", "finish_run", "cancel_generation", "finish_batch",
     "shutdown_fence", "drop_owner",
 )
@@ -56,11 +57,13 @@ CRITICAL_BOUNDARIES = (
     "adapter: map reservation page budget",
     "adapter: prefill unit state or admission",
     "adapter: prompt page ledger disagrees with the prefill position",
+    "adapter: prompt history disagrees with the prefill cursor",
     "adapter: prompt prefill refused",
     "adapter: prompt tail is not one unfilled cell from the accepted prompt",
     "adapter: final prompt row state",
     "adapter: final prompt row page ledger",
     "adapter: target prompt row refused",
+    "adapter: prompt row ledger after the verifier commit",
     "adapter: prompt row commit refused",
     "adapter: decode boundary state or admission",
     "adapter: owner is not ready at the decode boundary",
@@ -69,6 +72,7 @@ CRITICAL_BOUNDARIES = (
     "adapter: sampled resolution refused",
     "adapter: wave output rejected",
     "adapter: verifier commit refused",
+    "adapter: wave residual after the verifier commit",
     "adapter: page contraction refused",
     "adapter: owner ledger after the wave",
     "adapter: drafter chain launch refused",
@@ -143,13 +147,14 @@ def main():
         fail("the batch pump must refuse and stop, not throw")
 
     # 4: the adapter names its own boundary at every step the pump can refuse at.
-    require(adapter, "bool refuse(const char* boundary) {", "the adapter must record the boundary it refused at",
+    require(adapter, "bool refuse(const char* boundary, std::string detail = std::string()) {", "the adapter must record "
+            "the boundary it refused at and the counts that boundary compared",
             where=ADAPTER_REL)
-    require(adapter, "if (!refusal_) refusal_ = boundary;", "only the first refusal in a step may name the boundary, so "
-                                                            "the inner check wins over the condition that noticed it",
-            where=ADAPTER_REL)
-    require(adapter, "void begin_step() { refusal_ = nullptr; }", "the adapter must clear the refusal at the start of a "
-                                                                  "step the pump calls", where=ADAPTER_REL)
+    require(adapter, "if (!refusal_) {\n            refusal_ = boundary;\n            detail_ = std::move(detail);\n        }",
+            "only the first refusal in a step may name the boundary, so the inner check wins over the condition "
+            "that noticed it", where=ADAPTER_REL)
+    require(adapter, "void begin_step() {\n        refusal_ = nullptr;\n        detail_.clear();\n    }", "the adapter must "
+            "clear the refusal and its counts at the start of a step the pump calls", where=ADAPTER_REL)
     if adapter.count("begin_step();") != 9:
         fail("the nine pump-facing adapter steps (create, drop, preflight_batch, prefill_batch_unit, decode_batch_wave, "
              f"finish_run, cancel_generation, finish_batch, shutdown_fence) must each start a fresh refusal: found "
@@ -178,15 +183,16 @@ def main():
     for index, (offset, step) in enumerate(starts):
         end = starts[index + 1][0] if index + 1 < len(starts) else len(adapter)
         body = adapter[offset:end]
-        if 'refuse("adapter:' not in body:
-            fail(f"adapter step {step}() can refuse without naming the boundary it refused at")
+        if 'refuse("adapter:' not in body and 'four::failstop("' not in body:
+            fail(f"adapter step {step}() can stop without naming where it stopped: a batch step either records "
+                 "a refusal or names the divergence it fail-stopped on")
     # The adapter's one throw is the pre-existing constructor guard; a step that refuses must return, not throw.
     require(adapter, 'throw std::invalid_argument("incompatible sampled-MTP serving adapter");',
             "the adapter's constructor guard must stay the only throw", where=ADAPTER_REL)
     if adapter.count("throw ") != 1:
         fail("an adapter step must record its refusal and return false; only the constructor guard may throw")
     for name in CRITICAL_BOUNDARIES:
-        require(adapter, f'refuse("{name}")', "the adapter must keep the name this diagnosis depends on", where=ADAPTER_REL)
+        require(adapter, f'"{name}', "the adapter must keep the name this diagnosis depends on", where=ADAPTER_REL)
 
     # 5: the serving caller prints the boundary the pump and the adapter named, then fail-stops with it.
     require(generate, "batch_wire::Refusal pump_refusal{};", "the serving caller must give the pump a Refusal",

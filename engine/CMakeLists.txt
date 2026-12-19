@@ -626,6 +626,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(orin_shared_mtp_refusal_test tests/program/orin_shared_mtp_refusal_test.cpp)
   target_include_directories(orin_shared_mtp_refusal_test PRIVATE include)
   add_test(NAME orin_shared_mtp_refusal_test COMMAND orin_shared_mtp_refusal_test)
+  # The sampled-MTP prompt transaction fences its cells only after its rows ran: the shared-KV ledger replayed under
+  # both orders, with acceptance, rejection, cancellation and page rounding (real pool, no CUDA, no GPU).
+  add_executable(orin_shared_mtp_prefill_ledger_test tests/program/orin_shared_mtp_prefill_ledger_test.cpp)
+  target_include_directories(orin_shared_mtp_prefill_ledger_test PRIVATE include)
+  add_test(NAME orin_shared_mtp_prefill_ledger_test COMMAND orin_shared_mtp_prefill_ledger_test)
   # #5822: the batch indexer append names the predicate that failed, with its values (header-only, no GPU)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)

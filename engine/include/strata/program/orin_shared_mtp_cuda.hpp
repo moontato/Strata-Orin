@@ -111,6 +111,7 @@ private:
     int64_t prefill_chunk_ = 0;
     std::string err_;
     const char* refusal_ = nullptr;   // the boundary that refused the last backend call
+    std::string detail_;              // the ledger counts that boundary compared, when the check had any
 
     static uint32_t pages(uint32_t cells) {
         return cells / Pool::block_cells + (cells % Pool::block_cells != 0);
@@ -118,15 +119,21 @@ private:
     bool check_memory(const char* point, uint64_t extra = 0) {
         return memory_ && memory_(point, extra);
     }
-    // Records the boundary that refused, then returns false so the caller's shape does not change.  The first
-    // refusal in a step wins: when one step calls another and that one refuses, the report keeps the inner boundary
-    // rather than the wider condition that noticed it.
-    bool refuse(const char* boundary) {
-        if (!refusal_) refusal_ = boundary;
+    // Records the boundary that refused - and, for a ledger check, the counts that made it refuse - then returns
+    // false so the caller's shape does not change.  The first refusal in a step wins: when one step calls another and
+    // that one refuses, the report keeps the inner boundary rather than the wider condition that noticed it.
+    bool refuse(const char* boundary, std::string detail = std::string()) {
+        if (!refusal_) {
+            refusal_ = boundary;
+            detail_ = std::move(detail);
+        }
         return false;
     }
     // Each pump-facing step starts with no refusal recorded, so a step's report describes that step alone.
-    void begin_step() { refusal_ = nullptr; }
+    void begin_step() {
+        refusal_ = nullptr;
+        detail_.clear();
+    }
     bool live(unsigned slot, uint64_t generation) const {
         return slot < owners_.size() && owners_[slot].generation == generation &&
                pool_.valid(owners_[slot].handle);
@@ -172,8 +179,33 @@ private:
         }
         if (!reset_ || !reset_(slot, session)) tx.fail("sampled-MTP reset owner session");
     }
-    bool reserve_maps(const std::array<uint32_t, Pool::slot_count>& ends,
-                      const std::array<bool, Pool::slot_count>& needed) {
+    // One owner's ledger counts beside the counts this check expected, so a board report says what disagreed by how
+    // much instead of only that something disagreed.
+    std::string ledger_detail(unsigned slot, uint32_t expected_cells) const {
+        const auto& owner = owners_[slot];
+        return "owner=" + std::to_string(slot) + " generation=" + std::to_string(owner.generation) +
+               " ledger_cells=" + std::to_string(pool_.cells(owner.handle)) +
+               " expected_cells=" + std::to_string(expected_cells) +
+               " written_cells=" + std::to_string(owner.history.size()) +
+               " prompt_cursor=" + std::to_string(owner.prefill_pos) +
+               " prompt_tokens=" + std::to_string(owner.prompt_count) +
+               " ledger_pages=" + std::to_string(pool_.committed_pages(owner.handle)) +
+               " expected_pages=" + std::to_string(pages(expected_cells)) +
+               " pool_free_pages=" + std::to_string(pool_.free_pages());
+    }
+    // The same report for every owner a batch step grew cells for.
+    std::string ledger_report(const std::vector<std::pair<unsigned, uint32_t>>& grew) const {
+        std::string out;
+        for (const auto& [slot, cells] : grew) {
+            if (!out.empty()) out += " | ";
+            out += ledger_detail(slot, cells);
+        }
+        return out;
+    }
+    // Phase one of a batch step: prove the whole group's page demand against the pool's free pages.  This reads the
+    // ledger and changes nothing, so every owner's cells still mean the cells its rows have written.
+    bool reserve_pages(const std::array<uint32_t, Pool::slot_count>& ends,
+                       const std::array<bool, Pool::slot_count>& needed) {
         uint64_t extra = 0;
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             if (!needed[slot]) continue;
@@ -183,7 +215,14 @@ private:
             if (target_pages > current_pages) extra += target_pages - current_pages;
         }
         if (extra > pool_.free_pages()) return refuse("adapter: map reservation page budget");
-        // Capacity was proven for the whole group before the first map changes.
+        return true;
+    }
+    // Phase two for a step whose rows run for several owners in one verifier window: the pool publishes one map
+    // transaction at a time, so those cells must be committed before the window runs.  `grew` records what this step
+    // added, which is what `restore_ledgers` takes back if the step refuses before its rows are committed.
+    bool commit_reserved_maps(const std::array<uint32_t, Pool::slot_count>& ends,
+                              const std::array<bool, Pool::slot_count>& needed,
+                              std::vector<std::pair<unsigned, uint32_t>>& grew) {
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
             if (!needed[slot] || ends[slot] <= pool_.cells(owners_[slot].handle)) continue;
             auto& owner = owners_[slot];
@@ -194,6 +233,19 @@ private:
             four::MapTransaction tx(pool_, ticket);
             tx.install(*views_[slot], pages(old_cells), map_);
             tx.finish();
+            grew.push_back({slot, old_cells});
+        }
+        return true;
+    }
+    // A batch step that committed cells and then refused before committing its rows must not leave the ledger
+    // claiming K/V that no row wrote: the cells this step added go back to the pool.
+    bool restore_ledgers(const std::vector<std::pair<unsigned, uint32_t>>& grew) {
+        for (const auto& [slot, cells] : grew) {
+            const uint32_t now = pool_.cells(owners_[slot].handle);
+            if (now == cells) continue;
+            if (!cells) continue;   // the pool contracts an owner to a positive cell count; zero is a release
+            if (!contract_map(slot, cells))
+                return refuse("adapter: ledger restore refused", ledger_detail(slot, cells));
         }
         return true;
     }
@@ -329,7 +381,8 @@ private:
             if (!owner.run_active || owner.prompt.empty() || owner.history.size() + 1 != owner.prompt.size() ||
                 owner.prefill_pos + 1 != owner.prompt.size()) return refuse("adapter: final prompt row state");
             const uint32_t pos = (uint32_t) owner.history.size();
-            if (pool_.cells(owner.handle) != pos) return refuse("adapter: final prompt row page ledger");
+            if (pool_.cells(owner.handle) != pos)
+                return refuse("adapter: final prompt row page ledger", ledger_detail(slot, pos));
             ends[slot] = pos + 1;
             needed[slot] = true;
             rows.push_back((int) slot);
@@ -337,27 +390,44 @@ private:
             positions.push_back(pos);
         }
         if (rows.empty()) { ready = true; return true; }
-        if (!reserve_maps(ends, needed)) return false;
+        if (!reserve_pages(ends, needed)) return false;
+        std::vector<std::pair<unsigned, uint32_t>> grew;
+        if (!commit_reserved_maps(ends, needed, grew)) return false;
         for (unsigned slot = 0; slot < owners_.size(); ++slot)
             if (needed[slot]) set_sampling(slot, true);
         std::vector<int32_t> target(rows.size(), -1);
-        if (!run_rows_(rows.data(), (int) rows.size(), tokens.data(), positions.data(), target.data(), err_))
-            return refuse("adapter: target prompt row refused");
+        if (!run_rows_(rows.data(), (int) rows.size(), tokens.data(), positions.data(), target.data(), err_)) {
+            refuse("adapter: target prompt row refused", ledger_report(grew));
+            restore_ledgers(grew);
+            return false;
+        }
         note_verifier_rows(rows.data(), (int) rows.size());
         keep_.assign(owners_.size(), 0);
         for (size_t i = 0; i < rows.size(); ++i) {
             const unsigned slot = (unsigned) rows[i];
             keep_[slot] = 1;
-            if (target[i] < 0 || target[i] >= vocab_ || !save_residual(slot, verifier_.final_R_all(), (uint32_t) i))
-                return refuse("adapter: target prompt row output or residual");
+            if (target[i] < 0 || target[i] >= vocab_ || !save_residual(slot, verifier_.final_R_all(), (uint32_t) i)) {
+                refuse("adapter: target prompt row output or residual", ledger_report(grew));
+                restore_ledgers(grew);
+                return false;
+            }
         }
-        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return refuse("adapter: prompt row commit refused");
+        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) {
+            refuse("adapter: prompt row commit refused", ledger_report(grew));
+            restore_ledgers(grew);
+            return false;
+        }
         for (size_t i = 0; i < rows.size(); ++i) {
             auto& owner = owners_[(unsigned) rows[i]];
             owner.history.push_back(owner.prompt.back());
             owner.next = target[i];
             owner.next_ready = true;
             owner.prefill_pos = owner.prompt_count;
+            // The committed prefix and the ledger are the same count now, or this owner's page ledger no longer
+            // describes what its rows wrote.
+            if (pool_.cells(owner.handle) != owner.history.size())
+                return refuse("adapter: prompt row ledger after the verifier commit",
+                              ledger_detail((unsigned) rows[i], (uint32_t) owner.history.size()));
         }
         for (size_t i = 0; i < rows.size(); ++i) {
             const unsigned slot = (unsigned) rows[i];
@@ -426,6 +496,7 @@ public:
     // What stopped the last transaction: the boundary this adapter refused at, and, when the step kept one, its own
     // words.  Neither is printed here; the serving caller reads both and prints them beside the protocol boundary.
     const char* refusal() const { return refusal_; }
+    const std::string& refusal_detail() const { return detail_; }
     const std::string& reason() const { return err_; }
 
     bool create(uint32_t slot, uint64_t& generation) {
@@ -483,7 +554,8 @@ public:
             seen[slot] = true;
             auto& owner = owners_[slot];
             if (owner.run_active || pool_.cells(owner.handle) != owner.history.size()) {
-                four::failstop("sampled-MTP owner history and page ledger disagree");
+                return refuse("adapter: owner history and page ledger disagree at batch preflight",
+                              ledger_detail(slot, (uint32_t) owner.history.size()));
             }
             Candidate& candidate = candidates[slot];
             candidate.request = &request;
@@ -575,18 +647,36 @@ public:
         bool any_prefill = false;
         for (bool value : needed) any_prefill = any_prefill || value;
         if (any_prefill) {
-            if (!reserve_maps(ends, needed)) return false;
+            if (!reserve_pages(ends, needed)) return false;
             for (unsigned slot = 0; slot < owners_.size(); ++slot) {
                 if (!needed[slot]) continue;
                 auto& owner = owners_[slot];
                 const uint32_t begin = owner.prefill_pos;
                 const uint32_t count = ends[slot] - begin;
+                // The pool publishes an owner's cells when its map transaction fences, so before this owner's chunk
+                // runs the ledger must still be the cells the prompt has already written.  A ledger ahead of the
+                // cursor means cells were committed that no row wrote; a cursor ahead of the ledger means a chunk ran
+                // against pages the ledger never gave it.
+                if (pool_.cells(owner.handle) != begin)
+                    return refuse("adapter: prompt page ledger disagrees with the prefill position",
+                                  ledger_detail(slot, begin));
+                if (owner.history.size() != begin)
+                    return refuse("adapter: prompt history disagrees with the prefill cursor",
+                                  ledger_detail(slot, begin));
                 std::vector<int64_t> ids(count);
                 for (uint32_t i = 0; i < count; ++i) ids[i] = owner.prompt[(size_t) begin + i];
-                if (pool_.cells(owner.handle) != begin)
-                    return refuse("adapter: prompt page ledger disagrees with the prefill position");
+                // One owner's chunk, in the order the qualified serial serving path uses: reserve the pages, publish
+                // their map, run the rows on that map, then fence.  Only the fence moves the ledger, and the prompt
+                // cursor and the written history advance with it, so the ledger never claims a cell no row wrote.
+                Pool::Ticket ticket;
+                if (!pool_.grow(owner.handle, ends[slot], ticket))
+                    four::failstop("sampled-MTP aggregate page preflight diverged");
+                four::MapTransaction tx(pool_, ticket);
+                tx.install(*views_[slot], pages(begin), map_);
                 if (!prefill_[slot]->run(ids.data(), count, begin, err_))
-                    return refuse("adapter: prompt prefill refused");
+                    tx.fail((std::string("adapter: prompt prefill refused: ") + err_ + " | " +
+                             ledger_detail(slot, begin)).c_str());
+                tx.finish();
                 owner.history.insert(owner.history.end(), owner.prompt.begin() + begin, owner.prompt.begin() + ends[slot]);
                 owner.prefill_pos = ends[slot];
             }
@@ -625,7 +715,8 @@ public:
             if (!owner.run_active) continue;
             if (!owner.next_ready || owner.history.size() != pool_.cells(owner.handle) || owner.next < 0 ||
                 owner.next >= vocab_ || owner.produced >= owner.max_new)
-                return refuse("adapter: owner is not ready at the decode boundary");
+                return refuse("adapter: owner is not ready at the decode boundary",
+                              ledger_detail(slot, (uint32_t) owner.history.size()));
             sampled::OwnerInput item;
             item.slot = slot;
             item.generation = owner.generation;
@@ -660,28 +751,44 @@ public:
             needed[row.slot] = true;
         }
         for (const auto& group : plan.groups) ends[group.slot] = (uint32_t) group.position + group.count;
-        if (!reserve_maps(ends, needed)) return false;
+        if (!reserve_pages(ends, needed)) return false;
+        std::vector<std::pair<unsigned, uint32_t>> grew;
+        if (!commit_reserved_maps(ends, needed, grew)) return false;
         for (unsigned slot = 0; slot < owners_.size(); ++slot)
             if (owners_[slot].run_active) set_sampling(slot);
         targets_.assign(plan.rows.size(), -1);
-        if (!run_rows_(slots_.data(), (int) slots_.size(), tokens_.data(), positions_.data(), targets_.data(), err_))
-            return refuse("adapter: verifier rows refused");
+        if (!run_rows_(slots_.data(), (int) slots_.size(), tokens_.data(), positions_.data(), targets_.data(), err_)) {
+            refuse("adapter: verifier rows refused", ledger_report(grew));
+            restore_ledgers(grew);
+            return false;
+        }
         note_verifier_rows(slots_.data(), (int) slots_.size());
         std::vector<sampled::Result> results;
         sampled::Error resolve_error = sampled::Error::none;
         if (!sampled::resolve(plan, targets_.data(), targets_.size(), vocab_, eos, eos_count, results, resolve_error) ||
-            results.size() != plan.groups.size()) return refuse("adapter: sampled resolution refused");
+            results.size() != plan.groups.size()) {
+            refuse("adapter: sampled resolution refused", ledger_report(grew));
+            restore_ledgers(grew);
+            return false;
+        }
         output.reserve(results.size());
         for (const auto& result : results) {
             const auto& owner = owners_[result.slot];
             WaveOutput wave;
-            if (!wire::to_wave_output(result, owner.prompt_count, owner.reused, owner.produced, vocab_, wave))
-                return refuse("adapter: wave output rejected");
+            if (!wire::to_wave_output(result, owner.prompt_count, owner.reused, owner.produced, vocab_, wave)) {
+                refuse("adapter: wave output rejected", ledger_report(grew));
+                restore_ledgers(grew);
+                return false;
+            }
             output.push_back(std::move(wave));
         }
         keep_.assign(owners_.size(), 0);
         for (const auto& result : results) keep_[result.slot] = (int) result.accepted_rows;
-        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) return refuse("adapter: verifier commit refused");
+        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) {
+            refuse("adapter: verifier commit refused", ledger_report(grew));
+            restore_ledgers(grew);
+            return false;
+        }
         for (size_t i = 0; i < results.size(); ++i) {
             const auto& group = plan.groups[i];
             const auto& result = results[i];
@@ -693,8 +800,9 @@ public:
             }
             auto& owner = owners_[result.slot];
             const uint32_t accepted_last_row = (uint32_t) group.first + result.accepted_rows - 1;
-            if (!save_residual(result.slot, verifier_.final_R_all(), accepted_last_row)) return false;
             const uint32_t committed = (uint32_t) (group.position + result.accepted_rows);
+            if (!save_residual(result.slot, verifier_.final_R_all(), accepted_last_row))
+                return refuse("adapter: wave residual after the verifier commit", ledger_detail(result.slot, committed));
             if (!contract_map(result.slot, committed)) return refuse("adapter: page contraction after the wave refused");
             for (uint32_t j = 0; j < result.emitted_count; ++j) owner.history.push_back(result.emitted[j]);
             owner.next = result.next;
@@ -703,7 +811,7 @@ public:
             owner.has_draft = false;
             owner.draft = -1;
             if (owner.history.size() != committed || pool_.cells(owner.handle) != committed)
-                return refuse("adapter: owner ledger after the wave");
+                return refuse("adapter: owner ledger after the wave", ledger_detail(result.slot, committed));
             if (!result.done) {
                 const float* residual = verifier_.final_R_all() + group.first * (size_t) hcn_;
                 if (!launch_one_chain(result.slot, (int) result.accepted_rows, targets_.data() + group.first,
@@ -720,7 +828,7 @@ public:
         auto& owner = owners_[slot];
         if (!owner.run_active || !owner.next_ready || owner.history.size() != occupied ||
             pool_.cells(owner.handle) != occupied || owner.produced > owner.max_new)
-            return refuse("adapter: completion ledger");
+            return refuse("adapter: completion ledger", ledger_detail(slot, occupied));
         owner.run_active = false;
         return true;
     }
