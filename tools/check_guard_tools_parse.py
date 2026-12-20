@@ -44,6 +44,8 @@ KNOWN = [
     "tools/check_orin_sampled_mtp_wave_capacity_negative.py",
     "tools/check_orin_sampled_mtp_expert_route.py",
     "tools/check_orin_sampled_mtp_expert_route_negative.py",
+    "tools/check_orin_sampled_mtp_sampling_contract.py",
+    "tools/check_orin_sampled_mtp_sampling_contract_negative.py",
 ]
 
 

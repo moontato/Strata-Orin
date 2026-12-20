@@ -357,6 +357,180 @@ static void full_wave_with_mixed_accepted_and_rejected_drafts() {
           again.rows[0].token == 99 && again.rows[2].token == 97);
 }
 
+// Greedy target decoding must not depend on a seed.  At this level the wave carries a seed only to label each row's
+// draw: the rows, their positions, their counters and the accepted/emitted decisions come from the plan and the
+// target samples alone.  Two owners whose sampling differs only in seed therefore build and resolve identically -
+// which is why a greedy run whose output moves with the seed says the run was not greedy, not that the lane is.
+static void greedy_wave_resolution_reads_no_seed() {
+    auto build = [](uint64_t seed, Plan& plan, Error& error) {
+        const OwnerInput owners[] = {
+            {0, 3, 500, 71, 72, 6, seed, true},
+            {1, 4, 600, 81, 82, 6, seed + 1, true},
+        };
+        return make_plan(owners, 2, 1000, wave_row_capacity(2), nullptr, 0, plan, error);
+    };
+    Plan a, b;
+    Error ea, eb;
+    CHECK(build(0x534D5450ULL, a, ea) && build(0x4D545053ULL, b, eb));
+    CHECK(a.rows.size() == 4 && a.rows.size() == b.rows.size() && a.groups.size() == b.groups.size());
+    for (size_t i = 0; i < a.rows.size(); ++i) {
+        CHECK(a.rows[i].slot == b.rows[i].slot && a.rows[i].position == b.rows[i].position &&
+              a.rows[i].token == b.rows[i].token && a.rows[i].philox_counter == b.rows[i].philox_counter &&
+              a.rows[i].philox_counter == (uint64_t) a.rows[i].position);   // keyed by position, never by seed
+    }
+    for (size_t i = 0; i < a.groups.size(); ++i) CHECK(a.groups[i].coupled_counter == b.groups[i].coupled_counter);
+    const int32_t samples[] = {72, 111, 121, 82};   // a greedy window's answers, whatever the seeds were
+    std::vector<Result> ra, rb;
+    Error ea2, eb2;
+    CHECK(resolve(a, samples, 4, 1000, nullptr, 0, ra, ea2) && resolve(b, samples, 4, 1000, nullptr, 0, rb, eb2));
+    CHECK(ra.size() == 2 && rb.size() == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(ra[i].accepted_draft == rb[i].accepted_draft && ra[i].accepted_rows == rb[i].accepted_rows &&
+              ra[i].emitted_count == rb[i].emitted_count && ra[i].emitted[0] == rb[i].emitted[0] &&
+              ra[i].next == rb[i].next && ra[i].committed_cells == rb[i].committed_cells);
+    }
+    CHECK(ra[0].accepted_draft && ra[0].emitted[1] == 72);     // samples[0] == owner 0's draft 72
+    CHECK(!ra[1].accepted_draft && ra[1].next == 121);         // samples[2] == 121 != owner 1's draft 82
+}
+
+// The gate's parity claim, reduced to what this header can prove on a CPU: an accepted draft IS the target row's own
+// sample (resolve accepts only on equality), and a rejected draft hands that same sample back as the pending input.
+// So the tokens one owner emits are the target's own answers in position order, whether it drafted or not, and a
+// shared wave that emits something else did not inherit it from this contract.
+static void speculating_over_the_same_answers_emits_the_same_stream() {
+    constexpr int64_t vocab = 1000;
+    auto answer = [](int32_t fed) { return fed < 900 ? fed + 1 : 500; };   // the target's own pick for the next cell
+    constexpr int kSteps = 9;
+    std::vector<int32_t> alone, shared;
+    int64_t committed_alone = 0, committed_shared = 0;
+
+    int32_t next = 10;
+    uint32_t produced = 0;
+    for (int step = 0; step < kSteps; ++step) {
+        const uint32_t remaining = (uint32_t) (kSteps - produced);
+        const OwnerInput owners[] = {{0, 1, (int64_t) step, next, -1, remaining, 7, false}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), nullptr, 0, plan, error));
+        CHECK(plan.rows.size() == 1 && plan.groups[0].count == 1);   // no draft pending: one row, no speculation
+        const int32_t sample = answer(next);
+        std::vector<Result> out;
+        CHECK(resolve(plan, &sample, 1, vocab, nullptr, 0, out, error) && out.size() == 1);
+        CHECK(out[0].emitted_count == 1 && out[0].emitted[0] == next && !out[0].accepted_draft);
+        alone.push_back(out[0].emitted[0]);
+        next = out[0].next;
+        produced += out[0].emitted_count;
+        committed_alone = out[0].committed_cells;
+    }
+
+    next = 10;
+    int64_t position = 0;
+    int accepted_waves = 0, rejected_waves = 0, waves = 0;
+    while ((int) shared.size() < kSteps && waves < 2 * kSteps) {
+        ++waves;
+        const uint32_t remaining = (uint32_t) (kSteps - (int) shared.size());
+        // Every third wave the drafter proposes something the target will not agree with.
+        const int32_t draft = (waves % 3 == 2) ? 900 : answer(next);
+        const OwnerInput owners[] = {{0, 1, position, next, draft, remaining, 7, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), nullptr, 0, plan, error));
+        const bool speculated = plan.groups[0].count == 2;
+        std::vector<int32_t> samples;
+        samples.push_back(answer(next));                       // the target's answer to the row fed `next`
+        if (speculated) samples.push_back(answer(draft));      // and to the row fed the draft
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples.data(), samples.size(), vocab, nullptr, 0, out, error) && out.size() == 1);
+        if (speculated) { accepted_waves += out[0].accepted_draft ? 1 : 0; rejected_waves += out[0].accepted_draft ? 0 : 1; }
+        CHECK(out[0].emitted[0] == next);
+        if (out[0].accepted_draft) CHECK(out[0].emitted[1] == draft && draft == samples[0]);
+        else CHECK(out[0].next == samples[0]);                 // the rejected draft's replacement is the target's own
+        for (uint32_t i = 0; i < out[0].emitted_count && (int) shared.size() < kSteps; ++i) shared.push_back(out[0].emitted[i]);
+        next = out[0].next;
+        position = out[0].committed_cells;
+        committed_shared = out[0].committed_cells;
+    }
+    CHECK(accepted_waves >= 1 && rejected_waves >= 1);
+    CHECK(shared.size() == alone.size());
+    for (size_t i = 0; i < alone.size(); ++i) CHECK(alone[i] == shared[i]);
+    CHECK(alone.size() == (size_t) kSteps && alone.front() == 10 && alone.back() == 10 + kSteps - 1);
+    CHECK(committed_alone == committed_shared);
+}
+
+// The facts a wave resolution must get right per owner, in one place: which rows counted, what was emitted, what is
+// pending, how far the owner's cells advanced, and where an EOS or the last allowed output ends it.
+static void accepted_and_rejected_resolution_names_each_owner_fact() {
+    constexpr int64_t vocab = 1000;
+    const int32_t eos[] = {777};
+
+    {
+        // Accepted: the draft the target row agreed with is emitted with the current token, two cells are committed,
+        // and what the owner feeds next is the sample of the draft's own row.
+        const OwnerInput owners[] = {{2, 5, 30, 100, 101, 5, 0xabc, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), nullptr, 0, plan, error));
+        const int32_t samples[] = {101, 102};
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples, 2, vocab, eos, 1, out, error) && out.size() == 1);
+        CHECK(out[0].slot == 2 && out[0].generation == 5 && out[0].accepted_rows == 2 && out[0].accepted_draft);
+        CHECK(out[0].emitted_count == 2 && out[0].emitted[0] == 100 && out[0].emitted[1] == 101);
+        CHECK(out[0].next == 102 && out[0].committed_cells == 32 && !out[0].terminal && !out[0].done);
+    }
+    {
+        // Rejected: only the current token is emitted, one cell is committed, and the target's own sample for the
+        // draft's position is the pending input - not an emitted token yet, and not the draft.
+        const OwnerInput owners[] = {{2, 5, 30, 100, 101, 5, 0xabc, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), nullptr, 0, plan, error));
+        const int32_t samples[] = {190, 191};
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples, 2, vocab, eos, 1, out, error) && out.size() == 1);
+        CHECK(out[0].accepted_rows == 1 && !out[0].accepted_draft && out[0].emitted_count == 1);
+        CHECK(out[0].emitted[0] == 100 && out[0].next == 190 && out[0].committed_cells == 31);
+        CHECK(out[0].emitted[1] == -1);   // nothing was emitted there: the rejected draft is not a token of this owner
+    }
+    {
+        // One output left: the wave cannot speculate, so no draft row exists at all.
+        const OwnerInput owners[] = {{1, 6, 40, 200, 201, 1, 0xabc, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), nullptr, 0, plan, error));
+        CHECK(plan.rows.size() == 1 && plan.groups[0].count == 1);
+        const int32_t samples[] = {202};
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples, 1, vocab, eos, 1, out, error) && out.size() == 1);
+        CHECK(out[0].emitted_count == 1 && out[0].done && out[0].committed_cells == 41);
+    }
+    {
+        // An accepted EOS draft ends the owner at two emitted tokens, and the terminal token is the one emitted.
+        const OwnerInput owners[] = {{3, 7, 50, 300, 777, 4, 0xabc, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 1, vocab, wave_row_capacity(1), eos, 1, plan, error));
+        CHECK(plan.groups[0].count == 2);
+        const int32_t samples[] = {777, 301};
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples, 2, vocab, eos, 1, out, error) && out.size() == 1);
+        CHECK(out[0].accepted_draft && out[0].emitted[1] == 777 && out[0].terminal && out[0].done);
+    }
+    {
+        // A partner in the same wave shifts nothing: rows are addressed by group, and each owner's samples are its
+        // own rows' answers.
+        const OwnerInput owners[] = {{0, 1, 60, 400, 401, 3, 0x111, true}, {1, 2, 60, 500, 999, 3, 0x222, true}};
+        Plan plan;
+        Error error;
+        CHECK(make_plan(owners, 2, vocab, wave_row_capacity(2), nullptr, 0, plan, error));
+        CHECK(plan.rows.size() == 4 && plan.groups[0].first == 0 && plan.groups[1].first == 2);
+        const int32_t samples[] = {401, 402, 610, 611};
+        std::vector<Result> out;
+        CHECK(resolve(plan, samples, 4, vocab, nullptr, 0, out, error) && out.size() == 2);
+        CHECK(out[0].slot == 0 && out[0].accepted_draft && out[0].next == 402 && out[0].committed_cells == 62);
+        CHECK(out[1].slot == 1 && !out[1].accepted_draft && out[1].next == 610 && out[1].committed_cells == 61);
+    }
+}
+
 int main() {
     planner_preserves_owner_rows_positions_and_seed();
     owner_validation_and_row_budget_are_atomic();
@@ -371,8 +545,12 @@ int main() {
     eos_and_output_limit_boundaries();
     malformed_plans_are_rejected_without_partial_results();
     malformed_samples_and_owner_penalties_fail_or_stay_isolated();
+    greedy_wave_resolution_reads_no_seed();
+    speculating_over_the_same_answers_emits_the_same_stream();
+    accepted_and_rejected_resolution_names_each_owner_fact();
     if (failed) { std::fprintf(stderr, "sampled_mtp_batch_test: %d failed\n", failed); return 1; }
-    std::puts("sampled_mtp_batch_test: ok (rows, Philox, accepted prefixes, owner isolation, and the wave row cap "
-              "against the batch window the verifier holds)");
+    std::puts("sampled_mtp_batch_test: ok (rows, Philox, accepted prefixes, owner isolation, the wave row cap against "
+              "the batch window the verifier holds, greedy seed independence, solo/shared stream equality over the "
+              "same target samples, and accepted/rejected draft facts)");
     return 0;
 }

@@ -103,6 +103,12 @@ private:
     std::vector<int32_t> mtp_next_;
     bool batch_active_ = false;
     bool witness_printed_ = false;
+    // STRATA_MTP_WITNESS=1: name, per wave, the facts a sampled-parity reading needs - the draft the drafter
+    // proposed, the target row's own sample for the same position, whether they agreed, and the sampling this
+    // owner's state carries.  Unset: nothing is printed and the lane is byte-identical to the last release.
+    bool wave_witness_ = false;
+    uint64_t wave_witness_lines_ = 0;
+    static constexpr uint64_t kWaveWitnessCap = 4096;   // a bounded log: the reading is a file, not an endless stream
     uint64_t verifier_calls_ = 0;
     uint64_t multi_owner_verifier_calls_ = 0;
     uint64_t multi_owner_verifier_rows_ = 0;
@@ -121,6 +127,15 @@ private:
     std::string err_;
     const char* refusal_ = nullptr;   // the boundary that refused the last backend call
     std::string detail_;              // the ledger counts that boundary compared, when the check had any
+
+    // Read once, like the engine's other witness switches.
+    static bool wave_witness_requested() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_MTP_WITNESS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
 
     static uint32_t pages(uint32_t cells) {
         return cells / Pool::block_cells + (cells % Pool::block_cells != 0);
@@ -530,6 +545,7 @@ public:
             std::any_of(mtp_.begin(), mtp_.end(), [](auto* m) { return m == nullptr; }) ||
             std::any_of(last_R_.begin(), last_R_.end(), [](auto* r) { return r == nullptr; }) || !reset_ || !memory_ || !run_rows_)
             throw std::invalid_argument("incompatible sampled-MTP serving adapter");
+        wave_witness_ = wave_witness_requested();
         tokens_.reserve(2 * Pool::slot_count);
         positions_.reserve(2 * Pool::slot_count);
         slots_.reserve(2 * Pool::slot_count);
@@ -680,6 +696,15 @@ public:
                 owner.next = -1;
             }
             mtp_[slot]->set_prompt_len(owner.prompt_count);
+            if (wave_witness_)
+                std::fprintf(stderr, "strata: sampled-MTP owner sampling: slot=%u generation=%llu temperature=%.6f "
+                                     "greedy=%d top_k=%d top_p=%.6f min_p=%.6f min_keep=%d penalty_last_n=%d "
+                                     "penalty_repeat=%.6f seed=%llu prompt_tokens=%u reply_start=%u\n",
+                             slot, (unsigned long long) owner.generation, (double) owner.sampling.temperature,
+                             owner.sampling.greedy ? 1 : 0, owner.sampling.top_k, (double) owner.sampling.top_p,
+                             (double) owner.sampling.min_p, owner.sampling.min_keep, owner.sampling.penalty_last_n,
+                             (double) owner.sampling.penalty_repeat, (unsigned long long) owner.sampling.seed,
+                             owner.prompt_count, owner.reply_start);
         }
         batch_active_ = true;
         error = Error::invalid_request;
@@ -854,6 +879,23 @@ public:
         for (size_t i = 0; i < results.size(); ++i) {
             const auto& group = plan.groups[i];
             const auto& result = results[i];
+            // The reading this lane is judged against asks one question per position: did the wave emit the target
+            // row's own sample, or the draft it was compared with.  Both numbers are named here, at the position
+            // the wave ran, with the sampling that owner's state carries.
+            if (wave_witness_ && wave_witness_lines_ < kWaveWitnessCap) {
+                ++wave_witness_lines_;
+                std::fprintf(stderr, "strata: sampled-MTP wave: slot=%u generation=%llu position=%lld rows=%u "
+                                     "current=%d draft=%d target_first=%d target_last=%d accepted=%d emitted=%u "
+                                     "next=%d temperature=%.6f greedy=%d penalty_last_n=%d seed=%llu\n",
+                             result.slot, (unsigned long long) result.generation, (long long) group.position,
+                             group.count, group.current, group.draft, targets_[(size_t) group.first],
+                             targets_[(size_t) group.first + result.accepted_rows - 1],
+                             result.accepted_draft ? 1 : 0, result.emitted_count, result.next,
+                             (double) owners_[result.slot].sampling.temperature,
+                             owners_[result.slot].sampling.greedy ? 1 : 0,
+                             owners_[result.slot].sampling.penalty_last_n,
+                             (unsigned long long) owners_[result.slot].sampling.seed);
+            }
             if (group.count == 2 && last_multi_owner_slots_[result.slot]) {
                 ++multi_owner_draft_attempts_;
                 ++multi_owner_draft_attempts_by_slot_[result.slot];
@@ -942,6 +984,9 @@ public:
             std::fflush(stderr);
             witness_printed_ = true;
         }
+        if (wave_witness_)
+            std::fprintf(stderr, "strata: sampled-MTP wave witness lines=%llu cap=%llu\n",
+                         (unsigned long long) wave_witness_lines_, (unsigned long long) kWaveWitnessCap);
         return true;
     }
     void set_eos_ids(const int32_t* ids, size_t count) {
