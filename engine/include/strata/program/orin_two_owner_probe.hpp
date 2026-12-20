@@ -12,17 +12,30 @@ namespace strata::program::orin_two_owner {
 
 // Check the name and value, not truthiness: some backend hooks act on presence.
 // The runner must additionally start with a clean environment (see the recipe).
-inline bool environment_entry_allowed(std::string_view entry) {
+//
+// sampled_mtp_lane is the launch that asked for --orin-shared-mtp-batch.  Only that lane reads STRATA_MTP_WITNESS
+// (orin_shared_mtp_cuda.hpp reads it once, at adapter construction, and prints nothing unless it is exactly "1"), so only
+// that lane admits it, and only in the two values that lane understands: "1" states that the wave witness is wanted, "0"
+// states that this launch will not print it.  The witness decides nothing and emits no token - it names, per wave, the
+// draft the drafter proposed and the target row's own sample for the same position - so it is admitted as a measurement,
+// not as a knob.  Every other STRATA_* or CUBLAS_* override stays refused, on this lane and on every other one, with the
+// same words as before, and a witness value that is neither "1" nor "0" is refused rather than guessed at.
+inline bool environment_entry_allowed(std::string_view entry, bool sampled_mtp_lane) {
     const auto eq = entry.find('=');
     if (eq == entry.npos) return false;
     const auto name = entry.substr(0, eq), value = entry.substr(eq + 1);
     if (name == "STRATA_MEM_ADMIT") return value == "strict";
     if (name == "STRATA_PREFILL_CPU_SHARE") return value == "0";
     if (name == "STRATA_MEM_RESERVE_GIB") return value == "8";
+    if (name == "STRATA_MTP_WITNESS") return sampled_mtp_lane && (value == "1" || value == "0");
     if (name.substr(0, 7) == "STRATA_" || name.substr(0, 7) == "CUBLAS_") return false;
     if (name.substr(0, 5) == "CUDA_") return name == "CUDA_VISIBLE_DEVICES";
     return true;
 }
+
+// The serial shared-KV serving lane and the two-owner/four-slot probes keep the rule exactly as it was: they do not
+// read the wave witness, so they do not admit it.
+inline bool environment_entry_allowed(std::string_view entry) { return environment_entry_allowed(entry, false); }
 
 // The CUDA driver gives no hard bound for streams, graph instantiation or
 // lazy backend initialization. The four 256 MiB phase allowances form one

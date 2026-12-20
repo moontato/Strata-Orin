@@ -3872,9 +3872,14 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 int main(int argc, char** argv) {
 #endif
     bool orin_shared_requested = false;
-    for (int i = 1; i < argc; ++i)
+    // The one launch that reads the sampled-MTP wave witness: the explicit batch lane.  The environment rule below is
+    // narrowed to it, so the serial shared-KV lane and the owner probes stay exactly as they were.
+    bool sampled_mtp_lane = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--orin-shared-kv") == 0 ||
             std::strcmp(argv[i], "--orin-shared-mtp-batch") == 0) orin_shared_requested = true;
+        if (std::strcmp(argv[i], "--orin-shared-mtp-batch") == 0) sampled_mtp_lane = true;
+    }
 #ifdef STRATA_ORIN_SHARED_PROBE
     // Keep monitoring through teardown, including owners, weights and CUDA views.
     std::optional<strata::program::orin_shared_serve_guard::HostWatchdog> orin_host_guard;
@@ -3892,7 +3897,7 @@ int main(int argc, char** argv) {
             std::strcmp(argv[i], "--orin-four-slot-probe") == 0) early_owner_probe = true;
     if (early_owner_probe || orin_shared_requested) {
         for (char** e = environ; *e; ++e) {
-            if (!strata::program::orin_two_owner::environment_entry_allowed(*e)) {
+            if (!strata::program::orin_two_owner::environment_entry_allowed(*e, sampled_mtp_lane)) {
                 const std::string_view entry(*e);
                 const std::string name(entry.substr(0, entry.find('=')));
                 // Own-only builds record switches inserted by their static initializer;

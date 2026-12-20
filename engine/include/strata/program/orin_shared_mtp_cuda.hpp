@@ -132,7 +132,10 @@ private:
     static bool wave_witness_requested() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_MTP_WITNESS");
-            return v != nullptr && std::atoi(v) != 0;
+            // The two values the closed-profile guard admits, read the same way here: exactly "1" turns the witness on,
+            // anything else (unset, "0", "1x", "2") leaves the lane silent, so a stray value cannot turn a measurement on
+            // by accident and cannot turn it on twice.
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
         return on;
     }

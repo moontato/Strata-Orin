@@ -648,6 +648,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(orin_expert_route_test tests/core/orin_expert_route_test.cpp)
   target_include_directories(orin_expert_route_test PRIVATE include)
   add_test(NAME orin_expert_route_test COMMAND orin_expert_route_test)
+  # The closed Orin profile's environment rule, run against the environment the sampled-MTP harness really launches with:
+  # the wave witness admitted only on the lane that reads it and only as 1 or 0, everything else refused as it always was
+  # (header-only, no GPU).
+  add_executable(orin_launch_environment_test tests/program/orin_launch_environment_test.cpp)
+  target_include_directories(orin_launch_environment_test PRIVATE include)
+  add_test(NAME orin_launch_environment_test COMMAND orin_launch_environment_test)
   # #5822: the batch indexer append names the predicate that failed, with its values (header-only, no GPU)
   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
   target_include_directories(qsa_batch_check_test PRIVATE include)

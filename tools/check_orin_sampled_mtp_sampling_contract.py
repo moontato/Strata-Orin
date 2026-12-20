@@ -69,7 +69,10 @@ def main():
     # 1  opt-in, read once, silent when the variable is unset.
     gate = block(adapter, "static bool wave_witness_requested()", "\n    }")
     need('getenv("STRATA_MTP_WITNESS")' in gate, "the wave witness is not read from STRATA_MTP_WITNESS")
-    need("v != nullptr && std::atoi(v) != 0" in gate, "the wave witness is not off when the variable is unset")
+    need("v != nullptr && v[0] == '1' && v[1] == '\\0'" in gate,
+         "the wave witness is not on for exactly the value 1, which is the value the closed Orin profile admits")
+    need("atoi" not in gate, "the wave witness is parsed loosely again, so 1x or 2 would turn a measurement on")
+    need("getenv(\"STRATA_MTP_WITNESS\")" in gate, "the wave witness no longer reads the variable the profile admits")
     need("static const bool on" in gate, "the wave witness re-reads its switch instead of reading it once")
     need("wave_witness_ = wave_witness_requested();" in adapter, "the adapter never arms the wave witness")
     need("bool wave_witness_ = false;" in adapter, "the wave witness is not off by default in the adapter")
