@@ -180,6 +180,33 @@ void sampled_results_preserve_the_wire_occupancy_contract() {
     check(!to_wave_output(malformed, 100, 0, first.produced, 100, rejected));
 }
 
+void prompt_tail_rows_are_serial_but_decode_keeps_real_multi_owner_waves() {
+    using namespace strata::core::sampled_mtp;
+    const PromptTailRow tails[] = {{0, 279, 33}, {1, 608, 35}};
+    std::vector<PromptTailRow> observed;
+    check(run_prompt_tail_rows_serial(tails, 2, [&](const PromptTailRow& row) {
+        observed.push_back(row); // one callback is one single-owner verifier call
+        return true;
+    }));
+    check(observed.size() == 2 && observed[0].slot == 0 && observed[0].token == 279 && observed[0].position == 33);
+    check(observed[1].slot == 1 && observed[1].token == 608 && observed[1].position == 35);
+    check(run_prompt_tail_rows_serial(nullptr, 0, [](const PromptTailRow&) { return false; }));
+    check(!run_prompt_tail_rows_serial(nullptr, 1, [](const PromptTailRow&) { return true; }));
+
+    size_t calls = 0;
+    check(!run_prompt_tail_rows_serial(tails, 2, [&](const PromptTailRow&) { return ++calls < 2; }));
+    check(calls == 2); // a refusal stops before another owner's tail is submitted
+
+    const OwnerInput owners[] = {{0, 1, 38, 279, 2763, 8, 0x534D5450, true},
+                                 {1, 2, 40, 608, 391, 8, 0x534D5451, true}};
+    Plan plan;
+    strata::core::sampled_mtp::Error error{};
+    check(make_plan(owners, 2, 65536, wave_row_capacity(2), nullptr, 0, plan, error));
+    check(plan.rows.size() == 4 && plan.groups.size() == 2);
+    check(plan.rows[0].slot == 0 && plan.rows[1].slot == 0 &&
+          plan.rows[2].slot == 1 && plan.rows[3].slot == 1);
+}
+
 void terminal_and_last_output_boundaries_reach_wire_output() {
     using strata::core::sampled_mtp::Error;
     using strata::core::sampled_mtp::OwnerInput;
@@ -318,6 +345,7 @@ void stale_cancel_and_unverified_wave_fail_closed() {
 int main() {
     parser_is_strict_and_sampler_state_is_per_owner();
     sampled_results_preserve_the_wire_occupancy_contract();
+    prompt_tail_rows_are_serial_but_decode_keeps_real_multi_owner_waves();
     terminal_and_last_output_boundaries_reach_wire_output();
     batch_protocol_prefills_then_emits_only_verified_owner_tokens();
     cancellation_is_generation_scoped_and_does_not_stop_survivor();

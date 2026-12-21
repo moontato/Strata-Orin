@@ -445,9 +445,7 @@ private:
         return true;
     }
     bool final_prompt_rows(const std::array<bool, Pool::slot_count>& needs_final, bool& ready) {
-        std::vector<int> rows;
-        std::vector<int32_t> tokens;
-        std::vector<int64_t> positions;
+        std::vector<sampled::PromptTailRow> rows;
         std::array<uint32_t, Pool::slot_count> ends{};
         std::array<bool, Pool::slot_count> needed{};
         for (unsigned slot = 0; slot < owners_.size(); ++slot) {
@@ -460,55 +458,62 @@ private:
                 return refuse("adapter: final prompt row page ledger", ledger_detail(slot, pos));
             ends[slot] = pos + 1;
             needed[slot] = true;
-            rows.push_back((int) slot);
-            tokens.push_back(owner.prompt.back());
-            positions.push_back(pos);
+            rows.push_back(sampled::PromptTailRow{slot, owner.prompt.back(), (int64_t) pos});
         }
         if (rows.empty()) { ready = true; return true; }
         if (!reserve_pages(ends, needed)) return false;
         std::vector<std::pair<unsigned, uint32_t>> grew;
         if (!commit_reserved_maps(ends, needed, grew)) return false;
-        for (unsigned slot = 0; slot < owners_.size(); ++slot)
-            if (needed[slot]) set_sampling(slot, true);
-        std::vector<int32_t> target(rows.size(), -1);
-        if (!run_rows_(rows.data(), (int) rows.size(), tokens.data(), positions.data(), target.data(), err_)) {
-            refuse("adapter: target prompt row refused", ledger_report(grew));
-            restore_ledgers(grew);
-            return false;
-        }
-        note_verifier_rows(rows.data(), (int) rows.size());
-        keep_.assign(owners_.size(), 0);
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const unsigned slot = (unsigned) rows[i];
-            keep_[slot] = 1;
-            if (target[i] < 0 || target[i] >= vocab_ || !save_residual(slot, verifier_.final_R_all(), (uint32_t) i)) {
-                refuse("adapter: target prompt row output or residual", ledger_report(grew));
-                restore_ledgers(grew);
+        auto pending_grew = grew;
+        auto forget_committed = [&](unsigned slot) {
+            pending_grew.erase(std::remove_if(pending_grew.begin(), pending_grew.end(),
+                                              [slot](const auto& item) { return item.first == slot; }),
+                                pending_grew.end());
+        };
+        const bool rows_ok = sampled::run_prompt_tail_rows_serial(rows.data(), rows.size(), [&](const auto& row) {
+            const int slot = (int) row.slot;
+            set_sampling(row.slot, true);
+            int32_t target = -1;
+            if (!run_rows_(&slot, 1, &row.token, &row.position, &target, err_)) {
+                refuse("adapter: target prompt row refused", ledger_report(pending_grew));
+                restore_ledgers(pending_grew);
                 return false;
             }
-        }
-        if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) {
-            refuse("adapter: prompt row commit refused", ledger_report(grew));
-            restore_ledgers(grew);
-            return false;
-        }
-        for (size_t i = 0; i < rows.size(); ++i) {
-            auto& owner = owners_[(unsigned) rows[i]];
-            owner.history.push_back(owner.prompt.back());
-            owner.next = target[i];
+            note_verifier_rows(&slot, 1);
+            keep_.assign(owners_.size(), 0);
+            keep_[row.slot] = 1;
+            if (target < 0 || target >= vocab_ || !save_residual(row.slot, verifier_.final_R_all(), 0)) {
+                refuse("adapter: target prompt row output or residual", ledger_report(pending_grew));
+                restore_ledgers(pending_grew);
+                return false;
+            }
+            if (!verifier_.commit_slot_prefixes(keep_.data(), err_)) {
+                refuse("adapter: prompt row commit refused", ledger_report(pending_grew));
+                restore_ledgers(pending_grew);
+                return false;
+            }
+            auto& owner = owners_[row.slot];
+            owner.history.push_back(row.token);
+            owner.next = target;
             owner.next_ready = true;
             owner.prefill_pos = owner.prompt_count;
-            // The committed prefix and the ledger are the same count now, or this owner's page ledger no longer
-            // describes what its rows wrote.
-            if (pool_.cells(owner.handle) != owner.history.size())
-                return refuse("adapter: prompt row ledger after the verifier commit",
-                              ledger_detail((unsigned) rows[i], (uint32_t) owner.history.size()));
-        }
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const unsigned slot = (unsigned) rows[i];
-            const int32_t token = owners_[slot].next;
-            const float* residual = verifier_.final_R_all() + (size_t) i * (size_t) hcn_;
-            if (!launch_one_chain(slot, 1, &token, positions[i], 0, residual)) return false;
+            // Once the one-row prefix is fenced, it must not be rolled back with later owners' uncommitted rows.
+            forget_committed(row.slot);
+            if (pool_.cells(owner.handle) != owner.history.size()) {
+                refuse("adapter: prompt row ledger after the verifier commit",
+                       ledger_detail(row.slot, (uint32_t) owner.history.size()));
+                restore_ledgers(pending_grew);
+                return false;
+            }
+            return true;
+        });
+        if (!rows_ok) return false;
+        if (!pending_grew.empty())
+            return refuse("adapter: prompt row ledger retained an uncommitted map", ledger_report(pending_grew));
+        for (const auto& row : rows) {
+            auto& owner = owners_[row.slot];
+            const int32_t token = owner.next;
+            if (!launch_one_chain(row.slot, 1, &token, row.position, 0, last_R_[row.slot])) return false;
         }
         ready = true;
         return true;

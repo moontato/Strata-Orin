@@ -31,6 +31,20 @@ ARGS = [
 ]
 
 
+def check_prompt_tail_shape(engine):
+    batch = (engine / 'include/strata/program/orin_shared_mtp_cuda.hpp').read_text()
+    start = batch.index('bool final_prompt_rows(')
+    end = batch.index('bool drop_owner(', start)
+    prompt_tail = batch[start:end]
+    assert 'run_prompt_tail_rows_serial(rows.data(), rows.size()' in prompt_tail
+    assert 'run_rows_(&slot, 1, &row.token, &row.position, &target, err_)' in prompt_tail
+    assert 'run_rows_(rows.data(), (int) rows.size()' not in prompt_tail
+    assert 'verifier_.commit_slot_prefixes(keep_.data(), err_)' in prompt_tail
+    decode = batch[batch.index('bool decode_batch_wave('):batch.index('bool finish_run(', batch.index('bool decode_batch_wave('))]
+    assert 'sampled::make_plan' in decode
+    assert 'run_rows_(slots_.data(), (int) slots_.size()' in decode
+
+
 def check_graph_witness_scope(engine):
     source = (engine / 'src/program/generate.cpp').read_text()
     assert 'STRATA_ORIN_SERVE_GRAPH_WITNESS' not in source
@@ -54,6 +68,7 @@ def check_graph_witness_scope(engine):
 def main():
     engine = Path(__file__).resolve().parents[1] / 'engine'
     check_graph_witness_scope(engine)
+    check_prompt_tail_shape(engine)
     with tempfile.TemporaryDirectory(prefix='orin-serve-launch-') as scratch:
         source, binary = (Path(scratch) / name for name in ('probe.cpp', 'probe'))
         source.write_text(TEST)
@@ -90,7 +105,7 @@ def main():
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:
             result = subprocess.run([binary, *bad], capture_output=True, timeout=5)
             assert result.returncode == 2 and not result.stdout and not result.stderr, result
-    print('Orin serving launch profile and opt-in graph-witness fence ordering passed')
+    print('Orin serving launch profile, prompt-tail isolation and opt-in graph-witness fence ordering passed')
 
 
 if __name__ == '__main__':

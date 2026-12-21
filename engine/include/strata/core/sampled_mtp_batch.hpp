@@ -44,6 +44,22 @@ struct Group {
     uint32_t remaining = 0;
 };
 
+// Prompt-tail rows deliberately run through the qualified one-owner verifier shape. A caller may still batch the
+// decode wave below; this keeps owner prompt initialization independent of how many other owners joined the request.
+struct PromptTailRow {
+    uint32_t slot = 0;
+    int32_t token = -1;
+    int64_t position = -1;
+};
+
+template<class RunOne>
+inline bool run_prompt_tail_rows_serial(const PromptTailRow* rows, size_t count, RunOne&& run_one) {
+    if (count && rows == nullptr) return false;
+    for (size_t i = 0; i < count; ++i)
+        if (!run_one(rows[i])) return false;
+    return true;
+}
+
 struct Plan {
     std::vector<Row> rows;
     std::vector<Group> groups;
