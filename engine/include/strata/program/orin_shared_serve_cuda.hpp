@@ -4,6 +4,9 @@
 #include "strata/program/orin_four_slot_cuda.hpp"
 #include "strata/program/orin_shared_serve.hpp"
 #include "strata/program/orin_shared_serve_checkpoints.hpp"
+#ifdef STRATA_ORIN_CANONICAL_BOUNDARY_EXPERIMENT
+#include "strata/program/orin_canonical_boundary_experiment.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -153,6 +156,10 @@ class Adapter {
                 orin_four_slot::failstop("checkpoint suffix page identity changed");
         }
         if (!pool_.checkpoint_restore(owner.handle, run_checkpoint_.cells, ticket)) return false;
+        // Keep the receipt in logical-page order through identity validation;
+        // replay accounting uses binary_search after the restore reservation.
+        if (suffix_pages)
+            std::sort(run_checkpoint_.released_pages.get(), run_checkpoint_.released_pages.get() + suffix_pages);
         MapTransaction tx(pool_, ticket);
         if (target_pages < old_pages) tx.clear_suffix(*views_[slot], old_pages, staging_);
         if (!restore_checkpoint_(slot, *views_[slot], saved->ids, saved->gdn, saved->ple, saved->tails,
@@ -371,8 +378,6 @@ public:
                                     run_checkpoint_.released_pages[i]))
                         orin_four_slot::failstop("checkpoint suffix page identity missing");
                 }
-                std::sort(run_checkpoint_.released_pages.get(),
-                          run_checkpoint_.released_pages.get() + suffix_pages);
             }
             run_checkpoint_.released_page_count = suffix_pages;
         }
@@ -394,7 +399,14 @@ public:
         if (pos != owner.history.size() || pos >= length) return false;
         completed = pos == length - 1;
         if (completed) return grow_step(slot, prompt_.back());
+#ifdef STRATA_ORIN_CANONICAL_BOUNDARY_EXPERIMENT
+        const auto boundary = orin_boundary_experiment::next(pos, length, chunk_, true);
+        if (boundary.op == orin_boundary_experiment::Op::invalid) return false;
+        if (boundary.op == orin_boundary_experiment::Op::verify) return grow_step(slot, prompt_[pos]);
+        const uint32_t end = boundary.end;
+#else
         const uint32_t end = pos + std::min(chunk_, length - 1 - pos);
+#endif
         Pool::Ticket ticket;
         if (!check_memory("before serving prefill") || !pool_.grow(owner.handle, end, ticket)) return false;
         MapTransaction tx(pool_, ticket);
