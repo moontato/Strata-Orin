@@ -381,6 +381,8 @@ class Lifecycle:
                               'reused': event.reused, 'generated': event.generated, 'occupied': event.occupied,
                               'tokens': tokens, 'submitted_prompt': list(item['prompt'])}
                     results.append(result)
+                # The wire only accepts drops after the whole batch becomes idle.
+                for item in prepared:
                     if item['ephemeral']:
                         self._client.drop(item['wire'], self._io)
                         del self._owners[item['key']]
