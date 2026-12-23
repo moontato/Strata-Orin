@@ -182,12 +182,15 @@ inline bool write_line(std::ostream& output, const std::string& line) {
 }
 
 // Backend contract:
-//   create(slot, generation_out), drop(slot, generation),
+//   create(slot, generation_out), drop(slot, generation), attach_images(slot, generation, count, clause, error_out,
+//   reply_out),
 //   preflight_batch(requests, capacity, vocab, error_out, reused_by_slot),
 //   prefill_batch_unit(all_prompts_ready_out), decode_batch_wave(outputs),
 //   finish_run(slot, generation, occupied), cancel_generation(slot, generation),
 //   finish_batch(), shutdown_fence().
 // preflight_batch validates every member and page budget atomically, then copies every prompt/sampler value it needs.
+// attach_images records the pictures one lease names, with the clause already checked by the parser, and is only
+// accepted while no batch is active.  A member with no attached picture has no plan and stays in the text-only lane.
 // prefill_batch_unit performs one bounded all-owner unit and fences before returning. decode_batch_wave returns only
 // verified committed tokens; it may return one or two per active owner. Cancellation is generation-scoped and fences
 // that owner's in-flight MTP work before releasing its lease. shutdown_fence() drains all remaining work before quit/EOF
@@ -294,6 +297,24 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
                     !write_line(output, "S_DROP " + std::to_string(request.slot) + " " + std::to_string(request.generation)))
                     return refuse("pump: owner drop refusal or drop frame write");
                 continue;
+            }
+            if (request.kind == strata::program::orin_shared_serve::Request::Kind::images) {
+                if constexpr (!strata::program::orin_shared_serve::takes_pictures_v<Backend>) {
+                    if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: picture frame on a lane with no picture support");
+                    continue;
+                } else {
+                    std::string reply;
+                    Error error = Error::invalid_request;
+                    if (!backend.attach_images(request.slot, request.generation, request.image_count, request.image_clause,
+                                               error, reply) || reply.empty()) {
+                        if (!strata::program::orin_shared_serve::valid_error(error) ||
+                            !write_line(output, std::string("S_ERR ") + strata::program::orin_shared_serve::error_name(error)))
+                            return refuse("pump: picture attach error name or write");
+                        continue;
+                    }
+                    if (!write_line(output, reply)) return refuse("pump: picture attach frame write");
+                    continue;
+                }
             }
             if (!write_line(output, "S_ERR invalid_request")) return refuse("pump: unsupported request rejection write");
             continue;

@@ -2,25 +2,32 @@
 #pragma once
 
 #include "strata/program/orin_four_slot_probe.hpp"
+#include "strata/program/orin_shared_vision.hpp"
 
 #include <cstdint>
 #include <istream>
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace strata::program::orin_shared_serve {
+namespace vision = strata::program::orin_shared_vision;
 
 enum class Status { quit, idle_eof, fatal };
 enum class Error { stale, prefix, capacity, invalid_request };
 struct Request {
-    enum class Kind { invalid, quit, create, drop, run } kind = Kind::invalid;
+    enum class Kind { invalid, quit, create, drop, images, run } kind = Kind::invalid;
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t max_new = 0;
     uint32_t prompt_tokens = 0;
     // Views the parser's bounded line; valid only until the next line is read.
     std::string_view prompt_csv;
+    // S_IMG: the pictures this lease names for its next run.  The clause is checked here, before any backend
+    // sees it, so an adapter never has to trust a grid or an id that the protocol already refuses.
+    uint32_t image_count = 0;
+    std::string_view image_clause;
 };
 
 inline bool parse_request(std::string_view line, Request& out) {
@@ -52,6 +59,15 @@ inline bool parse_request(std::string_view line, Request& out) {
         return true;
     }
     std::string_view count;
+    if (op == "S_IMG") {
+        if (!field(count) || !orin_four_slot::number(count, out.image_count) || !out.image_count ||
+            out.image_count > vision::kMaxImagesPerOwner || line.empty()) return false;
+        std::vector<vision::ImageSource> sources;
+        if (!vision::parse_image_clause(line, sources) || sources.size() != out.image_count) return false;
+        out.image_clause = line;
+        out.kind = Request::Kind::images;
+        return true;
+    }
     if (op != "S_RUN" || !field(count) || !orin_four_slot::number(count, out.max_new) || !out.max_new || line.empty()) return false;
     out.prompt_csv = line;
     for (std::string_view token = line;;) {
@@ -66,6 +82,17 @@ inline bool parse_request(std::string_view line, Request& out) {
     out.kind = Request::Kind::run;
     return true;
 }
+
+// A backend that predates pictures has no attach_images; the pumps then refuse the frame instead of failing to
+// compile.  A backend that has it is called with the clause exactly as the parser checked it.
+template<class Backend, class = void> struct takes_pictures : std::false_type {};
+template<class Backend>
+struct takes_pictures<Backend, std::void_t<decltype(std::declval<Backend&>().attach_images(
+    std::declval<uint32_t&>(), std::declval<uint64_t&>(), std::declval<uint32_t&>(), std::declval<std::string_view>(),
+    std::declval<Error&>(), std::declval<std::string&>()))>> : std::true_type {};
+
+template<class Backend>
+inline constexpr bool takes_pictures_v = takes_pictures<Backend>::value;
 
 inline bool valid_error(Error error) {
     return error == Error::stale || error == Error::prefix || error == Error::capacity || error == Error::invalid_request;
@@ -106,6 +133,10 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 // performs exactly one bounded, committed unit. decode commits at most one token.
 // cancel_generation clears, fences, and drops that generation; shutdown_fence
 // drains all backend work. All methods return false/failure on error.
+// Pictures arrive before the run that uses them: attach_images(slot, gen, count, clause, error_out, reply_out)
+// records the pictures this lease names, with the clause already checked by the parser.  The run's preflight is
+// what matches them against the prompt's <|image_pad|> cells.  A lease with no attached picture has no plan, and
+// every frame of such a run stays in the text-only lane.
 template<class Backend>
 Status pump(std::istream& input, std::ostream& output, Backend& backend,
            uint32_t capacity, int64_t vocab, size_t line_limit) {
@@ -137,6 +168,24 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (!backend.drop(request.slot, request.generation) ||
                 !write_line(output, "S_DROP " + std::to_string(request.slot) + " " + std::to_string(request.generation))) return Status::fatal;
             continue;
+        }
+        if (request.kind == Request::Kind::images) {
+            if constexpr (!takes_pictures_v<Backend>) {
+                // This backend was built before pictures existed on this lane: the frame is refused, and the text-only
+                // protocol it does answer is untouched.
+                if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+                continue;
+            } else {
+                std::string reply;
+                Error error = Error::invalid_request;
+                if (!backend.attach_images(request.slot, request.generation, request.image_count, request.image_clause,
+                                           error, reply)) {
+                    if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
+                    continue;
+                }
+                if (!write_line(output, reply)) return Status::fatal;
+                continue;
+            }
         }
 
         if (request.prompt_tokens > capacity || request.max_new > capacity - request.prompt_tokens) {

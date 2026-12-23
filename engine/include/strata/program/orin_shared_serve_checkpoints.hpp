@@ -26,9 +26,13 @@ struct ServingCheckpointRecord {
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
     int64_t next = -1;
     uint64_t stamp = 0;
+    // The pictures these cells hold, in prompt order.  A record with no picture holds none; a record taken over a
+    // picture names it, and reuse across that picture needs the same identity.  The ledger stores them; only the
+    // serving adapter compares them, so a text-only chain carries empty vectors and the same bytes it did.
+    std::vector<uint64_t> image_keys;
 
     size_t bytes() const {
-        return ids.capacity() * sizeof(int32_t) + pages.capacity() * sizeof(uint32_t) +
+        return ids.capacity() * sizeof(int32_t) + pages.capacity() * sizeof(uint32_t) + image_keys.capacity() * sizeof(uint64_t) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity();
     }
 };
@@ -44,6 +48,7 @@ struct ServingCheckpointSelection {
     uint32_t cells = 0;
     uint32_t freed_pages = 0;
     std::vector<uint32_t> pages;
+    std::vector<uint64_t> image_keys;   // what those cells hold, carried to the caller that judges reuse
 };
 
 enum class ServingCheckpointSave { none, exact, new_record };
@@ -84,7 +89,7 @@ public:
             if (r.ids.empty() || r.ids.size() != r.cells || r.pages.size() != pages(r.cells)) return false;
             if (r.cells >= current_cells || r.ids.size() > prompt.size()) continue;
             if (std::equal(r.ids.begin(), r.ids.end(), prompt.begin()))
-                out = ServingCheckpointSelection{r.cells, pages(current_cells) - pages(r.cells), r.pages};
+                out = ServingCheckpointSelection{r.cells, pages(current_cells) - pages(r.cells), r.pages, r.image_keys};
         }
         return out.cells != 0;
     }

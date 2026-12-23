@@ -4,6 +4,7 @@
 #include "strata/program/orin_four_slot_cuda.hpp"
 #include "strata/program/orin_shared_serve.hpp"
 #include "strata/program/orin_shared_serve_checkpoints.hpp"
+#include "strata/program/orin_shared_vision.hpp"
 #ifdef STRATA_ORIN_CANONICAL_BOUNDARY_EXPERIMENT
 #include "strata/program/orin_canonical_boundary_experiment.hpp"
 #endif
@@ -12,10 +13,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <string_view>
 #include <utility>
@@ -39,12 +42,42 @@ using orin_shared_serve::ServingCheckpointSelection;
 // publishing ledger/history; next_out is the next greedy choice, not a token
 // already evaluated. memory(label) checks headroom; witness reports a fenced
 // growth after publication (never use it to dispatch work or produce wire output).
+//
+// Pictures are the caller's resources too: PicturePaths names the directory the engine reads <id>.sve1 from and the
+// model's embedding width those rows must match.  An empty directory keeps the lane text-only: no S_IMG frame is
+// ever accepted, no device buffer is allocated, and every frame of every run is the one it was before pictures.
 template<class Reset, class Prefill, class Step, class Memory, class Witness>
 class Adapter {
+  public:
+    // Where the engine reads the picture rows a lease names: <dir>/<id>.sve1, each one the post-projection rows of
+    // one picture, n_embd wide.  An empty dir means this engine takes no picture: S_IMG is refused, no picture
+    // buffer is ever allocated, and the lane runs exactly as it did before pictures existed.
+    // What one unit of a picture run needs from the caller's model code: the rows to embed in place of the
+    // placeholder cells, and this owner's (t, h, w) table for the cells of the run.  The adapter fills it before it
+    // calls the prefill or step callback and clears it after, so a callback's signature - and every caller that does
+    // not use pictures - is exactly what it was.
+    using PictureHandoff = orin_shared_vision::Handoff;   // the model side's view of the unit's pictures
+
+    struct PicturePaths {
+        std::string dir;
+        int32_t n_embd = 0;
+        PictureHandoff* handoff = nullptr;   // filled for the units of a picture run; null: nothing is handed over
+    };
+
+  private:
     struct Owner {
         Pool::Handle handle;
         std::vector<int64_t> history;
         int64_t next = -1;
+    };
+    // The pictures one lease names for its next run: the grids from the wire, the rows read from the engine's
+    // picture directory, and one identity per picture.
+    struct Attached {
+        std::vector<orin_shared_vision::ImageSource> sources;
+        std::vector<orin_shared_vision::ImageRecord> records;
+        std::vector<float> embeddings;
+        std::vector<uint64_t> keys;
+        bool attached = false;
     };
     struct RunCheckpoint {
         bool selected = false;
@@ -71,17 +104,66 @@ class Adapter {
     Memory memory_;
     Witness witness_;
     std::vector<int32_t> staging_;
+    PicturePaths pictures_;
+    std::array<Attached, Pool::slot_count> attached_{};
+    std::array<orin_shared_vision::Ledger, Pool::slot_count> committed_{};   // pictures each lease's cells hold
+    orin_shared_vision::Plan plan_{};                                        // this run's plan
+    // One unit's picture hand-off: host rows indexed by cell (null where the cell is text) and the owner's host
+    // (t, h, w) table.  The adapter never uploads them itself; the native callback copies them into the device
+    // staging it already owns, exactly as the reference vision request does.
+    std::vector<int64_t> picture_rows_host_;
+    uint32_t picture_row_first_ = 0;
+    uint32_t picture_row_count_ = 0;
     std::array<Owner, Pool::slot_count> owners_{};
     std::vector<int64_t> prompt_;
     Pool::Handle run_{};
     RunCheckpoint run_checkpoint_{};
     uint32_t limit_ = 0;
+    uint32_t reused_cells_ = 0;
     int64_t vocab_ = 0;
     std::optional<ServingCheckpointManager> checkpoints_;
     CheckpointAdmission admit_checkpoint_;
     CheckpointSave save_checkpoint_;
     CheckpointRestore restore_checkpoint_;
     static constexpr uint32_t chunk_ = 1024;
+    // Put this run's pictures in front of the callback that is about to run a unit of them, then take them back.
+    // A run with no picture hands over nothing, and a caller that asked for no handoff notices nothing: every
+    // text-only call stays exactly the call it has always been.
+    bool offer_pictures() {
+        if (!pictures_.handoff) return !plan_.active();
+        if (!plan_.active()) { *pictures_.handoff = PictureHandoff{}; return true; }
+        if (!prepare_picture_rows()) return false;
+        *pictures_.handoff = PictureHandoff{picture_rows_host_.data(), picture_row_first_, picture_row_count_,
+                                            plan_.table.data(), plan_.range_end + 1};
+        return true;
+    }
+    void withdraw_pictures() { if (pictures_.handoff) *pictures_.handoff = PictureHandoff{}; }
+
+    void clear_pictures(uint32_t slot) {
+        attached_[slot] = {};
+        committed_[slot].clear();
+    }
+
+    // Prepared once per unit: the picture rows stay put for the whole run, so the same hand-off serves every chunk.
+    bool prefill_unit_prepare() {
+        if (!plan_.active()) return true;
+        if (!picture_rows_host_.empty()) return true;
+        return prepare_picture_rows();
+    }
+
+    // The rows this run embeds in place of its placeholder cells, indexed from the first picture cell.
+    bool prepare_picture_rows() {        picture_rows_host_.clear();
+        picture_row_first_ = picture_row_count_ = 0;
+        if (!plan_.active()) return true;
+        picture_row_first_ = plan_.spans.front().begin;
+        picture_row_count_ = plan_.spans.back().end - picture_row_first_;
+        picture_rows_host_.assign(picture_row_count_, 0);
+        for (uint32_t cell = picture_row_first_; cell < picture_row_first_ + picture_row_count_; ++cell) {
+            const float* row = plan_.rows[cell];
+            picture_rows_host_[cell - picture_row_first_] = row ? reinterpret_cast<int64_t>(row) : 0;
+        }
+        return true;
+    }
 
     static uint32_t pages(uint32_t cells) {
         return cells / Pool::block_cells + (cells % Pool::block_cells != 0);
@@ -100,6 +182,9 @@ class Adapter {
         run_ = {};
         prompt_.clear();
         run_checkpoint_ = {};
+        plan_ = {};
+        picture_rows_host_.clear();
+        picture_row_first_ = picture_row_count_ = 0;
     }
     void clear_slot(uint32_t slot, MapTransaction& tx) {
         auto& s = *views_[slot];
@@ -206,6 +291,20 @@ class Adapter {
         }
         if (!save_checkpoint_(slot, *views_[slot], record.ids, record.gdn, record.ple, record.tails,
                             record.dead, record.block_pos)) return false;
+        // A record names the pictures its cells hold.  A target that falls inside a picture is not saved at all:
+        // half a picture's cells are not a prefix anything could restore, and refusing the save keeps the chain
+        // honest rather than storing a record reuse would have to reject later.
+        {
+            // committed_[slot] was set when this run finished: it is what these cells hold.  Naming it here is the
+            // record's picture identity; re-adding this run's plan would name a picture twice.
+            bool splits = false;
+            if (!orin_shared_vision::pictures_under_checkpoint(committed_[slot], cells, record.image_keys, splits)) {
+                std::fprintf(stderr, "strata: Orin serving checkpoint target slot=%u generation=%llu cells=%u falls "
+                                     "inside a picture: that target is not saved\n", slot,
+                             (unsigned long long) gen, cells);
+                return true;
+            }
+        }
         const uint32_t saved_pages = (uint32_t) record.pages.size();
         const auto removed = checkpoints_->insert(slot, std::move(record));
         for (const auto gone : removed)
@@ -229,8 +328,10 @@ class Adapter {
         const auto nonidentity = tx.install(*views_[slot], old_pages, staging_);
         count_checkpoint_reuse(ticket, old_pages, new_pages);
         int64_t next = -1;
-        if (!step_(slot, *views_[slot], token, pos, next) || next < 0 || next >= vocab_)
-            tx.fail("serving step result");
+        if (!offer_pictures()) tx.fail("serving picture hand-off refused before a step");
+        const bool stepped = step_(slot, *views_[slot], token, pos, next);
+        withdraw_pictures();
+        if (!stepped || next < 0 || next >= vocab_) tx.fail("serving step result");
         tx.finish();
         owner.history.push_back(token);
         owner.next = next;
@@ -240,9 +341,9 @@ class Adapter {
 public:
     Adapter(Pool& pool, const std::array<SessionState*, Pool::slot_count>& views,
             Reset reset, Prefill prefill, Step step, Memory memory, Witness witness,
-            std::vector<int32_t> staging = {})
+            std::vector<int32_t> staging = {}, PicturePaths pictures = {})
         : pool_(pool), views_(views), reset_(reset), prefill_(prefill), step_(step), memory_(memory), witness_(witness),
-          staging_(std::move(staging)) {
+          staging_(std::move(staging)), pictures_(std::move(pictures)) {
         if (staging_.empty()) staging_.resize(pages(pool.geometry().per_slot), -1);
         if (pool.geometry().block != Pool::block_cells || staging_.size() != pages(pool.geometry().per_slot) ||
             std::any_of(views_.begin(), views_.end(), [](auto s) { return !s; }))
@@ -278,6 +379,146 @@ public:
         return checkpoints_ ? checkpoints_->targets(slot) : std::vector<int64_t>{};
     }
 
+    // Reads one picture file, bounded: the engine never reads more than the per-picture bound it will accept.
+    static bool read_picture_file(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) { err = "the picture file cannot be opened"; return false; }
+        const std::streamoff size = in.tellg();
+        if (size <= 0) { err = "the picture file is empty"; return false; }
+        if (uint64_t(size) > orin_shared_vision::kMaxImageBytes) {
+            err = "the picture file is over the per-picture byte bound";
+            return false;
+        }
+        out.resize(size_t(size));
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char*>(out.data()), size)) { err = "the picture file was read short"; return false; }
+        return true;
+    }
+
+    // S_IMG: the pictures this lease names for its next run.  The grids come from the wire, the rows from the
+    // engine's picture directory, and the identity is hashed from the rows themselves, so the same placeholder ids
+    // and the same grid with different bytes are recorded as a different picture.
+    bool attach_images(uint32_t slot, uint64_t gen, uint32_t count, std::string_view clause, Error& error,
+                       std::string& reply) {
+        if (slot >= attached_.size() || !count || count > orin_shared_vision::kMaxImagesPerOwner) {
+            error = Error::invalid_request;
+            return false;
+        }
+        if (run_.pool) {
+            std::fprintf(stderr, "strata: Orin serving picture attach refused: a run is active on slot %u\n", slot);
+            error = Error::invalid_request;
+            return false;
+        }
+        if (!live(slot, gen)) { error = Error::stale; return false; }
+        if (pictures_.dir.empty() || pictures_.n_embd <= 0) {
+            std::fprintf(stderr, "strata: Orin serving picture attach refused: this engine was started without a "
+                                 "picture directory, so no picture is accepted\n");
+            error = Error::invalid_request;
+            return false;
+        }
+        std::vector<orin_shared_vision::ImageSource> sources;
+        if (!orin_shared_vision::parse_image_clause(clause, sources) || sources.size() != count) {
+            error = Error::invalid_request;
+            return false;
+        }
+        Attached fresh;
+        std::string err;
+        for (const auto& source : sources) {
+            std::vector<uint8_t> bytes;
+            if (!read_picture_file(pictures_.dir + "/" + source.id + ".sve1", bytes, err)) {
+                std::fprintf(stderr, "strata: Orin serving picture %s refused: %s\n", source.id.c_str(), err.c_str());
+                error = Error::invalid_request;
+                return false;
+            }
+            std::vector<orin_shared_vision::ImageRecord> one;
+            if (!orin_shared_vision::read_records(bytes, static_cast<uint32_t>(pictures_.n_embd), one, err) ||
+                one.size() != 1) {
+                std::fprintf(stderr, "strata: Orin serving picture %s refused: %s\n", source.id.c_str(), err.c_str());
+                error = Error::invalid_request;
+                return false;
+            }
+            if (one[0].nx != source.nx || one[0].ny != source.ny) {
+                std::fprintf(stderr, "strata: Orin serving picture %s refused: the file holds a %ux%u grid and the "
+                                     "request names %ux%u\n", source.id.c_str(), one[0].nx, one[0].ny, source.nx,
+                             source.ny);
+                error = Error::invalid_request;
+                return false;
+            }
+            if (fresh.embeddings.size() + one[0].rows * one[0].width >
+                orin_shared_vision::kMaxOwnerImageBytes / sizeof(float)) {
+                std::fprintf(stderr, "strata: Orin serving picture %s refused: this owner's pictures exceed the "
+                                     "per-owner embedding bound\n", source.id.c_str());
+                error = Error::capacity;
+                return false;
+            }
+            one[0].offset = static_cast<uint32_t>(fresh.embeddings.size());
+            for (uint64_t j = 0; j < one[0].bytes() / sizeof(float); ++j) fresh.embeddings.push_back(0.0f);
+            std::fill(fresh.embeddings.begin() + one[0].offset, fresh.embeddings.end(), 0.0f);
+            {   // copy the rows out of the file image at the record's own offset
+                std::vector<orin_shared_vision::ImageRecord> probe;
+                if (!orin_shared_vision::read_records(bytes, static_cast<uint32_t>(pictures_.n_embd), probe, err)) {
+                    error = Error::invalid_request;
+                    return false;
+                }
+                for (uint64_t j = 0; j < one[0].rows * one[0].width; ++j) {
+                    float value = 0.0f;
+                    std::memcpy(&value, bytes.data() + 20 + j * sizeof(float), sizeof(float));
+                    fresh.embeddings[one[0].offset + j] = value;
+                }
+            }
+            fresh.keys.push_back(orin_shared_vision::image_key(one[0], fresh.embeddings));
+            fresh.sources.push_back(source);
+            fresh.records.push_back(one[0]);
+        }
+        fresh.attached = true;
+        attached_[slot] = std::move(fresh);
+        uint64_t cells = 0;
+        for (const auto& record : attached_[slot].records) cells += record.rows;
+        reply = "S_IMG " + std::to_string(slot) + " " + std::to_string(gen) + " " + std::to_string(count);
+        std::fprintf(stderr, "strata: Orin serving pictures attached slot=%u generation=%llu count=%u cells=%llu "
+                             "bytes=%llu\n", slot, (unsigned long long) gen, count, (unsigned long long) cells,
+                     (unsigned long long) attached_[slot].embeddings.size() * sizeof(float));
+        return true;
+    }
+
+    // Builds this run's picture plan and works out the cell its reuse has to stop at.  A lease with no attached
+    // picture and no placeholder cell keeps the text-only path untouched, including its checkpoint choice.
+    bool reconcile_pictures(uint32_t slot, uint32_t prompt_cells, uint32_t& ceiling, Error& error) {
+        plan_ = {};
+        ceiling = prompt_cells;
+        const Attached& picture = attached_[slot];
+        uint32_t pads = 0;
+        for (int64_t token : prompt_) if (token == (int64_t) orin_shared_vision::kImagePadToken) ++pads;
+        if (!picture.attached) {
+            if (pads) {
+                std::fprintf(stderr, "strata: Orin serving request refused: the prompt carries %u <|image_pad|> "
+                                     "cells and this lease names no picture\n", pads);
+                error = Error::invalid_request;
+                return false;
+            }
+            return true;
+        }
+        std::string err;
+        if (!orin_shared_vision::build_plan(prompt_, picture.sources, picture.records, picture.embeddings,
+                                            static_cast<uint32_t>(pictures_.n_embd), pool_.geometry().per_slot,
+                                            orin_shared_vision::kRotaryCells, plan_, err)) {
+            std::fprintf(stderr, "strata: Orin serving picture request refused: %s\n", err.c_str());
+            plan_ = {};
+            error = Error::invalid_request;
+            return false;
+        }
+        // Reuse stops in front of the first picture this lease's committed cells do not already hold unchanged.  A
+        // committed boundary that falls inside one of this request's pictures is not a refusal on its own: it only
+        // says reuse may not cross that picture's first cell, and the preflight capacity check does the rest.
+        for (size_t i = 0; i < plan_.spans.size(); ++i) {
+            if (!orin_shared_vision::holds_picture(committed_[slot], plan_.spans[i], plan_.keys[i])) {
+                ceiling = plan_.spans[i].begin;
+                break;
+            }
+        }
+        return true;
+    }
+
     bool create(uint32_t slot, uint64_t& gen) {
         Pool::Ticket ticket;
         Pool::Handle handle;
@@ -290,6 +531,7 @@ public:
         owner.handle = handle;
         owner.history.clear();
         owner.next = -1;
+        clear_pictures(slot);
         if (checkpoints_) checkpoints_->reset(slot);
         gen = handle.generation;
         return true;
@@ -305,6 +547,7 @@ public:
         owner.handle = {};
         owner.history.clear();
         owner.next = -1;
+        clear_pictures(slot);
         if (checkpoints_) checkpoints_->reset(slot);
         end_run();
         return true;
@@ -334,21 +577,56 @@ public:
             if (csv.empty()) { error = Error::invalid_request; return false; }
         }
         if (prompt_.empty() || !max_new) { error = Error::invalid_request; return false; }
+        // Pictures are reconciled before any reuse decision: the plan says which cells are a picture, and the
+        // ceiling says the first cell reuse may not cross because the picture there is not the one this lease holds.
+        uint32_t picture_ceiling = static_cast<uint32_t>(prompt_.size());
+        if (!reconcile_pictures(slot, static_cast<uint32_t>(prompt_.size()), picture_ceiling, error)) {
+            run_checkpoint_ = {};
+            return false;
+        }
         const uint32_t current_pages = pages(current);
-        const bool exact = prompt_.size() >= current &&
+        const bool exact = prompt_.size() >= current && static_cast<uint64_t>(picture_ceiling) >= current &&
                            std::equal(owner.history.begin(), owner.history.end(), prompt_.begin());
         run_checkpoint_ = {};
         uint32_t reused_cells = current;
+        std::vector<uint64_t> held_keys;
         if (!exact) {
             if (!checkpoints_) { error = Error::prefix; return false; }
             ServingCheckpointSelection selected;
-            if (!checkpoints_->select(slot, prompt_, current, selected)) { error = Error::prefix; return false; }
+            const uint32_t selection_ceiling = std::min(current, picture_ceiling);
+            if (!checkpoints_->select(slot, prompt_, selection_ceiling, selected)) { error = Error::prefix; return false; }
             if (!validate_checkpoint_pages(owner.handle, selected.pages))
                 orin_four_slot::failstop("serving checkpoint page identity changed");
             reused_cells = selected.cells;
+            held_keys = selected.image_keys;
             run_checkpoint_.selected = true;
             run_checkpoint_.cells = selected.cells;
             run_checkpoint_.pages = std::move(selected.pages);
+        } else {
+            std::vector<uint64_t> covered;
+            bool splits = false;
+            if (!orin_shared_vision::pictures_under_checkpoint(committed_[slot], reused_cells, covered, splits)) {
+                std::fprintf(stderr, "strata: Orin serving picture reuse refused: the committed %u cells end inside "
+                                     "a picture\n", reused_cells);
+                plan_ = {};
+                error = Error::prefix;
+                return false;
+            }
+            held_keys = std::move(covered);
+        }
+        // The reused cells must hold exactly the pictures this request puts in front of them, in the same order.
+        // Same placeholder ids and same grid with different bytes is a different picture and blocks reuse across it.
+        if (!held_keys.empty() || plan_.active()) {
+            if (!orin_shared_vision::pictures_match(held_keys, plan_.keys, plan_.spans, reused_cells)) {
+                std::fprintf(stderr, "strata: Orin serving picture reuse refused: the %u reused cells hold %zu "
+                                     "picture(s) and this request puts %u in front of them (a changed picture blocks "
+                                     "reuse across itself)\n", reused_cells, held_keys.size(),
+                             static_cast<unsigned>(plan_.keys.size()));
+                run_checkpoint_ = {};
+                plan_ = {};
+                error = Error::prefix;
+                return false;
+            }
         }
         const uint64_t target = uint64_t(prompt_.size()) + max_new;
         if (target > capacity || target > pool_.geometry().per_slot) {
@@ -385,8 +663,17 @@ public:
         // rounded preflight and its bounded growth transactions. A selected checkpoint contracts first, and the
         // capacity check above accounts for the pages it releases before the run grows again.
         reused = reused_cells;
+        reused_cells_ = reused_cells;
         limit_ = static_cast<uint32_t>(target);
         vocab_ = vocab;
+        if (plan_.active() && !plan_.extend_to(static_cast<uint32_t>(target), pool_.geometry().per_slot)) {
+            std::fprintf(stderr, "strata: Orin serving picture request refused: the rotary table would not fit the "
+                                 "owner's %u cells\n", pool_.geometry().per_slot);
+            run_checkpoint_ = {};
+            plan_ = {};
+            error = Error::capacity;
+            return false;
+        }
         run_ = owner.handle;
         return true;
     }
@@ -394,6 +681,7 @@ public:
         if (!active(slot, gen)) return false;
         if (run_checkpoint_.selected && !run_checkpoint_.restored && !restore_selected_checkpoint(slot, gen)) return false;
         auto& owner = owners_[slot];
+        if (!prefill_unit_prepare()) return false;
         const uint32_t pos = pool_.cells(owner.handle);
         const uint32_t length = static_cast<uint32_t>(prompt_.size());
         if (pos != owner.history.size() || pos >= length) return false;
@@ -413,7 +701,10 @@ public:
         const uint32_t old_pages = pages(pos), new_pages = pages(end);
         const auto nonidentity = tx.install(*views_[slot], old_pages, staging_);
         count_checkpoint_reuse(ticket, old_pages, new_pages);
-        if (!prefill_(slot, *views_[slot], prompt_.data() + pos, end - pos, pos)) tx.fail("serving prefill result");
+        if (!offer_pictures()) tx.fail("serving picture hand-off refused before a prefill");
+        const bool ran = prefill_(slot, *views_[slot], prompt_.data() + pos, end - pos, pos);
+        withdraw_pictures();
+        if (!ran) tx.fail("serving prefill result");
         tx.finish();
         owner.history.insert(owner.history.end(), prompt_.begin() + pos, prompt_.begin() + end);
         witness_(slot, gen, pos, end, nonidentity, pool_.allocated_pages());
@@ -433,6 +724,18 @@ public:
     bool finish_run(uint32_t slot, uint64_t gen, uint32_t occupied) {
         if (!active(slot, gen) || owners_[slot].history.size() != occupied ||
             pool_.cells(owners_[slot].handle) != occupied) return false;
+        // What these cells hold from now on: the pictures this run put down, or, for a run that carried no picture,
+        // the ones the reused prefix already held, with anything past the reused cells dropped.
+        orin_shared_vision::keep_pictures_under(committed_[slot], reused_cells_);
+        if (plan_.active()) {
+            // Only the pictures this run actually recomputed are new to the ledger: a run that replays its own
+            // prefix - or restores one - already holds the pictures behind that boundary.
+            for (size_t i = 0; i < plan_.spans.size(); ++i) {
+                if (plan_.spans[i].begin < reused_cells_) continue;
+                committed_[slot].keys.push_back(plan_.keys[i]);
+                committed_[slot].spans.push_back(plan_.spans[i]);
+            }
+        }
         if (checkpoints_ && checkpoints_->enabled() && !save_completed_checkpoint(slot, gen)) return false;
         if (checkpoints_ && checkpoints_->enabled()) {
             const auto& targets = checkpoints_->targets(slot);
