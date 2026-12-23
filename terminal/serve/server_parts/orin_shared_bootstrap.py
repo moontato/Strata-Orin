@@ -30,6 +30,10 @@ class Assets:
     checkpoint_min_target: int = 2048
     mtp_batch: bool = False
     mtp_runtime: Path | None = None
+    picture_dir: Path | None = None
+    picture_mmproj: Path | None = None
+    picture_exe: Path | None = None
+    picture_on_cpu: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.checkpoints, bool) or
@@ -43,6 +47,17 @@ class Assets:
                 raise ValueError('sampled-MTP batch serving needs an existing runtime and no adaptive checkpoints')
         elif self.mtp_runtime is not None:
             raise ValueError('an MTP runtime requires sampled-MTP batch mode')
+        if self.picture_dir is not None:
+            if self.mtp_batch:
+                raise ValueError('sampled-MTP batch serving does not read pictures')
+            if type(self.picture_on_cpu) is not bool or (self.picture_mmproj is None) != (self.picture_exe is None):
+                # The engine only needs the directory; the reader and its mmproj belong to the encoder side.  A
+                # launch that names one without the other is a mistake, and a launch with neither is an engine-only
+                # picture lane - what the board harness uses when it stages the picture files itself.
+                raise ValueError('the image reader (strata-vision) and its mmproj file are named together or not at all')
+            if not self.picture_dir.is_absolute() or str(self.picture_dir).endswith('/') or len(str(self.picture_dir)) > 512:
+                raise ValueError('the picture directory must be an absolute path the engine can open')
+
 
     def command(self, eos_ids=()):
         if not os.access(self.engine, os.X_OK) or not self.engine.is_file():
@@ -65,6 +80,8 @@ class Assets:
                         '--orin-checkpoint-interval', str(self.checkpoint_interval),
                         '--orin-checkpoint-slots', str(self.checkpoint_slots),
                         '--orin-checkpoint-min-target', str(self.checkpoint_min_target)]
+        if self.picture_dir is not None:
+            command += ['--orin-shared-picture-dir', str(self.picture_dir.resolve(strict=False))]
         if self.mtp_batch:
             ids = sorted(set(eos_ids))
             if not ids or any(type(token) is not int or token < 0 for token in ids):
@@ -107,6 +124,112 @@ def make_renderers(tokenizer, template, tags):
     return render_text, render_prompt
 
 
+def picture_stager(tokenizer, render_text, tags, vision, root: Path):
+    """The picture lane's one request step: `stage(messages) -> (token ids, [(name, columns, rows), ...])`.
+
+    The conversation is rendered through the model's own template, the pictures in it are encoded by
+    `strata-vision`, and the template's single `<|image_pad|>` per image becomes one per image token - the layout
+    the engine checks against the pictures it reads.  Each picture's embeddings are staged in `root` under a name
+    derived from its bytes: the first 16 hex digits of the file's SHA-256.  The same picture bytes therefore map to
+    the same name, and a changed picture maps to a different one, which is what the engine's reuse cutoff and
+    checkpoint identity compare.
+
+    The staged file is linked to the encoder's own file when they share a filesystem, and copied when they do not;
+    nothing here re-encodes a picture the encoder has already cached.  Staged bytes are bounded by
+    MAX_STAGED_PICTURE_BYTES; beyond it the request is refused rather than filling the disk.
+    """
+    import hashlib
+    import os
+    import shutil
+    import struct
+    from serve.frontend import _has_image, _parts_of, images_of, mark_think_literals
+    from .base import IMAGE_PAD, VISION_START
+
+    pad = tokenizer.encode(IMAGE_PAD, parse_special=True)[0]
+    start = tokenizer.encode(VISION_START, parse_special=True)[0]
+    literal = tokenizer.encode(IMAGE_PAD, parse_special=False)
+    staged: dict[str, int] = {}
+    MAX_STAGED_PICTURE_BYTES = 8 * 1024 * 1024 * 1024
+
+    def stage_one(path: Path) -> tuple[str, int, int]:
+        """-> (name, columns, rows) for one encoded picture, checked against what the engine expects to read."""
+        digest = hashlib.sha256()
+        size = 0
+        with path.open('rb') as handle:
+            while True:
+                block = handle.read(1 << 20)
+                if not block:
+                    break
+                digest.update(block)
+                size += len(block)
+        head = path.open('rb').read(20)
+        if len(head) < 20:
+            raise ValueError('the image reader wrote a picture file without a header')
+        magic, reader_embd, nx, ny, cells = struct.unpack('<5i', head)
+        if magic != 0x31455653:
+            raise ValueError('the image reader wrote something that is not a picture file')
+        # The width is the engine's to check (it reads the file against the model it loaded); what the lane checks
+        # here is that the grid and the token count agree, so a run is not refused for a reason the reader caused.
+        if nx <= 0 or ny <= 0 or nx * ny != cells or reader_embd <= 0:
+            raise ValueError('the picture grid and its token count do not match')
+        if nx > 4096 or ny > 4096 or cells > 16384 or size > 256 * 1024 * 1024:
+            raise ValueError('the picture is larger than the lane reads')
+        name = digest.hexdigest()[:16]
+        target = root / (name + '.sve1')
+        if name not in staged:
+            if size > MAX_STAGED_PICTURE_BYTES - sum(staged.values()):
+                raise ValueError('the picture directory is full')
+            try:
+                os.link(str(path), str(target))
+            except OSError:
+                shutil.copyfile(str(path), str(target))
+            staged[name] = size
+        return name, nx, ny
+
+    def stage(messages, cancel=None):
+        # The same prepared form the template and the encoder are given everywhere else: content becomes the
+        # template's list form, whose image items carry their source.
+        prepared = [{"role": m["role"],
+                     "content": _parts_of(m["content"]) if _has_image(m["content"]) else m["content"]}
+                    for m in messages]
+        marked, _kept, _changed = mark_think_literals(prepared, None, tags)
+        sources = images_of(marked)                 # prompt order, as the template writes one marker per item
+        rendered, plain = render_text(prepared)
+        ids = tokenizer.encode(rendered, parse_special=True) if not plain else \
+            tokenizer.encode(rendered, parse_special=True, plain=plain)
+        if not sources:
+            raise ValueError('the prompt carries no image')
+        encoded = (vision.encode_all(sources, cancel) if hasattr(vision, 'encode_all')
+                   else [vision.encode(src) for src in sources])
+        # Only the markers the template writes for an image item are pictures (the same text inside a message is
+        # plain text, kept as its literal bytes, or it would take a picture's place and the counts would not match).
+        out, k = [], 0
+        for index, token in enumerate(ids):
+            if token == pad and index > 0 and ids[index - 1] == start:
+                if k == len(encoded):
+                    raise ValueError('the prompt and its images do not match')
+                out += [pad] * encoded[k][1]
+                k += 1
+            elif token == pad:
+                out += literal
+            else:
+                out.append(token)
+        if k != len(encoded):
+            raise ValueError('the prompt and its images do not match')
+        return out, [stage_one(path) for path, _tokens in encoded]
+
+    return stage
+
+
+def build_picture_reader(assets):
+    """The model's own image reader, on the same model file the engine runs (strata-vision + mmproj)."""
+    from serve.server import Vision
+    return Vision({'exe': str(assets.picture_exe.resolve(strict=True)),
+                   'mmproj': str(assets.picture_mmproj.resolve(strict=True)),
+                   'model': str(assets.native.resolve(strict=True)),
+                   'gpu': not assets.picture_on_cpu})
+
+
 def text_binding(assets):
     # Always take vocabulary and merges from the local native GGUF used by the
     # engine, not from another tokenizer with the same number of tokens.
@@ -128,7 +251,18 @@ def text_binding(assets):
 
     render_text, render_prompt = make_renderers(tokenizer, template, tags)
     compose = continuation_composer(tokenizer, render_text, end_ids)
-    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose
+    # The tokenizer and its literal tags are handed to the caller too, so the picture lane renders the conversation
+    # through the same view the text lane uses.  A caller that only needs the first five keeps working unchanged.
+    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose, tokenizer, tags
+
+
+def picture_view(assets):
+    """The tokenizer and literal tags the picture lane renders with, when the caller did not hand them over."""
+    from strata_tokenizer import Tokenizer
+    from serve.frontend import literal_tags
+    tokenizer = Tokenizer.from_gguf(str(assets.native.resolve(strict=True)))
+    tokenizer.PIECE_CACHE_MAX = 0
+    return tokenizer, literal_tags(tokenizer.control_tokens)
 
 
 _TAIL_TURNS = 8
@@ -239,11 +373,22 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--orin-checkpoint-interval', type=int, default=None)
     parser.add_argument('--orin-checkpoint-slots', type=int, default=None)
     parser.add_argument('--orin-checkpoint-min-target', type=int, default=None)
+    parser.add_argument('--orin-shared-picture-dir', type=Path, default=None,
+                        help='the directory the engine reads picture files from; pictures are accepted only with it')
+    parser.add_argument('--vision-exe', type=Path, default=None, help='the image reader (strata-vision)')
+    parser.add_argument('--vision-mmproj', type=Path, default=None, help="the model's mmproj file")
+    parser.add_argument('--vision-cpu', action='store_true', help='read pictures on the processor, not the GPU')
     args = parser.parse_args(argv)
     if args.orin_shared_mtp_batch and args.orin_shared_checkpoints:
         parser.error('sampled-MTP batch mode does not support adaptive checkpoints')
     if args.orin_shared_mtp_batch != (args.mtp_runtime is not None):
         parser.error('--mtp-runtime is required only with --orin-shared-mtp-batch')
+    picture_inputs = (args.orin_shared_picture_dir is not None, args.vision_exe is not None,
+                      args.vision_mmproj is not None)
+    if any(picture_inputs) and not all(picture_inputs):
+        parser.error('the picture lane needs --orin-shared-picture-dir, --vision-exe and --vision-mmproj together')
+    if args.orin_shared_picture_dir is not None and args.orin_shared_mtp_batch:
+        parser.error('sampled-MTP batch serving does not read pictures')
     checkpoint_bounds = (args.orin_checkpoint_interval is not None,
                          args.orin_checkpoint_slots is not None,
                          args.orin_checkpoint_min_target is not None)
@@ -256,10 +401,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         parser.error('Orin serving requires Linux, a valid port and model name, and an ASCII API key if supplied')
     assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
                     args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
-                    args.orin_shared_mtp_batch, args.mtp_runtime)
+                    args.orin_shared_mtp_batch, args.mtp_runtime, args.orin_shared_picture_dir,
+                    args.vision_mmproj, args.vision_exe, args.vision_cpu)
     stop = threading.Event()
     previous = {}
-    process = client = lifecycle = None
+    process = client = lifecycle = vision = None
+    picture_root = args.orin_shared_picture_dir
     result = 1
 
     def terminate(_sig, _frame):
@@ -272,7 +419,18 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, terminate)
         env = engine_environment(args.home, args.library_dir)
-        vocab, render, token_bytes, end_ids, compose = text_binding(assets)
+        binding = text_binding(assets)
+        vocab, render, token_bytes, end_ids, compose = binding[:5]
+        tokenizer, tags = binding[5:] if len(binding) > 5 else (None, None)
+        stage_pictures = None
+        if picture_root is not None:
+            picture_root.mkdir(parents=True, exist_ok=True)
+            if not picture_root.is_dir():
+                raise ValueError('the picture directory is not a directory')
+            vision = build_picture_reader(assets)
+            if tokenizer is None:
+                tokenizer, tags = picture_view(assets)
+            stage_pictures = picture_stager(tokenizer, render, tags, vision, picture_root)
         command = assets.command(end_ids)
         if stop.is_set():
             raise InterruptedError
@@ -291,7 +449,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
 
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
-                                 continuation=compose)
+                                 continuation=compose, picture_stager=stage_pictures,
+                                 body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024))
         with OrinListener(args.port, handler) as listener:
             port = listener.server_address[1]
             print(f'[strata] Orin shared serving ready at http://127.0.0.1:{port}', flush=True)
@@ -312,6 +471,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             print(f'[strata] Orin shared serving: {exc}', file=sys.stderr, flush=True)
     finally:
         try:
+            if vision is not None and hasattr(vision, 'stop'):
+                vision.stop()          # the reader is a separate process; it is not left running
             if lifecycle is not None:
                 lifecycle.close()
             elif client is not None:

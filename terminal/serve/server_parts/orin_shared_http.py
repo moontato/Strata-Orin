@@ -23,6 +23,25 @@ _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strat
 _MAX_OUTPUT = 8192
 
 
+# The content parts that carry a picture, in the three request shapes this server reads (OpenAI chat,
+# Responses-style, Anthropic).  A message whose content is a list may hold these and text parts.
+_IMAGE_PARTS = {'image_url', 'input_image', 'image'}
+_TEXT_PARTS = {'text', 'input_text', 'output_text'}
+
+
+def _has_pictures(messages) -> bool:
+    return any(isinstance(m.get('content'), list) and
+               any(isinstance(part, dict) and part.get('type') in _IMAGE_PARTS for part in m['content'])
+               for m in messages if isinstance(m, dict))
+
+
+def _parts_ok(content) -> bool:
+    return (isinstance(content, list) and bool(content) and all(
+        isinstance(part, dict) and (part.get('type') in _IMAGE_PARTS or
+                                    (part.get('type') in _TEXT_PARTS and isinstance(part.get('text'), str)))
+        for part in content))
+
+
 def _turn_digest(messages):
     # surrogatepass: a client may send an unpaired surrogate, and a bookkeeping digest
     # must not be the thing that breaks an otherwise completed turn.
@@ -32,8 +51,13 @@ def _turn_digest(messages):
 
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
-                   continuation=None):
-    """The caller owns a bounded listener, the resident Lifecycle, and readiness."""
+                   continuation=None, picture_stager=None):
+    """The caller owns a bounded listener, the resident Lifecycle, and readiness.
+
+    `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
+    conversation that carries pictures, encodes them, and stages what the engine reads.  With no stager the route
+    is text-only and a request carrying a picture is refused by name, exactly as before.
+    """
     if not isinstance(model, str) or not model:
         raise ValueError('model required')
     secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
@@ -216,6 +240,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             requests = body.get('requests')
             if not isinstance(requests, list) or not 1 <= len(requests) <= 4:
                 return self._error(400, 'A sampled-MTP batch must contain one to four requests')
+            if any(_has_pictures(item.get('messages') or []) for item in requests if isinstance(item, dict)):
+                # The sampled-MTP batch profile is started without a picture directory and the engine refuses S_IMG
+                # on it; a batch request carries text only.
+                return self._error(400, 'Images are not supported in a batch request on this route')
             work = []
             messages_by_index = []
             for item in requests:
@@ -334,25 +362,38 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if 'strata_lease' in body and not self._lease_id(lease):
                 return self._error(400, 'Invalid lease')
             messages = body.get('messages')
+            pictures = _has_pictures(messages)
+            if pictures and picture_stager is None:
+                return self._error(400, 'Images are not enabled on this serving route')
             if not isinstance(messages, list) or not messages or any(
                 not isinstance(m, dict) or set(m) != {'role', 'content'} or
-                m['role'] not in ('system', 'user', 'assistant') or not isinstance(m['content'], str) for m in messages
+                m['role'] not in ('system', 'user', 'assistant') or
+                not (isinstance(m['content'], str) or (pictures and _parts_ok(m['content']))) for m in messages
             ):
                 return self._error(400, 'Only text chat messages are supported')
             max_new = body.get('max_completion_tokens', body.get('max_tokens', 256))
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
                     or ('max_completion_tokens' in body and 'max_tokens' in body)):
                 return self._error(400, 'Invalid output token limit')
+            images = None
             try:
-                prompt = render_prompt(messages)
+                if pictures:
+                    # The stager renders the conversation, encodes its pictures, and stages the embedding files the
+                    # engine reads by name; the ids it returns carry one <|image_pad|> per image token.
+                    prompt, images = picture_stager(messages)
+                    if not isinstance(prompt, (list, tuple)) or not prompt or not isinstance(images, list) or not images:
+                        raise ValueError('prompt and its pictures do not match')
+                else:
+                    prompt = render_prompt(messages)
                 if not isinstance(prompt, (list, tuple)) or not prompt:
                     raise ValueError
                 decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
             except (ValueError, RecursionError):
-                return self._error(400, 'Could not render prompt')
+                return self._error(400, 'Could not render prompt' if not pictures else
+                                   'Could not read this request\'s prompt or its image')
             submitted = prompt
             prepare = None
-            if lease is not None and continuation is not None:
+            if lease is not None and continuation is not None and not pictures:
                 def prepare(record, _prompt=prompt):
                     # Runs on the lifecycle worker, after this lease's previous run has
                     # reached its terminal event, and only for this lease's own history.
@@ -368,7 +409,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     return composed
             try:
                 session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
-                                        prepare=prepare, collect=lease is not None)
+                                        prepare=prepare, collect=lease is not None, images=images)
             except Refused as exc:
                 if exc.reason == 'capacity':
                     return self._error(413, 'Request exceeds available context capacity')

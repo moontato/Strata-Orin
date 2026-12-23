@@ -46,23 +46,27 @@ using orin_shared_serve::ServingCheckpointSelection;
 // Pictures are the caller's resources too: PicturePaths names the directory the engine reads <id>.sve1 from and the
 // model's embedding width those rows must match.  An empty directory keeps the lane text-only: no S_IMG frame is
 // ever accepted, no device buffer is allocated, and every frame of every run is the one it was before pictures.
+// What one unit of a picture run needs from the model code: the rows to embed in place of the placeholder cells,
+// and this owner's (t, h, w) table for the cells of the run.  The adapter fills it before it calls the prefill or
+// step callback and clears it after, so a callback's signature - and every caller that does not use pictures - is
+// exactly what it was.  These two types live outside the template so a caller can name them without naming the
+// adapter's template arguments.
+using ServingPictureHandoff = orin_shared_vision::Handoff;
+
+// Where the engine reads the picture rows a lease names: <dir>/<id>.sve1, each one the post-projection rows of one
+// picture, n_embd wide.  An empty dir means this engine takes no picture: S_IMG is refused, no picture buffer is
+// ever allocated, and the lane runs exactly as it did before pictures existed.
+struct ServingPicturePaths {
+    std::string dir;
+    int32_t n_embd = 0;
+    ServingPictureHandoff* handoff = nullptr;   // filled for the units of a picture run; null: nothing is handed over
+};
+
 template<class Reset, class Prefill, class Step, class Memory, class Witness>
 class Adapter {
   public:
-    // Where the engine reads the picture rows a lease names: <dir>/<id>.sve1, each one the post-projection rows of
-    // one picture, n_embd wide.  An empty dir means this engine takes no picture: S_IMG is refused, no picture
-    // buffer is ever allocated, and the lane runs exactly as it did before pictures existed.
-    // What one unit of a picture run needs from the caller's model code: the rows to embed in place of the
-    // placeholder cells, and this owner's (t, h, w) table for the cells of the run.  The adapter fills it before it
-    // calls the prefill or step callback and clears it after, so a callback's signature - and every caller that does
-    // not use pictures - is exactly what it was.
-    using PictureHandoff = orin_shared_vision::Handoff;   // the model side's view of the unit's pictures
-
-    struct PicturePaths {
-        std::string dir;
-        int32_t n_embd = 0;
-        PictureHandoff* handoff = nullptr;   // filled for the units of a picture run; null: nothing is handed over
-    };
+    using PictureHandoff = ServingPictureHandoff;   // the model side's view of the unit's pictures
+    using PicturePaths = ServingPicturePaths;       // the directory the rows come from, and the hand-off it fills
 
   private:
     struct Owner {
@@ -111,8 +115,7 @@ class Adapter {
     // One unit's picture hand-off: host rows indexed by cell (null where the cell is text) and the owner's host
     // (t, h, w) table.  The adapter never uploads them itself; the native callback copies them into the device
     // staging it already owns, exactly as the reference vision request does.
-    std::vector<int64_t> picture_rows_host_;
-    uint32_t picture_row_first_ = 0;
+    std::vector<const float*> picture_rows_host_;   // one entry per prompt cell: the picture row, or null
     uint32_t picture_row_count_ = 0;
     std::array<Owner, Pool::slot_count> owners_{};
     std::vector<int64_t> prompt_;
@@ -133,11 +136,14 @@ class Adapter {
         if (!pictures_.handoff) return !plan_.active();
         if (!plan_.active()) { *pictures_.handoff = PictureHandoff{}; return true; }
         if (!prepare_picture_rows()) return false;
-        *pictures_.handoff = PictureHandoff{picture_rows_host_.data(), picture_row_first_, picture_row_count_,
-                                            plan_.table.data(), plan_.range_end + 1};
+        *pictures_.handoff = PictureHandoff{picture_rows_host_.data(), picture_row_count_,
+                                            plan_.table.data(), (uint32_t) (plan_.table.size() / 3)};
         return true;
     }
     void withdraw_pictures() { if (pictures_.handoff) *pictures_.handoff = PictureHandoff{}; }
+    // True when this adapter was started with a picture directory: S_IMG is accepted then, and a request that
+    // sends no picture still runs the text-only path unchanged.
+    bool pictures_configured() const { return !pictures_.dir.empty(); }
 
     void clear_pictures(uint32_t slot) {
         attached_[slot] = {};
@@ -151,17 +157,19 @@ class Adapter {
         return prepare_picture_rows();
     }
 
-    // The rows this run embeds in place of its placeholder cells, indexed from the first picture cell.
-    bool prepare_picture_rows() {        picture_rows_host_.clear();
-        picture_row_first_ = picture_row_count_ = 0;
+    // The cells this run embeds in place of its placeholder cells, indexed from cell 0 like Prefill::embd_rows.
+    bool prepare_picture_rows() {
+        picture_rows_host_.clear();
+        picture_row_count_ = 0;
         if (!plan_.active()) return true;
-        picture_row_first_ = plan_.spans.front().begin;
-        picture_row_count_ = plan_.spans.back().end - picture_row_first_;
-        picture_rows_host_.assign(picture_row_count_, 0);
-        for (uint32_t cell = picture_row_first_; cell < picture_row_first_ + picture_row_count_; ++cell) {
-            const float* row = plan_.rows[cell];
-            picture_rows_host_[cell - picture_row_first_] = row ? reinterpret_cast<int64_t>(row) : 0;
+        if (plan_.rows.empty() || plan_.rows.size() > static_cast<size_t>(pool_.geometry().per_slot)) {
+            std::fprintf(stderr, "strata: Orin serving picture hand-off refused: %zu row cells against the owner's "
+                                 "%u cells\n", plan_.rows.size(), pool_.geometry().per_slot);
+            return false;
         }
+        picture_rows_host_.assign(plan_.rows.size(), nullptr);
+        for (size_t cell = 0; cell < plan_.rows.size(); ++cell) picture_rows_host_[cell] = plan_.rows[cell];
+        picture_row_count_ = (uint32_t) picture_rows_host_.size();
         return true;
     }
 
@@ -184,7 +192,7 @@ class Adapter {
         run_checkpoint_ = {};
         plan_ = {};
         picture_rows_host_.clear();
-        picture_row_first_ = picture_row_count_ = 0;
+        picture_row_count_ = 0;
     }
     void clear_slot(uint32_t slot, MapTransaction& tx) {
         auto& s = *views_[slot];
@@ -400,7 +408,7 @@ public:
     // and the same grid with different bytes are recorded as a different picture.
     bool attach_images(uint32_t slot, uint64_t gen, uint32_t count, std::string_view clause, Error& error,
                        std::string& reply) {
-        if (slot >= attached_.size() || !count || count > orin_shared_vision::kMaxImagesPerOwner) {
+        if (slot >= attached_.size() || count > orin_shared_vision::kMaxImagesPerOwner) {
             error = Error::invalid_request;
             return false;
         }
@@ -415,6 +423,15 @@ public:
                                  "picture directory, so no picture is accepted\n");
             error = Error::invalid_request;
             return false;
+        }
+        if (!count) {
+            // Count zero: this lease names no picture for its next run.  What its committed cells already hold is a
+            // separate matter - the ledger keeps that, and reuse across it still needs the picture re-named.
+            attached_[slot] = {};
+            reply = "S_IMG " + std::to_string(slot) + " " + std::to_string(gen) + " 0";
+            std::fprintf(stderr, "strata: Orin serving pictures cleared slot=%u generation=%llu\n", slot,
+                         (unsigned long long) gen);
+            return true;
         }
         std::vector<orin_shared_vision::ImageSource> sources;
         if (!orin_shared_vision::parse_image_clause(clause, sources) || sources.size() != count) {
@@ -451,21 +468,14 @@ public:
                 error = Error::capacity;
                 return false;
             }
-            one[0].offset = static_cast<uint32_t>(fresh.embeddings.size());
-            for (uint64_t j = 0; j < one[0].bytes() / sizeof(float); ++j) fresh.embeddings.push_back(0.0f);
-            std::fill(fresh.embeddings.begin() + one[0].offset, fresh.embeddings.end(), 0.0f);
-            {   // copy the rows out of the file image at the record's own offset
-                std::vector<orin_shared_vision::ImageRecord> probe;
-                if (!orin_shared_vision::read_records(bytes, static_cast<uint32_t>(pictures_.n_embd), probe, err)) {
-                    error = Error::invalid_request;
-                    return false;
-                }
-                for (uint64_t j = 0; j < one[0].rows * one[0].width; ++j) {
-                    float value = 0.0f;
-                    std::memcpy(&value, bytes.data() + 20 + j * sizeof(float), sizeof(float));
-                    fresh.embeddings[one[0].offset + j] = value;
-                }
+            const size_t at = fresh.embeddings.size();
+            if (!orin_shared_vision::append_record_rows(bytes, one[0], fresh.embeddings)) {
+                std::fprintf(stderr, "strata: Orin serving picture %s refused: its rows are not in the file\n",
+                             source.id.c_str());
+                error = Error::invalid_request;
+                return false;
             }
+            one[0].offset = at;
             fresh.keys.push_back(orin_shared_vision::image_key(one[0], fresh.embeddings));
             fresh.sources.push_back(source);
             fresh.records.push_back(one[0]);
@@ -507,6 +517,13 @@ public:
             error = Error::invalid_request;
             return false;
         }
+        size_t embedded = 0;
+        for (const float* row : plan_.rows) if (row) ++embedded;
+        std::fprintf(stderr, "strata: Orin serving picture plan slot=%u generation=%llu pictures=%zu cells=%u-%u "
+                             "embedded=%zu table_cells=%zu rotary_shift=%lld\n", slot,
+                     (unsigned long long) owners_[slot].handle.generation, plan_.spans.size(),
+                     plan_.spans.front().begin, plan_.spans.back().end, embedded, plan_.table.size() / 3,
+                     (long long) plan_.delta);
         // Reuse stops in front of the first picture this lease's committed cells do not already hold unchanged.  A
         // committed boundary that falls inside one of this request's pictures is not a refusal on its own: it only
         // says reuse may not cross that picture's first cell, and the preflight capacity check does the rest.

@@ -60,8 +60,14 @@ inline bool parse_request(std::string_view line, Request& out) {
     }
     std::string_view count;
     if (op == "S_IMG") {
-        if (!field(count) || !orin_four_slot::number(count, out.image_count) || !out.image_count ||
-            out.image_count > vision::kMaxImagesPerOwner || line.empty()) return false;
+        if (!field(count) || !orin_four_slot::number(count, out.image_count) ||
+            out.image_count > vision::kMaxImagesPerOwner) return false;
+        if (!out.image_count) {
+            // Count zero: this lease names no picture for its next run, and anything it held before is dropped.
+            if (!line.empty()) return false;
+            out.kind = Request::Kind::images;
+            return true;
+        }
         std::vector<vision::ImageSource> sources;
         if (!vision::parse_image_clause(line, sources) || sources.size() != out.image_count) return false;
         out.image_clause = line;

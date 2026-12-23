@@ -49,6 +49,7 @@ std::string csv_of(const std::vector<int64_t>& ids) {
 struct Seen {
     std::vector<int64_t> embedded;      // the cells the rows were offered for
     std::vector<int32_t> table;         // (t, h, w) per cell, in cell order
+    uint32_t row_cells = 0;             // how wide the row table was: every prompt cell, text ones included
     uint32_t table_cells = 0;
     uint32_t units_with_pictures = 0;
     uint32_t units_without_pictures = 0;
@@ -56,9 +57,9 @@ struct Seen {
 Seen seen;
 
 std::vector<int64_t> read_handoff_cells(const vision::Handoff& handoff) {
-    std::vector<int64_t> cells;
-    for (uint32_t cell = handoff.row_first; cell < handoff.row_first + handoff.row_cells; ++cell)
-        if (handoff.rows[cell - handoff.row_first]) cells.push_back((int64_t) cell);
+    std::vector<int64_t> cells;                       // the cells whose embedding the hand-off replaces
+    for (uint32_t cell = 0; cell < handoff.row_cells; ++cell)
+        if (handoff.rows[cell]) cells.push_back((int64_t) cell);
     return cells;
 }
 } // namespace
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
             for (const auto cell : cells) seen.embedded.push_back(cell);
             seen.table.assign(handoff.table, handoff.table + handoff.table_cells * 3);
             seen.table_cells = handoff.table_cells;
+            seen.row_cells = handoff.row_cells;
         } else {
             ++seen.units_without_pictures;
         }
@@ -170,6 +172,9 @@ int main(int argc, char** argv) {
         assert(run(a, 0, gen, ids, 2, error, reused) && reused == 0);
         assert(seen.embedded.size() == 24 && seen.embedded.front() == 3 && seen.embedded.back() == 26);
         assert(seen.table_cells >= 29);
+        // The row table is as wide as the prompt, exactly like Prefill::embd_rows: text cells hold a null entry,
+        // so the model side can hand the same array to a prefill unit without reindexing it.
+        assert(seen.row_cells == ids.size());
         // The nx=4, ny=6 grid starts at cell 3: cell (y, x) gets t=3, h=3+y, w=3+x, and the text after it resumes at
         // 3 + max(4, 6) = 9.
         auto coord = [&](uint32_t cell, int which) { return seen.table[3 * cell + which]; };
@@ -279,6 +284,49 @@ int main(int argc, char** argv) {
                     "picture blocks that reuse and the request is refused\n", (unsigned) ids.size() + 4);
         return 0;
     }
+    if (mode == "clear") {
+        // A picture claim belongs to the run it was named for.  Every request whose prompt carries placeholder
+        // cells has to name its picture; count zero takes a claim back.
+        const std::vector<int64_t> ids = prompt_with(24);
+        assert(a.attach_images(0, gen, 1, "0123456789abcdef:4:6", error, reply));
+        assert(run(a, 0, gen, ids, 3, error, reused) && reused == 0);
+        std::vector<int64_t> history = ids;
+        for (const auto token : decoded) history.push_back(token);
+        // The claim the run used is still named and the prompt still carries the placeholder cells, so the same
+        // picture is reused: the committed cells behind it are not embedded again.
+        seen.embedded.clear();
+        std::vector<int64_t> grown = history;
+        grown.push_back(77);
+        assert(run(a, 0, gen, grown, 2, error, reused) && reused == (uint32_t) history.size());
+        assert(seen.embedded.empty());
+        std::vector<int64_t> second = grown;
+        for (const auto token : decoded) second.push_back(token);      // the lease's committed history now
+        // Count zero takes the claim back.  The same continuation now carries placeholder cells with no picture
+        // named behind them, and the lane refuses it by name instead of guessing what they hold.
+        assert(a.attach_images(0, gen, 0, "", error, reply) && reply == "S_IMG 0 " + std::to_string(gen) + " 0");
+        assert(!run(a, 0, gen, second, 2, error, reused) && error == Error::invalid_request);
+        // Naming the same unchanged picture again brings the claim back, and the run reuses the whole committed
+        // history - the picture's cells included - without embedding it a second time.
+        assert(a.attach_images(0, gen, 1, "0123456789abcdef:4:6", error, reply));
+        seen.embedded.clear();
+        std::vector<int64_t> third = second;
+        third.push_back(78);
+        assert(run(a, 0, gen, third, 2, error, reused) && reused == (uint32_t) second.size());
+        assert(seen.embedded.empty());
+        // A lease that named pictures it never used is not stuck with them: clearing the claim lets its next
+        // request run the text-only lane unchanged.
+        uint64_t other = 0;
+        assert(a.create(1, other) && other);
+        assert(a.attach_images(1, other, 1, "0123456789abcdef:4:6", error, reply));
+        assert(!run(a, 1, other, {11, 12, 13}, 2, error, reused) && error == Error::invalid_request);
+        assert(a.attach_images(1, other, 0, "", error, reply));
+        seen.embedded.clear();
+        assert(run(a, 1, other, {11, 12, 13, 14}, 2, error, reused) && reused == 0);
+        assert(seen.embedded.empty());
+        std::printf("clear: count 0 takes a picture claim back; placeholder cells without a claim are refused by "
+                    "name; re-naming the same picture reuses %zu committed cells\n", second.size());
+        return 0;
+    }
     return 2;
 }
 '''
@@ -290,7 +338,7 @@ def write_fixture(directory: Path, name: str, rows: int, nx: int, ny: int, width
     (directory / f"{name}.sve1").write_bytes(header + body)
 
 
-CASES = ("attach", "reuse", "checkpoint")
+CASES = ("attach", "reuse", "checkpoint", "clear")
 
 
 def main() -> None:
@@ -305,8 +353,8 @@ def main() -> None:
             write_fixture(pictures, "fedcba9876543210", 24, 4, 6, 4, 9.0)
             subprocess.run([str(binary), mode, str(pictures)], check=True)
         subprocess.run([str(binary), "no-picture-dir", str(scratch / "attach")], check=True)
-        print("Orin serving picture lane host stand-in: attach, rotary hand-off, identity, reuse cutoff, and "
-              "checkpoint blocking passed")
+        print("Orin serving picture lane host stand-in: attach, rotary hand-off, identity, reuse cutoff, "
+              "attachment clearing, and checkpoint blocking passed")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

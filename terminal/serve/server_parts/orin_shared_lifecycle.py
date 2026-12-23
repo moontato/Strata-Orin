@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 
-from .orin_shared_wire import OWNER_CELLS, Refused, WireError
+from .orin_shared_wire import OWNER_CELLS, Refused, WireError, image_clause
 
 
 class Closed(RuntimeError):
@@ -221,12 +221,16 @@ class Lifecycle:
             return True
         return self._submit(op, timeout)
 
-    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False):
+    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False, images=None):
         """Preflight a run on the worker and return once accepted.
 
         `prepare(record)` runs on the worker with this lease's retained history (or
         None) and returns the token ids to submit. A previous run's HTTP bookkeeping
         may still be pending, so absent history falls back to the plain prompt.
+
+        `images` is the list of (image id, columns, rows) this run carries; it is named on the wire before the
+        run, and the engine's preflight is what matches it against the prompt. None - the text-only path - sends
+        no picture frame at all.
         """
         session = _Session(self)
 
@@ -246,6 +250,12 @@ class Lifecycle:
                         chosen = composed
                 if not isinstance(chosen, (list, tuple)) or not chosen:
                     raise ValueError('invalid prompt token list')
+                if images is not None:
+                    # Checked here, before anything reaches the wire: a malformed record is this process's mistake,
+                    # not something to hand to the engine and read back as a refusal.
+                    clause = image_clause(images)
+                    # Named before the run, on the same worker, so no other owner's frame lands between them.
+                    self._client.attach(wire, list(images), self._io)
                 cursor = self._client.run(wire, chosen, max_new, self._io)
             except Refused as exc:
                 if exc.reason == 'stale':

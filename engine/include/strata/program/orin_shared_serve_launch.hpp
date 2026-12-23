@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <streambuf>
+#include <string>
 #include <string_view>
 #include <unistd.h>
 
@@ -19,6 +20,9 @@ struct CheckpointLaunch {
     bool policy_adaptive = false;
     bool interval_given = false, slots_given = false, min_given = false;
     uint32_t interval = 4096, slots = 3, min_target = 2048;
+    // --orin-shared-picture-dir: the directory the serving engine reads <id>.sve1 picture embeddings from.
+    // Empty (the default) keeps the lane closed: S_IMG is refused and no picture file is opened.
+    std::string picture_dir;
 };
 
 inline bool decimal_value(std::string_view value, uint32_t low, uint32_t high, uint32_t& out) {
@@ -46,6 +50,7 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
     std::array<bool, sizeof(profile) / sizeof(profile[0])> seen{};
     CheckpointLaunch parsed;
     bool checkpoint_seen = false, policy_seen = false, interval_seen = false, slots_seen = false, min_seen = false;
+    bool picture_seen = false;
     for (int i = 1; i < argc; ++i) {
         size_t n = 0;
         while (n < seen.size() && profile[n].name != argv[i]) ++n;
@@ -95,6 +100,17 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
             min_seen = true;
             continue;
         }
+        if (flag == "--orin-shared-picture-dir") {
+            if (picture_seen) return false;
+            if (++i == argc) return false;
+            const std::string_view value(argv[i]);
+            // An absolute directory, no longer than the wire can carry, and not another switch in disguise.
+            if (value.empty() || value[0] != '/' || value.substr(0, 2) == "--" || value.size() > 512 ||
+                value.back() == '/') return false;
+            parsed.picture_dir = std::string(value);
+            picture_seen = true;
+            continue;
+        }
         return false;
     }
     if ((policy_seen || interval_seen || slots_seen || min_seen) && !checkpoint_seen) return false;
@@ -102,6 +118,9 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
     const bool mtp_path = seen[3];
     const bool stop_eos = seen[4];
     if (batch_mtp != mtp_path || (batch_mtp && (!stop_eos || checkpoint_seen))) return false;
+    // The sampled-MTP backend has no picture path: S_IMG is refused there, so a picture directory is not accepted
+    // on that profile either.
+    if (batch_mtp && picture_seen) return false;
     parsed.enabled = checkpoint_seen;
     parsed.interval_given = interval_seen;
     parsed.slots_given = slots_seen;

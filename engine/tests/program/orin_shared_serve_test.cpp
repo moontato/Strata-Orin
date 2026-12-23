@@ -170,6 +170,24 @@ void parser_is_strict_and_counts_prompt() {
     check(!parse_request("S_RUN 0 1 2 ", request));
     check(!parse_request("S_RUN 0 1 2 1 2", request));
     check(parse_request("S_RUN 0 1 2 10,11,12", request) && request.prompt_tokens == 3);
+    // Pictures: a named grid per picture, or count zero for "this run names no picture".
+    check(parse_request("S_IMG 0 1 1 0123456789abcdef:4:6", request) && request.kind == Request::Kind::images &&
+          request.image_count == 1 && request.image_clause == "0123456789abcdef:4:6");
+    check(parse_request("S_IMG 0 1 0", request) && request.kind == Request::Kind::images && !request.image_count);
+    check(!parse_request("S_IMG 0 1 0 0123456789abcdef:4:6", request));
+    check(!parse_request("S_IMG 0 1", request));
+    check(!parse_request("S_IMG 0 1 1 0123456789abcdef:4", request));
+    check(!parse_request("S_IMG 0 1 2 0123456789abcdef:4:6", request));
+}
+
+// A backend that has no picture path refuses the frame instead of stopping the lane.
+void picture_frame_on_a_text_only_backend_is_a_named_refusal() {
+    Fake fake;
+    std::istringstream input("S_NEW 0\nS_IMG 0 1 0\nS_IMG 0 1 1 0123456789abcdef:4:6\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ERR invalid_request\nS_BYE\n");
+    check(fake.prefilled == 0 && fake.decoded == 0);
 }
 }
 
@@ -184,4 +202,5 @@ int main() {
     reused_prefix_cannot_exceed_prompt();
     initial_decode_cancel_and_reused_bounds();
     parser_is_strict_and_counts_prompt();
+    picture_frame_on_a_text_only_backend_is_a_named_refusal();
 }

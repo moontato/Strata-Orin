@@ -11,7 +11,9 @@ TEST = r'''
 #include <iostream>
 int main(int argc, char** argv) {
     using namespace strata::program::orin_shared_serve;
-    if (!launch_arguments(argc, argv)) return 2;
+    CheckpointLaunch parsed;
+    if (!launch_arguments(argc, argv, &parsed)) return 2;
+    if (!parsed.picture_dir.empty()) std::fprintf(stderr, "picture dir %s\n", parsed.picture_dir.c_str());
     WireOutput output;
     if (!output.open()) return 3;
     std::printf("library stdout\n");
@@ -86,6 +88,18 @@ def main():
                            '--eos-ids', '248044,248046']
         mtp = subprocess.run([binary, *mtp_good], capture_output=True, check=True, timeout=5)
         assert mtp.stdout == good.stdout and mtp.stderr == good.stderr, mtp
+        # The picture directory is opt-in on the serial profile: it reaches the parsed launch, and nothing else
+        # about the run changes.  On the sampled-MTP profile it is refused - that backend takes no picture.
+        picture = subprocess.run([binary, *ARGS, '--orin-shared-picture-dir', '/test/pictures'],
+                                 capture_output=True, check=True, timeout=5)
+        assert picture.stdout == good.stdout, picture.stdout
+        assert set(picture.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
+                                                    b'picture dir /test/pictures'}, picture.stderr
+        picture_checkpoint = subprocess.run([binary, *checkpoint_good, '--orin-shared-picture-dir', '/test/pictures'],
+                                            capture_output=True, check=True, timeout=5)
+        assert picture_checkpoint.stdout == good.stdout, picture_checkpoint.stdout
+        assert set(picture_checkpoint.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
+                                                               b'picture dir /test/pictures'}, picture_checkpoint.stderr
         for bad in [ARGS[1:], ARGS[:-1], ARGS[:-2], ARGS + ['--serve'], ARGS + ['--help'],
                     ARGS + ['--mtp', '/test/mtp'],
                     ARGS + ['--orin-shared-mtp-batch'],
@@ -100,12 +114,21 @@ def main():
                     ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-slots', '1'],
                     ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-slots', '5'],
                     ARGS + ['--orin-shared-checkpoints', '--orin-checkpoint-min-target', '0'],
+                    mtp_good + ['--orin-shared-picture-dir', '/test/pictures'],
+                    ARGS + ['--orin-shared-picture-dir'],
+                    ARGS + ['--orin-shared-picture-dir', 'test/pictures'],
+                    ARGS + ['--orin-shared-picture-dir', './test/pictures'],
+                    ARGS + ['--orin-shared-picture-dir', '/test/pictures/'],
+                    ARGS + ['--orin-shared-picture-dir', '--serve'],
+                    ARGS + ['--orin-shared-picture-dir', ''],
+                    ARGS + ['--orin-shared-picture-dir', '/test/pictures',
+                            '--orin-shared-picture-dir', '/test/other'],
                     ['8192garbage' if v == '8192' else v for v in ARGS],
                     ['--serve' if v == '/test/pack' else v for v in ARGS],
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:
             result = subprocess.run([binary, *bad], capture_output=True, timeout=5)
             assert result.returncode == 2 and not result.stdout and not result.stderr, result
-    print('Orin serving launch profile, prompt-tail isolation and opt-in graph-witness fence ordering passed')
+    print('Orin serving launch profile, picture-directory opt-in, prompt-tail isolation and opt-in graph-witness fence ordering passed')
 
 
 if __name__ == '__main__':

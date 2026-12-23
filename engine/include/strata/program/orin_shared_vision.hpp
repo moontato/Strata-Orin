@@ -133,6 +133,7 @@ struct ImageRecord {
     uint32_t ny = 0;
     uint32_t width = 0;  // n_embd
     size_t offset = 0;   // index into the float buffer
+    size_t file_at = 0;  // where this record's rows sit in the file it was read from
 
     const float* begin(const std::vector<float>& embeddings) const {
         return embeddings.data() + offset;
@@ -189,6 +190,7 @@ inline bool read_records(const std::vector<uint8_t>& file, uint32_t n_embd, std:
             return false;
         }
         record.offset = total;
+        record.file_at = at;   // where this record's rows sit in the file the caller read
         total += record.rows * record.width;
         if (total > kMaxOwnerImageBytes / sizeof(float) || out.size() >= kMaxImagesPerOwner) {
             err = "the embeddings file is larger than the owner bound";
@@ -201,6 +203,16 @@ inline bool read_records(const std::vector<uint8_t>& file, uint32_t n_embd, std:
         err = "the embeddings file holds no picture";
         return false;
     }
+    return true;
+}
+
+/// Copy one record's rows out of the file image and onto the end of the caller's float buffer.  The offsets
+/// read_records gave the records line up with the buffer built in the same order.
+inline bool append_record_rows(const std::vector<uint8_t>& file, const ImageRecord& record, std::vector<float>& out) {
+    if (record.file_at + record.bytes() > file.size()) return false;
+    const size_t at = out.size();
+    out.resize(at + record.rows * record.width);
+    std::memcpy(out.data() + at, file.data() + record.file_at, record.bytes());
     return true;
 }
 
@@ -410,10 +422,11 @@ inline bool pictures_match(const std::vector<uint64_t>& checkpoint_keys, const P
 /// prefill or step callback and clears it right after, so a callback's signature - and every run without a picture -
 /// stays exactly what it was.
 struct Handoff {
-    const int64_t* rows = nullptr;   // one address per cell in [row_first, row_first + row_cells), 0 where text
-    uint32_t row_first = 0;
+    // rows[cell] is the picture row to embed in place of the placeholder at that cell, null where the cell holds
+    // its own token.  Indexed from cell 0, the same way Prefill::embd_rows is, so a model side can take it as is.
+    const float* const* rows = nullptr;
     uint32_t row_cells = 0;
-    const int32_t* table = nullptr;  // (t, h, w) per cell, table_cells cells
+    const int32_t* table = nullptr;  // (t, h, w) per cell, table_cells cells from cell 0
     uint32_t table_cells = 0;
 };
 

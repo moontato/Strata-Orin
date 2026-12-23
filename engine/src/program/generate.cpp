@@ -1136,6 +1136,7 @@ struct Options {
     bool orin_checkpoint_interval_given = false;
     bool orin_checkpoint_slots_given = false;
     bool orin_checkpoint_min_target_given = false;
+    std::string orin_shared_picture_dir;   // --orin-shared-picture-dir: where S_IMG picture embeddings are read from
     bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
     bool orin_shared_storage() const { return orin_four_slot_probe || orin_shared_kv; }
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
@@ -1542,6 +1543,7 @@ void usage() {
                  "  --orin-four-slot-probe  experimental Orin shared resident INT8 KV; see docs/ORIN_FOUR_SLOT_PROBE.md\n"
                  "  --orin-shared-kv        require --serve and the closed Orin shared INT8 KV profile\n"
                  "  --orin-shared-mtp-batch opt in to sampled-MTP S_BATCH serving (requires --orin-shared-kv, --mtp, --stop-eos)\n"
+                 "  --orin-shared-picture-dir DIR  shared serving takes S_IMG pictures, rows read from DIR/<id>.sve1\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -3880,6 +3882,8 @@ int main(int argc, char** argv) {
             std::strcmp(argv[i], "--orin-shared-mtp-batch") == 0) orin_shared_requested = true;
         if (std::strcmp(argv[i], "--orin-shared-mtp-batch") == 0) sampled_mtp_lane = true;
     }
+    // The picture directory the closed profile validated, kept here until the parsed options exist.
+    std::string orin_shared_picture_dir_armed;
 #ifdef STRATA_ORIN_SHARED_PROBE
     // Keep monitoring through teardown, including owners, weights and CUDA views.
     std::optional<strata::program::orin_shared_serve_guard::HostWatchdog> orin_host_guard;
@@ -3936,6 +3940,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: Orin serving checkpoint chain armed (interval=%u cells, max_slots=%u, "
                                  "min_target=%u cells)\n", orin_checkpoint_launch.interval,
                          orin_checkpoint_launch.slots, orin_checkpoint_launch.min_target);
+        // The closed profile owns the picture directory too: this is the value the engine runs with, and it is
+        // carried to the parsed options below.
+        orin_shared_picture_dir_armed = orin_checkpoint_launch.picture_dir;
+        if (!orin_shared_picture_dir_armed.empty())
+            std::fprintf(stderr, "strata: Orin serving picture lane armed (picture embeddings read from %s)\n",
+                         orin_shared_picture_dir_armed.c_str());
         if (!orin_wire.open()) {
             std::fprintf(stderr, "strata: could not reserve stdout for the Orin serving protocol\n"); return 2;
         }
@@ -4413,6 +4423,7 @@ int main(int argc, char** argv) {
         else if (a == "--orin-shared-kv") { o.orin_shared_kv = true; }
         else if (a == "--orin-shared-mtp-batch") { o.orin_shared_mtp_batch = true; }
         else if (a == "--orin-shared-checkpoints") { o.orin_shared_checkpoints = true; }
+        else if (a == "--orin-shared-picture-dir") { o.orin_shared_picture_dir = next(a.c_str()); }
         else if (a == "--orin-checkpoint-interval" || a == "--orin-checkpoint-slots" ||
                  a == "--orin-checkpoint-min-target") {
             const std::string value = next(a.c_str());
@@ -4688,6 +4699,15 @@ int main(int argc, char** argv) {
     if ((o.orin_checkpoint_interval_given || o.orin_checkpoint_slots_given || o.orin_checkpoint_min_target_given) &&
         !o.orin_shared_checkpoints) {
         std::fprintf(stderr, "strata: Orin checkpoint bounds require --orin-shared-checkpoints\n");
+        return 2;
+    }
+    if (!orin_shared_picture_dir_armed.empty()) o.orin_shared_picture_dir = orin_shared_picture_dir_armed;
+    if (!o.orin_shared_picture_dir.empty() && !o.orin_shared_kv) {
+        std::fprintf(stderr, "strata: --orin-shared-picture-dir requires --orin-shared-kv\n");
+        return 2;
+    }
+    if (!o.orin_shared_picture_dir.empty() && o.orin_shared_mtp_batch) {
+        std::fprintf(stderr, "strata: sampled-MTP serving does not take pictures\n");
         return 2;
     }
     if (o.orin_probe()) {
@@ -6843,10 +6863,12 @@ int main(int argc, char** argv) {
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
-    // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.  The
+    // Orin shared serving picture lane (--orin-shared-picture-dir) needs the same table for the same reason.
+    const bool shared_picture_lane = o.orin_shared_kv && !o.orin_shared_picture_dir.empty();
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
-    if (o.vision) {
+    if (o.vision || shared_picture_lane) {
         const int64_t cells = o.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
@@ -7524,8 +7546,9 @@ int main(int argc, char** argv) {
         }
 #endif
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
-        // kernel its stage runs - set before any of its graphs is captured
-        if (o.vision) {
+        // kernel its stage runs - set before any of its graphs is captured.  The shared serving picture lane uses
+        // the same table.
+        if (o.vision || shared_picture_lane) {
             if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
                 cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
@@ -14621,6 +14644,52 @@ int main(int argc, char** argv) {
         if (o.orin_shared_kv) {
             namespace serving = strata::program::orin_shared_serve;
             namespace serving_cuda = strata::program::orin_shared_serve_cuda;
+            // The picture lane.  The adapter fills this hand-off with the run's embedding rows and this owner's
+            // (t, h, w) table before each unit it dispatches and clears it right after; a text-only run fills
+            // nothing, and every callback below then does exactly what it did before pictures existed.
+            strata::program::orin_shared_vision::Handoff picture_handoff{};
+            serving_cuda::ServingPicturePaths picture_paths{
+                o.orin_shared_picture_dir, static_cast<int32_t>(g.n_embd),
+                o.orin_shared_picture_dir.empty() ? nullptr : &picture_handoff};
+            // The device (t, h, w) table the rope kernels read (strata/kernels/mrope.hpp): the same table the
+            // reference --vision request uploads, written over the cells this run can reach and put back to the
+            // identity before any run that carries no picture.  A unit's table is at most one owner's share of the
+            // pool wide (262144 cells = 3.0 MB), and it is uploaded once per dispatched unit.
+            uint32_t mrope_cells = 0;   // cells the device table currently maps away from the identity
+            auto mrope_upload = [&](uint32_t cells) -> bool {
+                const size_t bytes = (size_t) cells * 3 * sizeof(int32_t);
+                if (!d_mrope || bytes > mrope_host.size() * sizeof(int32_t)) return false;
+                if (cudaMemcpy(d_mrope, mrope_host.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    cudaDeviceSynchronize();
+                    if (!st->mrope || cudaMemcpy(st->mrope, mrope_host.data(), bytes, cudaMemcpyHostToDevice) !=
+                                          cudaSuccess) return false;
+                }
+                return true;
+            };
+            auto mrope_put_owner = [&](const int32_t* table, uint32_t cells) -> bool {
+                if (!table || !cells || !d_mrope || cells > mrope_host.size() / 3) return false;
+                std::memcpy(mrope_host.data(), table, (size_t) cells * 3 * sizeof(int32_t));
+                if (!mrope_upload(cells)) return false;
+                mrope_cells = cells;
+                return true;
+            };
+            auto mrope_put_identity = [&]() -> bool {
+                if (!mrope_cells) return true;   // the text-only lane never touches the table
+                for (uint32_t c = 0; c < mrope_cells; ++c) {
+                    mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] =
+                        mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                }
+                if (!mrope_upload(mrope_cells)) return false;
+                mrope_cells = 0;
+                return true;
+            };
+            // Hand the unit's pictures to the model, or take the previous run's mapping back out of the way.
+            auto mrope_unit_begin = [&]() -> bool {
+                if (picture_handoff.table) return mrope_put_owner(picture_handoff.table, picture_handoff.table_cells);
+                return mrope_cells ? mrope_put_identity() : true;
+            };
             auto clear_model = [&](unsigned, strata::core::SessionState& s) {
                 // Adapter already cleared the private map. Reset QSA index, GDN
                 // and PLE history without destroying or rebinding captured views.
@@ -14632,16 +14701,25 @@ int main(int argc, char** argv) {
             auto serve_prefill = [&](unsigned b, strata::core::SessionState&, const int64_t* ids,
                                      size_t count, uint32_t pos) {
                 dispatch = "prefill";
+                if (!mrope_unit_begin()) return false;
                 const auto cpu = pf[b].stats().experts_cpu;
                 const auto gpu = pf[b].stats().experts_direct;
-                if (!pf[b].run(ids, static_cast<int64_t>(count), pos, err) ||
-                    pf[b].stats().experts_cpu != cpu) return false;
+                // A picture unit embeds the stored rows in place of its <|image_pad|> cells (Prefill::embd_rows,
+                // indexed by absolute cell, exactly as the reference vision request hands them over).  The pointer
+                // is the adapter's own host table and it stays alive until withdraw_pictures() after this call.
+                pf[b].embd_rows = picture_handoff.rows;
+                const bool ran = pf[b].run(ids, static_cast<int64_t>(count), pos, err);
+                pf[b].embd_rows = nullptr;
+                if (!ran || pf[b].stats().experts_cpu != cpu) return false;
                 groups = pf[b].stats().experts_direct - gpu;
                 return true;
             };
             auto serve_step = [&](unsigned b, strata::core::SessionState&, int64_t token,
                                    uint32_t pos, int64_t& next) {
                 dispatch = "verify";
+                // The cell this step writes keeps its logical KV cell index; only its rotary coordinates come from
+                // the owner's table, which is what keeps two owners' KV apart while each sees its own picture layout.
+                if (!mrope_unit_begin()) return false;
                 const auto gpu = drive.d.pcie_experts;
                 int32_t out = -1;
                 if (token < 0 || token >= g.n_vocab || token > INT32_MAX ||
@@ -14759,7 +14837,9 @@ int main(int argc, char** argv) {
                 return true;
             };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,
-                                          witness, std::move(map));
+                                          witness, std::move(map), picture_paths);
+            if (!o.orin_shared_picture_dir.empty() && !d_mrope)
+                fatal("Orin serving picture lane has no image position table");
             if (o.orin_shared_checkpoints) {
                 serving_cuda::ServingCheckpointConfig cfg{true, o.orin_checkpoint_interval,
                                                           o.orin_checkpoint_slots, o.orin_checkpoint_min_target};

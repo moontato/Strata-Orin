@@ -35,6 +35,35 @@ class Refused(RuntimeError):
         super().__init__(reason)
 
 
+# Pictures a lease may name for one run: at most 8 per owner, each a 16-hex image id with its grid, and no
+# picture over 4096x4096 or 16384 cells - the same limits the engine's parser and reader enforce.
+IMAGE_ID_LENGTH = 16
+MAX_IMAGES_PER_OWNER = 8
+MAX_IMAGE_SIDE = 4096
+MAX_IMAGE_CELLS = 16384
+
+
+def image_clause(images):
+    """`id:columns:rows` per picture, joined the way the engine's S_IMG parser reads them ('' for no picture)."""
+    if isinstance(images, (str, bytes)):
+        raise ValueError("images must be a list of (image id, columns, rows)")
+    records = list(images)
+    if len(records) > MAX_IMAGES_PER_OWNER:
+        raise ValueError("too many pictures for one owner")
+    parts = []
+    for record in records:
+        if not isinstance(record, tuple) or len(record) != 3:
+            raise ValueError("invalid image record")
+        key, columns, rows = record
+        if (not isinstance(key, str) or len(key) != IMAGE_ID_LENGTH or
+                any(c not in "0123456789abcdef" for c in key) or
+                type(columns) is not int or not 1 <= columns <= MAX_IMAGE_SIDE or
+                type(rows) is not int or not 1 <= rows <= MAX_IMAGE_SIDE or columns * rows > MAX_IMAGE_CELLS):
+            raise ValueError("invalid image record")
+        parts.append(f"{key}:{columns}:{rows}")
+    return ";".join(parts)
+
+
 @dataclass(frozen=True)
 class Event:
     kind: str  # poll, token, done, cancelled
@@ -197,6 +226,28 @@ class Client:
                 self._fail("invalid drop frame")
             lease._live = False
             self._slots[lease._slot] = None
+        finally:
+            self._lock.release()
+
+    def attach(self, lease, images, timeout):
+        """Name the pictures this lease's next run carries, or take the names back with an empty list.
+
+        `images` is a sequence of (image id, columns, rows); the id names the file <id>.sve1 in the picture
+        directory the engine was started with.  The engine matches these claims against the prompt's
+        <|image_pad|> cells at preflight, so this call never decides on its own what a run holds.
+        """
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._lease(lease)
+            clause = image_clause(images)
+            suffix = f"{lease._slot} {lease._generation}"
+            self._write(f"S_IMG {suffix} {len(list(images))}" + (f" {clause}" if clause else ""), deadline)
+            reply = self._read(deadline)
+            if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+                raise Refused(reply[6:])
+            if reply != f"S_IMG {suffix} {len(list(images))}":
+                self._fail("invalid picture frame")
         finally:
             self._lock.release()
 
