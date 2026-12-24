@@ -449,6 +449,24 @@ def _stager(tmp_path, grids=((4, 6),), broken=False):
     return picture_stager(FakeTokenizer(), render_text, literal_tags([]), vision, root), root, vision
 
 
+def test_picture_stager_preserves_tool_history(tmp_path):
+    from serve.frontend import literal_tags
+    root = tmp_path / 'pictures'
+    root.mkdir()
+    encoded = tmp_path / 'encoder'
+    encoded.mkdir()
+    seen = []
+    def render_text(messages, add_generation_prompt=True):
+        seen.append(messages)
+        return '<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>', ()
+    stage = picture_stager(FakeTokenizer(), render_text, literal_tags([]), FakeVision(encoded, ((4, 6),)), root)
+    history = [{'role': 'assistant', 'content': '', 'tool_calls': [
+        {'id': 'c1', 'type': 'function', 'function': {'name': 'weather', 'arguments': {'city': 'Paris'}}}]},
+        {'role': 'tool', 'tool_call_id': 'c1', 'name': 'weather', 'content': 'sunny'}]
+    stage(history + _picture_messages())
+    assert seen[0][:2] == history
+
+
 def _picture_messages(text='what is this?'):
     return [{'role': 'user', 'content': [{'type': 'text', 'text': text},
                                          {'type': 'image_url', 'image_url': {'url': 'file:///tmp/one.png'}}]}]

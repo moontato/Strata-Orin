@@ -40,9 +40,10 @@ def _has_pictures(messages) -> bool:
                for m in messages if isinstance(m, dict))
 
 
-# Only metadata known not to alter the rendered conversation is dropped. Non-empty images or tool calls in
-# these extra fields are refused: neither may be silently lost while normalizing a message.
+# Only metadata known not to alter the rendered conversation is dropped. Message-level images are refused;
+# assistant tool calls and tool-result identifiers are preserved for the template.
 _MESSAGE_EXTRAS = {'name', 'images', 'reasoning_content', 'reasoning', 'refusal', 'annotations', 'tool_calls',
+                   'tool_call_id',
                    'id', 'parentId', 'childrenIds', 'timestamp', 'model', 'modelName', 'done', 'status',
                    'usage', 'metadata'}
 
@@ -68,19 +69,61 @@ def _normalize_messages(messages):
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             return reject('message_not_object', index, value=message)
-        if 'role' not in message or 'content' not in message:
+        if ('role' not in message or ('content' not in message and not (
+                message.get('role') == 'assistant' and isinstance(message.get('tool_calls'), list)
+                and message['tool_calls']))):
             return reject('missing_role_or_content', index)
         if set(message) - {'role', 'content'} - _MESSAGE_EXTRAS:
             return reject('unsupported_message_keys', index)
         role = message['role']
-        if not isinstance(role, str) or role not in ('system', 'developer', 'user', 'assistant'):
+        if not isinstance(role, str) or role not in ('system', 'developer', 'user', 'assistant', 'tool'):
             return reject('unsupported_role', index, value=role)
         if message.get('images') is not None and message['images'] != []:
             return reject('unsupported_message_images', index)
-        if message.get('tool_calls') is not None and message['tool_calls'] != []:
+        calls = message.get('tool_calls')
+        if calls is not None and (not isinstance(calls, list) or (calls and role != 'assistant')):
             return reject('unsupported_message_tool_calls', index)
-        content = message['content']
-        if content is None and role != 'user':
+        normalized_calls = []
+        for call in calls or []:
+            if (not isinstance(call, dict) or call.get('type', 'function') != 'function' or
+                    not isinstance(call.get('function'), dict)):
+                return reject('invalid_tool_call', index)
+            function = call['function']
+            name, arguments = function.get('name'), function.get('arguments')
+            if not isinstance(name, str) or not name:
+                return reject('invalid_tool_call_name', index)
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except (ValueError, RecursionError):
+                    return reject('invalid_tool_call_arguments', index)
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                return reject('invalid_tool_call_arguments', index)
+            try:
+                # The lease digest sorts keys, while Qwen templates render arguments in insertion order.
+                # Canonicalize recursively so equal digests cannot hide a different rendered history.
+                arguments = json.loads(json.dumps(arguments, sort_keys=True, allow_nan=False))
+            except (TypeError, ValueError, RecursionError):
+                return reject('invalid_tool_call_arguments', index)
+            call_id = call.get('id')
+            if call_id is not None and (not isinstance(call_id, str) or not call_id):
+                return reject('invalid_tool_call_id', index)
+            canonical_call = {'type': 'function', 'function': {'name': name, 'arguments': arguments}}
+            if call_id is not None:
+                canonical_call['id'] = call_id
+            normalized_calls.append(canonical_call)
+        tool_id = message.get('tool_call_id')
+        if role == 'tool':
+            if not isinstance(tool_id, str) or not tool_id:
+                return reject('invalid_tool_result_id', index)
+            if message.get('name') is not None and not isinstance(message['name'], str):
+                return reject('invalid_tool_result_name', index)
+        elif tool_id is not None:
+            return reject('unexpected_tool_result_id', index)
+        content = message.get('content')
+        if content is None and role not in ('user', 'tool'):
             content = ''
         elif isinstance(content, list):
             if not content:
@@ -97,14 +140,22 @@ def _normalize_messages(messages):
                     if set(part) - {'type', 'text', 'annotations'}:
                         return reject('unsupported_text_part_keys', index, part_index)
                 else:
+                    if role == 'tool':
+                        return reject('unsupported_tool_result_part', index, part_index)
                     pictures = True
         elif not isinstance(content, str):
             return reject('unsupported_content_type', index, value=content)
-        normalized.append({'role': 'system' if role == 'developer' else role, 'content': content})
-    if not pictures:
-        for message in normalized:
-            if isinstance(message['content'], list):
-                message['content'] = ''.join(part['text'] for part in message['content'])
+        canonical = {'role': 'system' if role == 'developer' else role, 'content': content}
+        if normalized_calls:
+            canonical['tool_calls'] = normalized_calls
+        if role == 'tool':
+            canonical['tool_call_id'] = tool_id
+            if message.get('name') is not None:
+                canonical['name'] = message['name']
+        normalized.append(canonical)
+    for message in normalized:
+        if isinstance(message['content'], list) and (not pictures or message['role'] == 'tool'):
+            message['content'] = ''.join(part['text'] for part in message['content'])
     return normalized, None
 
 

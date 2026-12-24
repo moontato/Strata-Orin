@@ -199,8 +199,7 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
     def stage(messages, cancel=None, *, enable_thinking=False):
         # The same prepared form the template and the encoder are given everywhere else: content becomes the
         # template's list form, whose image items carry their source.
-        prepared = [{"role": m["role"],
-                     "content": _parts_of(m["content"]) if _has_image(m["content"]) else m["content"]}
+        prepared = [{**m, "content": _parts_of(m["content"]) if _has_image(m["content"]) else m["content"]}
                     for m in messages]
         marked, _kept, _changed = mark_think_literals(prepared, None, tags)
         sources = images_of(marked)                 # prompt order, as the template writes one marker per item

@@ -5,10 +5,11 @@ import socket
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from server_parts.orin_shared_http import create_handler
+from server_parts.orin_shared_http import _normalize_messages, _turn_digest, create_handler
 from server_parts.orin_shared_lifecycle import Lifecycle
 from server_parts.orin_shared_wire import Event, Refused
 
@@ -211,6 +212,110 @@ def test_text_parts_do_not_invoke_picture_stager(pictures_enabled):
         server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
 
+@pytest.mark.parametrize('assistant_content', [None, '', 'missing'])
+@pytest.mark.parametrize('arguments', ['{"city":"Paris"}', {'city': 'Paris'}])
+def test_webui_tool_history_is_normalized(serving, assistant_content, arguments):
+    server, wire = serving
+    messages = [
+        {'role': 'user', 'content': 'weather?'},
+        {'role': 'assistant', 'content': assistant_content,
+         'tool_calls': [{'id': 'call-1', 'type': 'function',
+                         'function': {'name': 'weather', 'arguments': arguments}}]},
+        {'role': 'tool', 'tool_call_id': 'call-1', 'name': 'weather',
+         'content': [{'type': 'text', 'text': 'sun'}, {'type': 'input_text', 'text': 'ny'}]},
+        {'role': 'user', 'content': 'hi'},
+    ]
+    if assistant_content == 'missing':
+        del messages[1]['content']
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(messages=messages))
+    assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'hello'
+    assert wire.rendered_messages == [[
+        {'role': 'user', 'content': 'weather?'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'call-1', 'type': 'function', 'function': {'name': 'weather', 'arguments': {'city': 'Paris'}}}]},
+        {'role': 'tool', 'tool_call_id': 'call-1', 'name': 'weather', 'content': 'sunny'},
+        {'role': 'user', 'content': 'hi'},
+    ]]
+
+
+@pytest.mark.parametrize('template_path', [
+    Path(__file__).parent / 'chat_template.jinja',
+    Path(__file__).parent.parent / 'tests/data/qwen4/chat_template.jinja',
+])
+def test_tool_history_renders_with_real_templates(template_path):
+    from serve.frontend import ChatTemplate
+    template = ChatTemplate(template_path)
+    rendered = []
+    def render(messages):
+        rendered.append(template.render(messages, enable_thinking=False))
+        return [1, 2]
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=render,
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12}, api_key='secret')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        messages = [{'role': 'user', 'content': 'weather?'},
+                    {'role': 'assistant', 'content': None, 'tool_calls': [
+                        {'id': 'c1', 'type': 'function',
+                         'function': {'name': 'weather', 'arguments': '{"city":"Paris"}'}}]},
+                    {'role': 'tool', 'tool_call_id': 'c1', 'content': 'sunny'},
+                    {'role': 'user', 'content': 'hi'}]
+        assert request(server, 'POST', '/v1/chat/completions', payload(messages=messages))[0] == 200
+        assert '<function=weather>' in rendered[0] and '<parameter=city>' in rendered[0]
+        assert 'Paris' in rendered[0] and 'sunny' in rendered[0] and 'hi' in rendered[0]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_tool_history_digest_retains_calls_results_and_ids():
+    def normalized(arguments, result='sunny', call_id='c1'):
+        messages, error = _normalize_messages([
+            {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': call_id, 'function': {'name': 'weather', 'arguments': arguments}}]},
+            {'role': 'tool', 'tool_call_id': call_id, 'content': result}])
+        assert error is None
+        return messages
+    canonical = normalized({'city': 'Paris'})
+    assert _turn_digest(canonical) == _turn_digest(normalized('{"city":"Paris"}'))
+    assert _turn_digest(canonical) != _turn_digest(normalized({'city': 'Rome'}))
+    assert _turn_digest(canonical) != _turn_digest(normalized({'city': 'Paris'}, result='rain'))
+    assert _turn_digest(canonical) != _turn_digest(normalized({'city': 'Paris'}, call_id='c2'))
+    reordered_a = normalized({'z': {'b': 2, 'a': 1}, 'a': 0})
+    reordered_b = normalized({'a': 0, 'z': {'a': 1, 'b': 2}})
+    assert _turn_digest(reordered_a) == _turn_digest(reordered_b)
+    # Templates iterate mappings in insertion order, including nested mappings rendered as JSON.
+    assert json.dumps(reordered_a) == json.dumps(reordered_b)
+
+
+def test_invalid_tool_history_is_refused_without_logging_values(serving, capsys):
+    server, wire = serving
+    secret = 'SECRET-TOOL-CONTENT'
+    bad = [
+        ({'role': 'user', 'content': 'hi', 'tool_calls': [{'function': {}}]}, 'unsupported_message_tool_calls'),
+        ({'role': 'assistant', 'content': '', 'tool_calls': [{'type': 'custom', 'function': {}}]}, 'invalid_tool_call'),
+        ({'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': secret, 'arguments': secret}}]},
+         'invalid_tool_call_arguments'),
+        ({'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': 'f', 'arguments': '[1]'}}]},
+         'invalid_tool_call_arguments'),
+        ({'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': 'f', 'arguments': '{"x":NaN}'}}]},
+         'invalid_tool_call_arguments'),
+        ({'role': 'tool', 'content': secret}, 'invalid_tool_result_id'),
+        ({'role': 'tool', 'tool_call_id': 'c1', 'content': None}, 'unsupported_content_type'),
+        ({'role': 'tool', 'tool_call_id': 'c1', 'content': [{'type': 'image_url', 'image_url': secret}]},
+         'unsupported_tool_result_part'),
+    ]
+    for message, reason in bad:
+        status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(messages=[message]))
+        assert status == 400 and json.loads(raw)['error']['message'] == 'Only text chat messages are supported'
+        log = capsys.readouterr().err
+        assert secret not in log
+        assert json.loads(log.removeprefix('Orin shared HTTP rejected messages: '))['reason'] == reason
+    assert not wire.seen
+
+
 def test_batch_normalizes_text_parts_before_rendering():
     class BatchLifecycle:
         def run_batch(self, requests, *, timeout, cancel):
@@ -231,6 +336,12 @@ def test_batch_normalizes_text_parts_before_rendering():
         status, _, raw = request(server, 'POST', '/v1/orin/batch', {'requests': [item]})
         assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'hello'
         assert rendered == [[{'role': 'system', 'content': 'hi'}]]
+        tool_item = {'messages': [{'role': 'assistant', 'content': None, 'tool_calls': [
+            {'id': 'c1', 'function': {'name': 'f', 'arguments': '{"x":1}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'result'}, {'role': 'user', 'content': 'hi'}]}
+        assert request(server, 'POST', '/v1/orin/batch', {'requests': [tool_item]})[0] == 200
+        assert rendered[1][0]['tool_calls'][0]['function']['arguments'] == {'x': 1}
+        assert rendered[1][1]['tool_call_id'] == 'c1'
     finally:
         server.shutdown(); server.server_close(); thread.join()
 
@@ -254,7 +365,7 @@ def test_invalid_message_shapes_log_safe_structural_reasons(serving, capsys):
          'unsupported_text_part_keys'),
         ({'messages': [{'role': 'user', 'content': secret, 'images': [secret]}]}, 'unsupported_message_images'),
         ({'messages': [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': secret}]}]},
-         'unsupported_message_tool_calls'),
+         'invalid_tool_call'),
         ({'messages': [{'role': 'user', 'content': secret, secret: 'value'}]}, 'unsupported_message_keys'),
     ]
     for body, reason in cases:
