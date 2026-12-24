@@ -190,15 +190,17 @@ int main(int argc, char** argv) {
     if (mode == "sampling") {
         // What the model side saw.  A frame belongs to one lease's next run: the run's admission installs it, and no
         // other lease's run can pick it up.
-        struct Install { unsigned slot; bool greedy; int penalty_last_n; uint64_t seed; uint64_t counter;
-                         bool gumbel; bool logit_bias; float temperature; int top_k; int min_keep; };
+        struct Install { unsigned slot; uint64_t generation; uint32_t prompt_cells; bool greedy;
+                         int penalty_last_n; uint64_t seed; uint64_t counter; bool gumbel; bool logit_bias;
+                         float temperature; int top_k; int min_keep; };
         std::vector<Install> installed;
         bool have_penalty_window = true, install_ok = true;
-        auto configure = [&](unsigned slot, const strata::kernels::SamplerParams& p) {
+        auto configure = [&](unsigned slot, uint64_t generation, uint32_t run_prompt_cells,
+                              const strata::kernels::SamplerParams& p) {
             if (p.penalty_last_n > 0 && !have_penalty_window) return false;
             if (!install_ok) return false;
-            installed.push_back({slot, p.greedy, p.penalty_last_n, p.seed, p.counter, p.gumbel,
-                                 p.logit_bias != nullptr, p.temperature, p.top_k, p.min_keep});
+            installed.push_back({slot, generation, run_prompt_cells, p.greedy, p.penalty_last_n, p.seed, p.counter,
+                                 p.gumbel, p.logit_bias != nullptr, p.temperature, p.top_k, p.min_keep});
             return true;
         };
         const auto greedy = strata::program::orin_shared_serve::greedy_serving_sampling();
@@ -247,6 +249,8 @@ int main(int argc, char** argv) {
         assert(a.apply_sampling(0, g0, sp, e, reply) && reply == "S_CFG 0 " + std::to_string(g0));
         assert(installed.size() == 1);
         // The frame cannot smuggle in what the wire cannot name.
+        // The frame names the parameters for a run that has not been admitted yet; it carries no prompt.
+        assert(installed[0].generation == g0 && installed[0].prompt_cells == 0);
         assert(installed[0].slot == 0 && !installed[0].greedy && installed[0].penalty_last_n == 64 &&
                installed[0].seed == 7 && installed[0].counter == 0 && !installed[0].gumbel &&
                !installed[0].logit_bias && installed[0].top_k == 40 && installed[0].min_keep == 2);
@@ -269,7 +273,8 @@ int main(int argc, char** argv) {
         assert(installed.size() == 1);
         // A lease that named nothing draws greedy even while another lease's frame stands.
         assert(pre(1, g1, "10,11", 1) && reused == 0);
-        assert(installed.size() == 2 && installed[1].slot == 1 && installed[1].greedy &&
+        assert(installed.size() == 2 && installed[1].slot == 1 && installed[1].prompt_cells == 2 &&
+               installed[1].generation == g1 && installed[1].prompt_cells == 2 && installed[1].greedy &&
                installed[1].penalty_last_n == 0 && installed[1].seed == 0);
         assert(run_to_end(1, g1, "10,11", 1, reused) && private_pos[1] == 3);
         // If the model side cannot install the parameters at all, the run is refused before it starts: the lease's
@@ -282,13 +287,14 @@ int main(int argc, char** argv) {
         assert(maps[0] == maps0_before && pool.allocated_pages() == pages_before && installed.size() == 2);
         // The run this lease's frame named installs the parameters that frame named.
         assert(pre(0, g0, "1,2", 1) && reused == 0);
-        assert(installed.size() == 3 && installed[2].slot == 0 && !installed[2].greedy &&
-               installed[2].temperature == 0.7f && installed[2].penalty_last_n == 64);
+        assert(installed.size() == 3 && installed[2].slot == 0 && installed[2].prompt_cells == 2 &&
+               !installed[2].greedy && installed[2].temperature == 0.7f && installed[2].penalty_last_n == 64);
         assert(!a.apply_sampling(0, g0, greedy, e, reply) && e == Error::invalid_request);  // a run is in flight
         assert(run_to_end(0, g0, "1,2", 1, reused) && private_pos[0] == 3);
         // The frame configured that run and nothing after it.
         assert(pre(0, g0, "1,2,3", 1) && reused == 3);
-        assert(installed.back().slot == 0 && installed.back().greedy && installed.back().penalty_last_n == 0);
+        assert(installed.back().slot == 0 && installed.back().prompt_cells == 3 && installed.back().greedy &&
+               installed.back().penalty_last_n == 0);
         assert(run_to_end(0, g0, "1,2,3", 1, reused));
         // A frame named mid-run is refused; naming one before a run, then cancelling that run, leaves the lease
         // greedy, and a fresh lease on the same slot starts greedy too.
@@ -314,12 +320,14 @@ int main(int argc, char** argv) {
     if (mode == "sampling-wire") {
         // The wire end of the same rule: one S_CFG reply per frame, and every other frame of the run - including
         // the run right after it - exactly as the greedy lane has always answered them.
-        struct Install { unsigned slot; bool greedy; int penalty_last_n; float temperature; };
+        struct Install { unsigned slot; uint64_t generation; uint32_t prompt_cells; bool greedy;
+                         int penalty_last_n; float temperature; };
         std::vector<Install> installed;
         bool have_penalty_window = true;
-        auto configure = [&](unsigned slot, const strata::kernels::SamplerParams& p) {
+        auto configure = [&](unsigned slot, uint64_t generation, uint32_t run_prompt_cells,
+                              const strata::kernels::SamplerParams& p) {
             if (p.penalty_last_n > 0 && !have_penalty_window) return false;
-            installed.push_back({slot, p.greedy, p.penalty_last_n, p.temperature});
+            installed.push_back({slot, generation, run_prompt_cells, p.greedy, p.penalty_last_n, p.temperature});
             return true;
         };
         assert(a.enable_sampling(configure) && a.sampling_enabled());
@@ -329,8 +337,8 @@ int main(int argc, char** argv) {
         assert(pump(greedy_in, greedy_out, a, logical, 100, 512) == Status::quit);
         assert(greedy_out.str() == "S_READY 1 4 524288 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\n"
                                    "S_POLL 1 1\nS_T 1 1 4\nS_DONE 1 1 2 0 1 3\nS_BYE\n");
-        assert(installed.size() == 1 && installed[0].slot == 1 && installed[0].greedy &&
-               installed[0].penalty_last_n == 0);
+        assert(installed.size() == 1 && installed[0].slot == 1 && installed[0].prompt_cells == 2 &&
+               installed[0].greedy && installed[0].penalty_last_n == 0);
         std::istringstream sampled_in("S_NEW 2\nS_CFG 2 1 7 0.7 40 0.9 0.05 2 0 1 0 0\nS_RUN 2 1 1 1,2\n"
                                       "S_NEXT 2 1\nS_NEXT 2 1\nS_NEXT 2 1\nS_FINISH 2 1\n"
                                       "S_RUN 2 1 1 1,2,5\nS_NEXT 2 1\nS_FINISH 2 1\nS_QUIT\n");
@@ -341,8 +349,11 @@ int main(int argc, char** argv) {
         assert(sampled_out.str() == "S_READY 1 4 524288 262144\nS_NEW 2 1\nS_CFG 2 1\nS_ACCEPT 2 1\nS_POLL 2 1\n"
                                     "S_POLL 2 1\nS_POLL 2 1\nS_T 2 1 5\nS_DONE 2 1 2 0 1 3\nS_ACCEPT 2 1\n"
                                     "S_POLL 2 1\nS_T 2 1 8\nS_DONE 2 1 3 3 1 4\nS_BYE\n");
-        assert(installed.size() == 4 && !installed[1].greedy && installed[1].temperature == 0.7f &&
-               installed[1].penalty_last_n == 0 && !installed[2].greedy && installed[2].temperature == 0.7f &&
+        // The frame carries no prompt; each run's admission carries its own.
+        assert(installed.size() == 4 && installed[0].prompt_cells == 2 && installed[1].prompt_cells == 0 &&
+               installed[2].prompt_cells == 2 && installed[3].prompt_cells == 3 &&
+               !installed[1].greedy && installed[1].temperature == 0.7f && installed[1].penalty_last_n == 0 &&
+               !installed[2].greedy && installed[2].temperature == 0.7f &&
                installed[3].greedy && installed[3].penalty_last_n == 0);
         // A penalty the model side cannot supply is refused on its own frame, and no run starts.
         have_penalty_window = false;

@@ -109,7 +109,11 @@ class Adapter {
     // The model side's sampling hook: install this slot's sampler parameters (and whatever penalty history it needs
     // with them) before the run's first step.  Empty by default: an engine that never installs one has no sampling
     // path and refuses S_CFG, exactly as it did before this frame existed.
-    using Configure = std::function<bool(uint32_t, const strata::kernels::SamplerParams&)>;
+    // A frame names the parameters (run_prompt_cells 0: no run is admitted yet, the model side validates and
+    // remembers them); a run's admission installs them for that lease, and run_prompt_cells is that run's prompt
+    // cells - the cell its reply begins at, which is what a penalty window counts from.
+    using Configure = std::function<bool(uint32_t slot, uint64_t generation, uint32_t run_prompt_cells,
+                                         const strata::kernels::SamplerParams&)>;
     Pool& pool_;
     const std::array<SessionState*, Pool::slot_count> views_;
     Reset reset_;
@@ -441,7 +445,7 @@ public:
         // Installed where the sampler state lives, outside any captured graph.  This is also where a penalty window
         // the model side cannot supply is refused: sample_tokens exits the process if penalty_last_n > 0 reaches it
         // with no history, so a run that cannot install its history is refused before it starts.
-        if (!configure_(slot, fresh)) {
+        if (!configure_(slot, gen, 0, fresh)) {
             std::fprintf(stderr, "strata: Orin serving sampling refused for slot=%u generation=%llu: the model side "
                                  "cannot install these parameters (penalties need the penalty-history window this "
                                  "engine was started with)\n", slot, (unsigned long long) gen);
@@ -782,7 +786,7 @@ public:
         // that named none.  Installed per run, from the lease, so a frame one lease sent cannot reach another's run.
         // It is host state outside every captured graph (verify.hpp: set_sampling and set_history run outside the
         // graph), so the graph witness counts this run reports do not move with it.
-        if (configure_ && !configure_(slot, owner.sampling)) {
+        if (configure_ && !configure_(slot, gen, (uint32_t) prompt_.size(), owner.sampling)) {
             std::fprintf(stderr, "strata: Orin serving sampling could not be installed for slot=%u generation=%llu: "
                                  "the run is refused\n", slot, (unsigned long long) gen);
             run_checkpoint_ = {};

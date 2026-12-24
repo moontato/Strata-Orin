@@ -14717,6 +14717,62 @@ int main(int argc, char** argv) {
                 if (picture_handoff.table) return mrope_put_owner(picture_handoff.table, picture_handoff.table_cells);
                 return mrope_cells ? mrope_put_identity() : true;
             };
+            // --orin-shared-sampling, the model side.  A lease's S_CFG parameters are installed on its own verifier
+            // before that run's first step, and a lease that names penalties gets a real penalty history WITH them:
+            // sampler.cu terminates the process when penalty_last_n > 0 finds no history buffer, so the pair is
+            // installed together or the run is refused at the wire (orin_shared_serve_cuda.hpp::apply_sampling).
+            // The history is one row of penalty_last_n int32 per verify window; this route verifies one row at a
+            // time and serves one lease at a time, so one buffer at the wire's widest window covers every run.
+            // It is allocated once, priced like every other device allocation on this lane, and only when the lane
+            // is open - a greedy run keeps the null history it has always had, which is the byte-for-byte path.
+            constexpr int kOrinPenaltyWindow = 4096;   // S_CFG's widest penalty_last_n
+            const size_t orin_hist_slots = o.orin_shared_sampling ? (size_t) 2 * kOrinPenaltyWindow : 0;
+            int32_t* d_orin_hist = nullptr;
+            std::vector<int32_t> orin_hist_stage(orin_hist_slots, -1);
+            if (orin_hist_slots) {
+                Facts hist_from{};
+                if (!memory("before serving penalty history", backend.remaining, &hist_from))
+                    fatal("serving penalty history admission");
+                const strata::core::OnDevice on_hist(primary_device);
+                if (cudaMalloc(&d_orin_hist, orin_hist_slots * sizeof(int32_t)) != cudaSuccess) {
+                    d_orin_hist = nullptr;
+                    fatal("the serving penalty-history allocation failed");
+                }
+                Facts hist_to{};
+                memory("after serving penalty history", backend.remaining, &hist_to);
+                charge("serving penalty history", 0, hist_from, hist_to, orin_hist_slots * sizeof(int32_t));
+            }
+            std::array<strata::kernels::SamplerParams, Pool::slot_count> orin_sampling{};
+            std::array<uint32_t, Pool::slot_count> orin_reply0{};   // the cell this run's reply begins at
+            std::array<std::vector<int32_t>, Pool::slot_count> orin_reply{};   // its tokens, in cell order
+            for (auto& sp : orin_sampling) sp = serving::greedy_serving_sampling();
+            auto orin_install = [&](uint32_t b, uint64_t generation, uint32_t run_prompt_cells,
+                                    const strata::kernels::SamplerParams& sp) -> bool {
+                if (b >= vf.size() || b >= orin_sampling.size()) return false;
+                if (sp.penalty_last_n > 0 && (!d_orin_hist || sp.penalty_last_n > kOrinPenaltyWindow)) return false;
+                orin_sampling[b] = sp;
+                vf[b].set_sampling(sp);
+                const int rows = sp.penalty_last_n > 0 ? sp.penalty_last_n : 0;
+                vf[b].set_history(rows ? d_orin_hist : nullptr, rows);
+                if (run_prompt_cells) {
+                    orin_reply0[b] = run_prompt_cells;
+                    orin_reply[b].clear();
+                }
+                // What a run that changes the draw actually got, named with the lease it belongs to, printed when
+                // that run is admitted.  A greedy run with no penalties prints nothing, and the frame that merely
+                // named the parameters has already been witnessed by the adapter: the lane's log stays exactly what
+                // it was for every run that does not sample.
+                if (run_prompt_cells && (!sp.greedy || sp.penalty_last_n > 0))
+                    std::fprintf(stderr, "strata: Orin serving draw slot=%u generation=%llu prompt_cells=%u "
+                                         "greedy=%d temperature=%.9g top_k=%d top_p=%.9g min_p=%.9g min_keep=%d "
+                                         "seed=%llu penalty_last_n=%d penalty_repeat=%.9g penalty_freq=%.9g "
+                                         "penalty_present=%.9g\n",
+                                 b, (unsigned long long) generation, run_prompt_cells, sp.greedy ? 1 : 0,
+                                 (double) sp.temperature, sp.top_k, (double) sp.top_p, (double) sp.min_p, sp.min_keep,
+                                 (unsigned long long) sp.seed, sp.penalty_last_n, (double) sp.penalty_repeat,
+                                 (double) sp.penalty_freq, (double) sp.penalty_present);
+                return true;
+            };
             auto clear_model = [&](unsigned, strata::core::SessionState& s) {
                 // Adapter already cleared the private map. Reset QSA index, GDN
                 // and PLE history without destroying or rebinding captured views.
@@ -14747,6 +14803,31 @@ int main(int argc, char** argv) {
                 // The cell this step writes keeps its logical KV cell index; only its rotary coordinates come from
                 // the owner's table, which is what keeps two owners' KV apart while each sees its own picture layout.
                 if (!mrope_unit_begin()) return false;
+                // A run that named penalties counts the tokens its own reply has written (issue #4590): the tail is
+                // this run's reply cells so far and the window is the token being fed, exactly the one row
+                // penalty_rows builds for a one-row window.  The prompt's last cell (pos just below the run's
+                // prompt end) belongs to reading the prompt, so it keeps the empty tail the solo route gives it.
+                const int penalty_rows_wide = orin_sampling[b].penalty_last_n;
+                if (penalty_rows_wide > 0) {
+                    const int32_t feed = static_cast<int32_t>(token);
+                    if ((uint64_t) pos + 1 < orin_reply0[b]) return false;   // a cell before this run's prompt end
+                    const bool in_reply = (uint64_t) pos >= orin_reply0[b];
+                    if (in_reply && (size_t) ((uint64_t) pos - orin_reply0[b]) != orin_reply[b].size()) {
+                        err = "serving reply cells arrived out of order";
+                        return false;
+                    }
+                    // The row this step's pick follows: this reply's cells so far - empty for the prompt's last
+                    // cell, which belongs to reading the prompt - and then the token being fed.  It is staged on
+                    // every step of a penalised run: one buffer serves the lane, so a row left over from another
+                    // lease would penalise this run with that lease's tokens.
+                    strata::kernels::penalty_rows(orin_reply[b].data(), (int64_t) orin_reply[b].size(),
+                                                  &feed, 1, penalty_rows_wide, orin_hist_stage.data());
+                    const strata::core::OnDevice on_hist(primary_device);
+                    if (cudaMemcpy(d_orin_hist, orin_hist_stage.data(),
+                                   (size_t) penalty_rows_wide * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                        cudaSuccess) return false;
+                    if (in_reply) orin_reply[b].push_back(feed);
+                }
                 const auto gpu = drive.d.pcie_experts;
                 int32_t out = -1;
                 if (token < 0 || token >= g.n_vocab || token > INT32_MAX ||
@@ -14865,6 +14946,14 @@ int main(int argc, char** argv) {
             };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,
                                           witness, std::move(map), picture_paths);
+            if (o.orin_shared_sampling) {
+                if (!adapter.enable_sampling(orin_install)) fatal("Orin serving sampling lane refused");
+                std::fprintf(stderr, "strata: Orin serving sampling lane wired: every lease gets its own S_CFG "
+                                     "parameters on its own verifier before its run, penalties with a %s history "
+                                     "(window up to %d tokens, %llu KB device, reply-only tail)\n",
+                             d_orin_hist ? "device penalty window" : "refused without one", kOrinPenaltyWindow,
+                             (unsigned long long) (orin_hist_slots * sizeof(int32_t) / 1024));
+            }
             if (!o.orin_shared_picture_dir.empty() && !d_mrope)
                 fatal("Orin serving picture lane has no image position table");
             if (o.orin_shared_checkpoints) {
@@ -14887,6 +14976,8 @@ int main(int argc, char** argv) {
                     (unsigned long long) graph_witness_before_warmup,
                     (unsigned long long) graph_witness_ready,
                     (unsigned long long) Verifier::graphs_made());
+            if (d_orin_hist && cudaFree(d_orin_hist) != cudaSuccess) fatal("serving penalty history release");
+            d_orin_hist = nullptr;
             strata::core::session_graphs_free(gr);
             return status == serving::Status::quit ? 0 : 1;
         }
