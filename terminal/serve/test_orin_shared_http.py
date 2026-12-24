@@ -602,6 +602,92 @@ def test_make_renderers_pass_tools_to_real_qwen_template():
     assert '<tools>' in tokenizer.text and 'weather' in tokenizer.text
 
 
+BACKPORT_TOOLS = [{'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object', 'properties': props}}}
+                  for name, props in (('read', {'path': {'type': 'string'}, 'limit': {'type': 'integer'}}),
+                                      ('edit', {'oldString': {'type': 'string'}, 'newString': {'type': 'string'},
+                                                'path': {'type': 'string'}}))]
+# #10174: prose running straight into the call, on the same line, inside the reasoning.
+ISSUE_10174 = ('...assertions in the tests:<tool_call>\n<function=read>\n<parameter=path>\n/skills/fixtures.py\n'
+               '</parameter>\n<parameter=limit>\n60\n</parameter>\n</function>\n</tool_call>')
+ISSUE_10174_REASONING = '...assertions in the tests:'
+ISSUE_10174_ARGS = {'path': '/skills/fixtures.py', 'limit': 60}
+# PR #10195: a quoted tag glued to </think>, then the model's call.
+PR_10195 = ("plan `code;`</think><tool_call>\n<function=read>\n<parameter=path>\n/p.py\n</parameter>\n</function>\n</tool_call>")
+PR_10195_REASONING = 'plan `code;`'
+PR_10195_ARGS = {'path': '/p.py'}
+# #10203: a call whose parameters have no </parameter> and no </function>.
+ISSUE_10203 = ('<tool_call>\n<function=edit>\n<parameter=oldString>\nalpha\n<parameter=newString>\nbeta\n'
+               '<parameter=path>\n/a.go\n</tool_call>')
+ISSUE_10203_ARGS = {'oldString': 'alpha', 'newString': 'beta', 'path': '/a.go'}
+
+
+def carve(text, pieces):
+    step = -(-len(text) // pieces)
+    return [text[i:i + step] for i in range(0, len(text), step)]
+
+
+def queue_text(wire, text, pieces):
+    """The model's text across `pieces` tokens (split mid-tag) and then the end token."""
+    chunks = carve(text, pieces)
+    wire.tokens = [20 + k for k in range(len(chunks))] + [12]
+    wire.token_data.update({20 + k: chunk.encode() for k, chunk in enumerate(chunks)})
+
+
+def streamed_reply(raw):
+    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+    deltas = [event['choices'][0]['delta'] for event in events]
+    calls = [call for delta in deltas for call in delta.get('tool_calls') or []]
+    return (''.join(d.get('reasoning_content', '') for d in deltas),
+            ''.join(d.get('content', '') for d in deltas), calls,
+            events[-1]['choices'][0]['finish_reason'])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('pieces', [1, 2, 7, 23])
+@pytest.mark.parametrize('effort,text,expected,tools_index', [
+    ('high', ISSUE_10174, (ISSUE_10174_REASONING, 'read', ISSUE_10174_ARGS), 0),
+    ('high', PR_10195, (PR_10195_REASONING, 'read', PR_10195_ARGS), 0),
+    ('none', ISSUE_10203, ('', 'edit', ISSUE_10203_ARGS), 1),
+])
+def test_backported_parser_cases_through_shared_http(serving, stream, pieces, effort, text, expected, tools_index):
+    server, wire = serving
+    queue_text(wire, text, pieces)
+    expected_reasoning, name, arguments = expected
+    body = payload(stream=stream, reasoning_effort=effort, max_completion_tokens=512,
+                   tools=[BACKPORT_TOOLS[tools_index]])
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
+    assert status == 200, raw
+    if stream:
+        reasoning, content, calls, finish = streamed_reply(raw)
+    else:
+        choice = json.loads(raw)['choices'][0]
+        reasoning = choice['message'].get('reasoning_content', '')
+        content = choice['message']['content']
+        calls = choice['message'].get('tool_calls', [])
+        finish = choice['finish_reason']
+    assert finish == 'tool_calls' and content == ''
+    assert reasoning == expected_reasoning
+    assert len(calls) == 1 and calls[0]['type'] == 'function' and calls[0]['function']['name'] == name
+    assert json.loads(calls[0]['function']['arguments']) == arguments
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_a_named_tool_call_without_a_declared_tool_stays_text(serving, stream):
+    server, wire = serving
+    queue_text(wire, 'I could run <tool_call>\n<function=read>\n<parameter=path>\n/p\n</parameter>\n</function>\n</tool_call>', 1)
+    status, _, raw = request(server, 'POST', '/v1/chat/completions',
+                             payload(stream=stream, reasoning_effort='none', max_completion_tokens=512,
+                                     tools=[BACKPORT_TOOLS[1]]))
+    assert status == 200
+    if stream:
+        _, content, calls, finish = streamed_reply(raw)
+    else:
+        choice = json.loads(raw)['choices'][0]
+        content, calls, finish = choice['message']['content'], choice['message'].get('tool_calls', []), choice['finish_reason']
+    assert calls == [] and finish != 'tool_calls'
+    assert '<tool_call>' in content and '<function=read>' in content
+
+
 def test_string_tool_choice_and_parallel_false_are_accepted(serving):
     server, _ = serving
     assert request(server, 'POST', '/v1/chat/completions', payload(

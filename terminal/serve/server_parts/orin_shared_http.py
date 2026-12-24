@@ -657,8 +657,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             ident, created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
             common = {'id': ident, 'created': created, 'model': model}
             from serve.frontend import OutputParser
+            # recover=True matches serve's own default ("tool_call_recovery" is on since 0.2.8, see
+            # server_parts.http_api.tool_call_recovery_setting): the Qwen4 rescues of #10174 (a call written right
+            # behind prose in the reasoning) and #10203 (a call whose parameters have no </parameter> closer)
+            # are both gated on it.
             parser = (OutputParser(thinking=thinking and (picture_thinking if pictures else render_thinking),
-                                   tools=schemas, declared_only=True) if thinking or tools else None)
+                                   tools=schemas, declared_only=True, recover=True) if thinking or tools else None)
             answer, reasoning, calls = [], [], []
             finish = 'length'
             stop_buffer = ''
