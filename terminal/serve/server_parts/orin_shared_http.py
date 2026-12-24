@@ -3,6 +3,7 @@ import codecs
 from contextlib import contextmanager
 from array import array
 import hashlib
+import inspect
 import json
 import secrets
 import select
@@ -19,7 +20,7 @@ from .orin_shared_wire import OWNER_CELLS, Refused
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
             'stream_options', 'user', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty',
             'repeat_penalty', 'seed', 'stop', 'n', 'reasoning_effort', 'metadata', 'options', 'chat_id',
-            'session_id', 'message_id', 'tools', 'tool_choice'}
+            'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls'}
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
@@ -84,12 +85,15 @@ def _unsupported_chat_fields(body):
         bad.add('n')
     if body.get('stop') is not None and body['stop'] != []:
         bad.add('stop')
-    if body.get('reasoning_effort') not in (None, 'none'):
+    if body.get('reasoning_effort') not in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'default'):
         bad.add('reasoning_effort')
-    if body.get('tools') is not None and body['tools'] != []:
+    if body.get('tools') is not None and not isinstance(body['tools'], list):
         bad.add('tools')
-    if body.get('tool_choice') not in (None, '', [], {}, 'none'):
+    choice = body.get('tool_choice')
+    if choice is not None and not isinstance(choice, (str, dict)) and choice != []:
         bad.add('tool_choice')
+    if body.get('parallel_tool_calls') is not None and type(body['parallel_tool_calls']) is not bool:
+        bad.add('parallel_tool_calls')
     stream_options = body.get('stream_options')
     if stream_options is not None:
         if not isinstance(stream_options, dict):
@@ -137,6 +141,18 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
         raise ValueError('model required')
     secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
     end = frozenset(eos_ids)
+
+    def accepts_thinking(callback):
+        if callback is None:
+            return False
+        try:
+            inspect.signature(callback).bind([], enable_thinking=True)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    render_thinking = accepts_thinking(render_prompt)
+    picture_thinking = accepts_thinking(picture_stager)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -454,16 +470,21 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
                     or (completion_max is not None and legacy_max is not None)):
                 return self._error(400, 'Invalid output token limit')
+            # The renderer has a thinking on/off switch, not separate effort budgets. Tool fields are accepted
+            # for compatibility but are not passed to the template or parsed from the answer.
+            thinking = body.get('reasoning_effort') not in (None, 'none')
             images = None
             try:
                 if pictures:
                     # The stager renders the conversation, encodes its pictures, and stages the embedding files the
                     # engine reads by name; the ids it returns carry one <|image_pad|> per image token.
-                    prompt, images = picture_stager(messages)
+                    prompt, images = (picture_stager(messages, enable_thinking=True) if thinking and picture_thinking
+                                      else picture_stager(messages))
                     if not isinstance(prompt, (list, tuple)) or not prompt or not isinstance(images, list) or not images:
                         raise ValueError('prompt and its pictures do not match')
                 else:
-                    prompt = render_prompt(messages)
+                    prompt = (render_prompt(messages, enable_thinking=True) if thinking and render_thinking
+                              else render_prompt(messages))
                 if not isinstance(prompt, (list, tuple)) or not prompt:
                     raise ValueError
                 decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
@@ -472,7 +493,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                    'Could not read this request\'s prompt or its image')
             submitted = prompt
             prepare = None
-            if lease is not None and continuation is not None and not pictures:
+            if lease is not None and continuation is not None and not pictures and not thinking:
                 def prepare(record, _prompt=prompt):
                     # Runs on the lifecycle worker, after this lease's previous run has
                     # reached its terminal event, and only for this lease's own history.
@@ -542,7 +563,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if event.kind == 'cancelled' or cancel.is_set():
                         return
                     emit(decoder.decode(b'', final=True))
-                if lease is not None and continuation is not None:
+                if lease is not None and continuation is not None and not thinking:
+                    # Thinking turns use a different template prefix. Do not publish continuation records for them;
+                    # a later turn falls back to plain rendering and the engine's exact-prefix check.
                     # Bookkeeping only, and only for what this owner actually committed.
                     # It is recorded before the client is told the turn is finished.
                     tokens = session.committed()

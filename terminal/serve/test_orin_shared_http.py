@@ -23,6 +23,8 @@ class FakeWire:
         self.max_active = 0
         self.seen = []
         self.tokens = [11, 12]
+        self.token_data = {11: b'hello', 12: b'!'}
+        self.render_modes = []
         self.history = {}
         self.capacity_refusal = False
         self.next_gate = None
@@ -95,9 +97,11 @@ class FakeRun:
 def serving():
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5)
-    handler = create_handler(lifecycle, model="test-model",
-                             render_prompt=lambda m: [1, 2, 11, 12, 3] if m[-1]['content'] == 'continued' else [1, 2],
-                             token_bytes=lambda t: {11: b"hello", 12: b"!"}[t], eos_ids={12},
+    def render_prompt(messages, *, enable_thinking=False):
+        wire.render_modes.append(enable_thinking)
+        return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
+    handler = create_handler(lifecycle, model="test-model", render_prompt=render_prompt,
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12},
                              api_key="secret", request_timeout=2, body_limit=2048)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -187,8 +191,7 @@ def test_sse_first_delta_before_final_eos_and_finish(serving):
 
 def test_reject_before_output_models_and_leases_reset(serving):
     server, wire = serving
-    status, _, _ = request(server, "POST", "/v1/chat/completions",
-                           payload(tools=[{'type': 'function', 'function': {'name': 'example'}}]))
+    status, _, _ = request(server, "POST", "/v1/chat/completions", payload(unknown_field=True))
     assert status == 400 and wire.seen == []
     status, _, raw = request(server, "GET", "/v1/models")
     assert status == 200 and json.loads(raw)["data"][0]["id"] == "test-model"
@@ -245,8 +248,8 @@ def test_non_neutral_controls_are_refused_before_generation(serving, capsys):
     server, wire = serving
     cases = ({'top_p': .5}, {'top_k': 40}, {'min_p': .1}, {'presence_penalty': 1},
              {'frequency_penalty': 1}, {'repeat_penalty': 1.1}, {'seed': True}, {'n': 2},
-             {'stop': ['END']}, {'reasoning_effort': 'high'}, {'tool_choice': 'required'},
-             {'tools': [{'type': 'function'}]}, {'options': {'top_p': .5}},
+             {'stop': ['END']}, {'reasoning_effort': 'invalid'}, {'tool_choice': ['required']},
+             {'tools': {}}, {'parallel_tool_calls': 'yes'}, {'options': {'top_p': .5}},
              {'options': {'num_predict': 1}, 'max_tokens': 1},
              {'stream': True, 'stream_options': {'include_usage': 'yes'}},
              {'stream_options': {'include_usage': True}})
@@ -270,6 +273,79 @@ def test_unsupported_fields_log_names_only_and_escape_newlines(serving, capsys):
         'a\nfield', 'options.mystery', 'z_unknown']
     assert 'private-value' not in log and 'another-secret' not in log and 'nested-secret' not in log
     assert log.count('\n') == 1 and wire.seen == []
+
+
+@pytest.mark.parametrize('effort,thinking', [
+    (None, False), ('none', False), ('minimal', True), ('low', True), ('medium', True),
+    ('high', True), ('xhigh', True), ('default', True),
+])
+def test_reasoning_hint_and_nonempty_tools_are_accepted_but_not_parsed(serving, effort, thinking):
+    server, wire = serving
+    wire.token_data[11] = b'<think>private thoughts</think>answer'
+    body = payload(reasoning_effort=effort, tools=[{'type': 'function', 'function': {'name': 'weather'}}],
+                   tool_choice={'type': 'function', 'function': {'name': 'weather'}}, parallel_tool_calls=True)
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
+    assert status == 200
+    answer = json.loads(raw)['choices'][0]['message']
+    assert answer['content'] == '<think>private thoughts</think>answer'
+    assert 'tool_calls' not in answer and 'reasoning_content' not in answer
+    assert wire.render_modes == [thinking]
+
+
+def test_thinking_stream_emits_tags_in_content_without_parsing(serving):
+    server, wire = serving
+    wire.token_data[11] = b'<think>reason</think>answer'
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(stream=True, reasoning_effort='high'))
+    assert status == 200 and raw.endswith(b'data: [DONE]\n\n')
+    chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+    deltas = [item['choices'][0]['delta'] for item in chunks]
+    assert any(delta.get('content') == '<think>reason</think>answer' for delta in deltas)
+    assert all('reasoning_content' not in delta and 'tool_calls' not in delta for delta in deltas)
+
+
+def test_string_tool_choice_and_parallel_false_are_accepted(serving):
+    server, _ = serving
+    assert request(server, 'POST', '/v1/chat/completions', payload(
+        tools=[{'type': 'function'}], tool_choice='required', parallel_tool_calls=False))[0] == 200
+
+
+def test_reasoning_hint_is_accepted_if_custom_renderer_has_no_switch():
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1, 2],
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12}, api_key='secret')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload(reasoning_effort='high'))[0] == 200
+        assert wire.seen == [(1, 2)]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_thinking_turn_does_not_publish_continuation_record():
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    prepared = []
+    handler = create_handler(lifecycle, model='test-model',
+                             render_prompt=lambda m, **kw: [1, 2, 11, 12, 3] if m[-1]['content'] == 'continued' else [1, 2],
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12}, api_key='secret',
+                             continuation=lambda m, record: prepared.append(record), request_timeout=2)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lease = json.loads(request(server, 'POST', '/v1/orin/leases', {})[2])['lease']
+        assert request(server, 'POST', '/v1/chat/completions', payload(strata_lease=lease))[0] == 200
+        assert lifecycle.retained_ids(lease) is not None
+        prepared.clear()
+        assert request(server, 'POST', '/v1/chat/completions', payload(
+            messages=[{'role': 'user', 'content': 'continued'}],
+            strata_lease=lease, reasoning_effort='high'))[0] == 200
+        assert prepared == [] and lifecycle.retained_ids(lease) is None
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
 
 def test_retained_continuation_and_refusal_before_sse(serving):

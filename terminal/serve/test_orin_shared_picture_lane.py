@@ -226,9 +226,11 @@ class StubStager:
 
     def __init__(self, error=None):
         self.error, self.seen = error, []
+        self.thinking = []
 
-    def __call__(self, messages):
+    def __call__(self, messages, *, enable_thinking=False):
         self.seen.append(messages)
+        self.thinking.append(enable_thinking)
         if self.error is not None:
             raise self.error
         return [1, 2] + [PAD] * 24 + [3], [(IMAGE_ID, 4, 6)]
@@ -288,6 +290,17 @@ def test_a_staged_picture_request_reaches_the_engine_with_its_records():
         assert wire.calls[kinds.index('attach')][2] == [(IMAGE_ID, 4, 6)]
         assert wire.calls[kinds.index('run')][2].count(PAD) == 24    # one cell per image token
         assert stager.seen and stager.seen[0][-1]['content'][1]['image_url']['url'].startswith('file://')
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_picture_reasoning_hint_reaches_stager():
+    stager = StubStager()
+    server, wire, lifecycle, thread = _serve(stager=stager)
+    try:
+        status, out = _call(server, _picture_body(reasoning_effort='high', tools=[{'type': 'function'}]))
+        assert status == 200 and '"choices"' in out
+        assert stager.thinking == [True] and 'attach' in [call[0] for call in wire.calls]
     finally:
         server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
@@ -447,6 +460,11 @@ def test_text_binding_supplies_the_renderer_used_by_picture_staging(tmp_path):
     assert isinstance(binding[1]([{'role': 'user', 'content': 'hello'}]), list)
     rendered, plain = binding[7]([{'role': 'user', 'content': 'hello'}])
     assert isinstance(rendered, str) and isinstance(plain, (tuple, list))
+    text_messages = [{'role': 'user', 'content': 'hello'}]
+    thinking_rendered, _ = binding[7](text_messages, enable_thinking=True)
+    assert rendered.endswith('<think></think>') and thinking_rendered.endswith('<think>')
+    assert binding[1](text_messages) == binding[1](text_messages, enable_thinking=False)
+    assert binding[1](text_messages, enable_thinking=True) != binding[1](text_messages)
     png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
     url = 'data:image/png;base64,' + base64.b64encode(png).decode()
     messages = [{'role': 'user', 'content': [{'type': 'text', 'text': 'What is shown?'},
@@ -463,6 +481,8 @@ def test_text_binding_supplies_the_renderer_used_by_picture_staging(tmp_path):
     ids, pictures = stage(messages)
     assert ids.count(PAD) == 12
     assert len(pictures) == 1 and pictures[0][1:] == (4, 3)
+    thinking_ids, thinking_pictures = stage(messages, enable_thinking=True)
+    assert thinking_ids != ids and thinking_ids.count(PAD) == 12 and thinking_pictures == pictures
     assert len(list(root.glob('*.sve1'))) == 1
 
 
@@ -476,6 +496,9 @@ def test_the_stager_expands_the_template_marker_and_stages_the_picture(tmp_path)
     import hashlib
     assert hashlib.sha256(staged[0].read_bytes()).hexdigest()[:16] == records[0][0]
     assert vision.calls == [['file:///tmp/one.png']]
+    # The stand-in renderer has no thinking keyword; a request hint remains compatible.
+    thinking_ids, thinking_records = stage(_picture_messages(), enable_thinking=True)
+    assert thinking_ids == ids and thinking_records == records
 
 
 def test_the_staged_name_comes_from_the_picture_bytes_so_a_changed_picture_is_a_different_picture(tmp_path):

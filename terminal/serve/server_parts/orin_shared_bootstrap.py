@@ -3,6 +3,7 @@ import argparse
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import inspect
 import os
 import secrets
 import signal
@@ -110,16 +111,17 @@ def make_renderers(tokenizer, template, tags):
     """The one text view of a conversation this server uses, for prompts and for matching."""
     from serve.frontend import mark_think_literals, unmark_think_literals
 
-    def render_text(messages, add_generation_prompt=True):
+    def render_text(messages, add_generation_prompt=True, *, enable_thinking=False):
         marked, _, changed = mark_think_literals(messages, None, tags)
-        rendered = template.render(marked, enable_thinking=False, add_generation_prompt=add_generation_prompt)
+        rendered = template.render(marked, enable_thinking=enable_thinking,
+                                   add_generation_prompt=add_generation_prompt)
         if changed:
             rendered, plain = unmark_think_literals(rendered, tags)
             return rendered, plain
         return rendered, ()
 
-    def render_prompt(messages):
-        rendered, plain = render_text(messages)
+    def render_prompt(messages, *, enable_thinking=False):
+        rendered, plain = render_text(messages, enable_thinking=enable_thinking)
         if plain:
             return tokenizer.encode(rendered, parse_special=True, plain=plain)
         return tokenizer.encode(rendered, parse_special=True)
@@ -153,6 +155,11 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
     literal = tokenizer.encode(IMAGE_PAD, parse_special=False)
     staged: dict[str, int] = {}
     MAX_STAGED_PICTURE_BYTES = 8 * 1024 * 1024 * 1024
+    try:
+        inspect.signature(render_text).bind([], enable_thinking=True)
+        render_supports_thinking = True
+    except (TypeError, ValueError):
+        render_supports_thinking = False
 
     def stage_one(path: Path) -> tuple[str, int, int]:
         """-> (name, columns, rows) for one encoded picture, checked against what the engine expects to read."""
@@ -189,7 +196,7 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
             staged[name] = size
         return name, nx, ny
 
-    def stage(messages, cancel=None):
+    def stage(messages, cancel=None, *, enable_thinking=False):
         # The same prepared form the template and the encoder are given everywhere else: content becomes the
         # template's list form, whose image items carry their source.
         prepared = [{"role": m["role"],
@@ -197,7 +204,8 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
                     for m in messages]
         marked, _kept, _changed = mark_think_literals(prepared, None, tags)
         sources = images_of(marked)                 # prompt order, as the template writes one marker per item
-        rendered, plain = render_text(prepared)
+        rendered, plain = (render_text(prepared, enable_thinking=True)
+                           if enable_thinking and render_supports_thinking else render_text(prepared))
         ids = tokenizer.encode(rendered, parse_special=True) if not plain else \
             tokenizer.encode(rendered, parse_special=True, plain=plain)
         if not sources:
