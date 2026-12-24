@@ -3786,18 +3786,24 @@ static void exit_if_gpu_fatal(const std::string& err) {
         }
         if (fire) exit_gpu_fatal("injected (STRATA_INJECT_FATAL): an illegal memory access was encountered");
     }
+    static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+                                       "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+                                       "device-side assert", "device lost"};
+    const auto has_fatal_phrase = [](const std::string& s) {
+        for (const char* w : gone)
+            if (s.find(w) != std::string::npos) return true;
+        return false;
+    };
     const cudaError_t sticky = cudaPeekAtLastError();
     if (sticky != cudaSuccess) {
         // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
         const std::string text = cudaGetErrorString(sticky);
-        static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
-                                           "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
-                                           "device-side assert"};
-        bool context_gone = false;
-        for (const char* w : gone)
-            if (text.find(w) != std::string::npos) context_gone = true;
-        if (context_gone) exit_gpu_fatal(err.empty() ? std::string(cudaGetErrorString(sticky)) : err);
+        if (has_fatal_phrase(text)) exit_gpu_fatal(err.empty() ? text : err);
     }
+    // #10775: even when an upstream error path already consumed the sticky runtime status (e.g. after a VRAM
+    // eviction on Windows), a fatal CUDA/WDDM phrase in `err` means the device context is poisoned and must exit
+    // cleanly so the server restarts it rather than hanging half-open.
+    if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
 }
 
 namespace {
@@ -25692,7 +25698,9 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -25700,7 +25708,9 @@ int main(int argc, char** argv) {
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
@@ -25731,13 +25741,14 @@ int main(int argc, char** argv) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
+                        exit_if_gpu_fatal(err);
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        std::fflush(stderr);
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                         if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
-                            std::fflush(stderr);
                             std::_Exit(1);
                         }
                         return 1;
