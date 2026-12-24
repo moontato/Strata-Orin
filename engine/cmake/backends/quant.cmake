@@ -76,9 +76,13 @@ macro(strata_quant_layer)
     endif()
   endif()
   if(NOT STRATA_CPU_X86 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    # the Arm tier (OWN-2N): ggml's NEON dots and Q8_0 / Q8_1 quantizers ported, compiled as ggml-cpu's arm64 flavour (armv8.2-a + dotprod + fp16 + i8mm, no SVE;
-    # the Spark's STRATA_PORTABLE build and the Mac's native build have those features and no SVE).  The i8mm code of ggml's dots is the two-row form, which the
-    # tier does not call; it is compiled out by constant propagation.  GCC contracts a multiply and an add into an FMA wherever it can in ggml's gnu11 C
+    # the Arm tier (OWN-2N): ggml's NEON dots and Q8_0 / Q8_1 quantizers ported, compiled as ggml-cpu's arm64 flavour without i8mm (armv8.2-a + dotprod + fp16,
+    # no SVE; the Spark's STRATA_PORTABLE build and the Mac's native build have those features and no SVE).  The Orin board measured why the tier drops i8mm: its
+    # CPU reports `fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp uscat ilrcpc flagm paca pacg` in
+    # /proc/cpuinfo — fphp, asimdhp and asimddp present, `i8mm` absent — so the flavour now names the features that board has.  The i8mm code of ggml's dots is the
+    # two-row form, which the tier does not call (every kernel here sets nrc = 1, so the form was already constant-folded away): preprocessing dot_neon.cpp with
+    # the macro on and off differs only in those five `if (nrc == 2)` blocks and their asserts, 456 lines out of 26,291, so the one-row kernels are unchanged.
+    # An i8mm build stays an experiment through STRATA_QUANT_NEON_EXTRA.  GCC contracts a multiply and an add into an FMA wherever it can in ggml's gnu11 C
     # (-ffp-contract=fast); Clang's default (contract within one expression) is what ggml-cpu gets there, so only GCC is given the flag.
     # The same goes for ggml-base's scalar references, which the pool's Q8_K quantizer (ggml's Arm Q8_K is `quantize_row_q8_K_ref`), the Q4_0 requantizer and
     # the dequantizers are: on arm64 ggml-base is built with FMA and GCC fuses `iscale * x + 2^23 + 2^22` (nearest_int) and `x * id + 8.5` there, which it does not
@@ -97,10 +101,10 @@ macro(strata_quant_layer)
     set(STRATA_QUANT_NEON_EXTRA "" CACHE STRING "extra compile options for the Arm tier files (experiments), semicolon separated")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=armv8.2-a+dotprod+fp16;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
     else()
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=armv8.2-a+dotprod+fp16;${STRATA_QUANT_NEON_EXTRA}")
     endif()
   endif()
   add_executable(quant_bench ${_sq}/tests/quant/quant_bench.cpp)   # one-thread GB/s of every kernel (no ggml); not a test

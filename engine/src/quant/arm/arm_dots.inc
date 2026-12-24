@@ -1,7 +1,8 @@
 // arm_dots.inc - ggml's Arm NEON dot products (llama.cpp ggml/src/ggml-cpu/arch/arm/quants.c at 3cf03257f219afbe7334045ff7c6a06ac68c627d,
 // Copyright (c) 2023-2026 The ggml authors, MIT) in the layer's signature.  Included by dot_neon.cpp inside its namespace under the flavour's flags
-// (armv8.2-a + dotprod + fp16 + i8mm, no SVE): the #if __ARM_FEATURE_* branches are ggml's own, so the kernels give the bits of ggml-cpu built for that
-// flavour.  bs, bx, by and nrc are the constants of the one-row call (the pool never asks for ggml's two-row i8mm form).
+// (armv8.2-a + dotprod + fp16, no SVE and no i8mm): the #if __ARM_FEATURE_* branches are ggml's own, so the kernels give the bits of ggml-cpu built for that
+// flavour.  bs, bx, by and nrc are the constants of the one-row call (the pool never asks for ggml's two-row i8mm form, and without the i8mm macro those
+// `if (nrc == 2)` blocks are not preprocessed at all).
 // Needs before it: arm_helpers.inc, arm_tables.inc, internal.hpp and the strata::quant::generic dot declarations.
 
 void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
