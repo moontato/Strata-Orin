@@ -251,9 +251,16 @@ def text_binding(assets):
 
     render_text, render_prompt = make_renderers(tokenizer, template, tags)
     compose = continuation_composer(tokenizer, render_text, end_ids)
-    # The tokenizer and its literal tags are handed to the caller too, so the picture lane renders the conversation
-    # through the same view the text lane uses.  A caller that only needs the first five keeps working unchanged.
-    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose, tokenizer, tags
+    # Keep the first seven entries unchanged. Picture staging also needs the un-tokenized renderer, not
+    # render_prompt (which returns token IDs); both must share this tokenizer, template and literal-tag view.
+    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose, tokenizer, tags, render_text
+
+
+def picture_stager_from_binding(binding, vision, root: Path):
+    """Wire the image lane to the text renderer produced by this same text binding."""
+    if len(binding) < 8:
+        raise ValueError('picture serving requires the text renderer from text_binding')
+    return picture_stager(binding[5], binding[7], binding[6], vision, root)
 
 
 def picture_view(assets):
@@ -421,16 +428,13 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         env = engine_environment(args.home, args.library_dir)
         binding = text_binding(assets)
         vocab, render, token_bytes, end_ids, compose = binding[:5]
-        tokenizer, tags = binding[5:] if len(binding) > 5 else (None, None)
         stage_pictures = None
         if picture_root is not None:
             picture_root.mkdir(parents=True, exist_ok=True)
             if not picture_root.is_dir():
                 raise ValueError('the picture directory is not a directory')
             vision = build_picture_reader(assets)
-            if tokenizer is None:
-                tokenizer, tags = picture_view(assets)
-            stage_pictures = picture_stager(tokenizer, render, tags, vision, picture_root)
+            stage_pictures = picture_stager_from_binding(binding, vision, picture_root)
         command = assets.command(end_ids)
         if stop.is_set():
             raise InterruptedError

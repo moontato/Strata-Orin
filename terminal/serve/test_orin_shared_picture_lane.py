@@ -424,6 +424,48 @@ def _picture_messages(text='what is this?'):
                                          {'type': 'image_url', 'image_url': {'url': 'file:///tmp/one.png'}}]}]
 
 
+def test_text_binding_supplies_the_renderer_used_by_picture_staging(tmp_path):
+    """Use the real binding, Qwen template and bootstrap wiring, with only GGUF and encoder stood in."""
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from strata_tokenizer import Tokenizer
+    from serve.server import Vision
+    from serve.server_parts.orin_shared_bootstrap import text_binding, picture_stager_from_binding
+
+    class BindingTokenizer(FakeTokenizer):
+        tokens = [None] * 256
+        control_tokens = ()
+        special_ids = {}
+        def token_bytes(self, token):
+            return b'x'
+
+    tokenizer = BindingTokenizer()
+    template = Path(__file__).resolve().parent.parent / 'tests/data/qwen4/chat_template.jinja'
+    with patch.object(Tokenizer, 'from_gguf', return_value=tokenizer):
+        binding = text_binding(SimpleNamespace(native=tmp_path / 'stand-in.gguf', chat_template=template))
+    assert isinstance(binding[1]([{'role': 'user', 'content': 'hello'}]), list)
+    rendered, plain = binding[7]([{'role': 'user', 'content': 'hello'}])
+    assert isinstance(rendered, str) and isinstance(plain, (tuple, list))
+    png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+    url = 'data:image/png;base64,' + base64.b64encode(png).decode()
+    messages = [{'role': 'user', 'content': [{'type': 'text', 'text': 'What is shown?'},
+                {'type': 'image_url', 'image_url': {'url': url}}]}]
+    root = tmp_path / 'pictures'; root.mkdir()
+    encoder = tmp_path / 'encoder'; encoder.mkdir()
+    vision = FakeVision(encoder, ((3, 4),))
+    original = vision.encode_all
+    def encode_checked(sources, cancel=None):
+        assert len(sources) == 1 and Vision.load(sources[0]) == png
+        return original(sources, cancel)
+    vision.encode_all = encode_checked
+    stage = picture_stager_from_binding(binding, vision, root)
+    ids, pictures = stage(messages)
+    assert ids.count(PAD) == 12
+    assert len(pictures) == 1 and pictures[0][1:] == (4, 3)
+    assert len(list(root.glob('*.sve1'))) == 1
+
+
 def test_the_stager_expands_the_template_marker_and_stages_the_picture(tmp_path):
     stage, root, vision = _stager(tmp_path)
     ids, records = stage(_picture_messages())
