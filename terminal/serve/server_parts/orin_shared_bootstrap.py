@@ -165,7 +165,7 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
         head = path.open('rb').read(20)
         if len(head) < 20:
             raise ValueError('the image reader wrote a picture file without a header')
-        magic, reader_embd, nx, ny, cells = struct.unpack('<5i', head)
+        magic, cells, nx, ny, reader_embd = struct.unpack('<5i', head)
         if magic != 0x31455653:
             raise ValueError('the image reader wrote something that is not a picture file')
         # The width is the engine's to check (it reads the file against the model it loaded); what the lane checks

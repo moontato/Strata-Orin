@@ -386,7 +386,7 @@ class FakeVision:
             ny, nx = self.grids[index]
             cells = ny * nx
             path = self.dir / ('encoded-%d.sve1' % index)
-            header = struct.pack('<5i', 0x31455653, 128, nx, ny, cells if not self.broken else cells + 1)
+            header = struct.pack('<5i', 0x31455653, cells if not self.broken else cells + 1, nx, ny, 128)
             path.write_bytes(header + b''.join(struct.pack('<f', 1.0 + row) for row in range(cells * 128)))
             out.append((path, cells))
         return out
@@ -470,6 +470,25 @@ def test_a_picture_whose_grid_and_token_count_disagree_is_refused_before_the_eng
     with pytest.raises(ValueError) as caught:
         stage(_picture_messages())
     assert 'grid' in str(caught.value)
+    assert list(root.glob('*.sve1')) == []
+
+
+def test_a_swapped_token_count_and_width_is_refused(tmp_path):
+    stage, root, vision = _stager(tmp_path, grids=((4, 6),))
+    original = vision.encode_all
+
+    def swapped(sources, cancel=None):
+        records = original(sources, cancel)
+        path, cells = records[0]
+        data = bytearray(path.read_bytes())
+        magic, count, nx, ny, width = struct.unpack('<5i', data[:20])
+        data[:20] = struct.pack('<5i', magic, width, nx, ny, count)
+        path.write_bytes(data)
+        return records
+
+    vision.encode_all = swapped
+    with pytest.raises(ValueError, match='grid'):
+        stage(_picture_messages())
     assert list(root.glob('*.sve1')) == []
 
 
