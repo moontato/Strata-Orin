@@ -160,6 +160,29 @@ struct takes_sampling<Backend, std::void_t<decltype(std::declval<Backend&>().app
 template<class Backend>
 inline constexpr bool takes_sampling_v = takes_sampling<Backend>::value;
 
+// What a lease draws with when no frame named a sampling: the greedy pick this lane pins at startup.  SamplerParams'
+// own defaults are a sampled configuration (top_k 20, top_p 0.95, temperature 1), so the greedy state has to be
+// spelled out; these are the values the sampled-MTP lane's own greedy control row draws with, and the values the
+// Python side's sampling defaults name.
+inline strata::kernels::SamplerParams greedy_serving_sampling() {
+    strata::kernels::SamplerParams p;
+    p.top_k = 0;              // 0: no shortlist is built at all on the argmax path
+    p.top_p = 1.0f;           // 1.0 disables the filter
+    p.min_p = 0.0f;           // 0 disables
+    p.min_keep = 1;
+    p.temperature = 0.0f;     // <= 0 is the argmax path
+    p.penalty_last_n = 0;     // 0 disables the penalties
+    p.penalty_repeat = 1.0f;
+    p.penalty_freq = 0.0f;
+    p.penalty_present = 0.0f;
+    p.seed = 0;
+    p.counter = 0;
+    p.greedy = true;
+    p.logit_bias = nullptr;
+    p.gumbel = false;
+    return p;
+}
+
 inline bool valid_error(Error error) {
     return error == Error::stale || error == Error::prefix || error == Error::capacity || error == Error::invalid_request;
 }
@@ -205,7 +228,8 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 // every frame of such a run stays in the text-only lane.
 // Sampling arrives the same way: apply_sampling(slot, gen, params, error_out, reply_out) names the parameters this
 // lease's next run draws with, and the reply names the lease it configured (S_CFG <slot> <generation>).  A lease
-// that never received one runs greedy.
+// that never received one runs greedy.  The frame belongs to one run: the backend installs it for that lease when
+// the run is admitted, and the lease is greedy again for the run after it.
 template<class Backend>
 Status pump(std::istream& input, std::ostream& output, Backend& backend,
            uint32_t capacity, int64_t vocab, size_t line_limit) {

@@ -29,6 +29,7 @@ using orin_four_slot::MapTransaction;
 using orin_four_slot::Pool;
 using orin_four_slot::SessionState;
 using orin_shared_serve::Error;
+using orin_shared_serve::greedy_serving_sampling;
 using orin_shared_serve::ServingCheckpointConfig;
 using orin_shared_serve::ServingCheckpointManager;
 using orin_shared_serve::ServingCheckpointRecord;
@@ -39,8 +40,9 @@ using orin_shared_serve::ServingCheckpointSelection;
 // prefill(slot, session, tokens, count, absolute_pos) executes one prompt chunk.
 // step(slot, session, token, absolute_pos, next_out) executes and commits the
 // model's one-token verifier window. The adapter fences both callbacks before
-// publishing ledger/history; next_out is the next greedy choice, not a token
-// already evaluated. memory(label) checks headroom; witness reports a fenced
+// publishing ledger/history; next_out is the next choice this lease's own sampling made - greedy for every lease
+// that named none, and greedy for every run before the S_CFG frame existed. memory(label) checks headroom; witness
+// reports a fenced
 // growth after publication (never use it to dispatch work or produce wire output).
 //
 // Pictures are the caller's resources too: PicturePaths names the directory the engine reads <id>.sve1 from and the
@@ -73,6 +75,10 @@ class Adapter {
         Pool::Handle handle;
         std::vector<int64_t> history;
         int64_t next = -1;
+        // What this lease's next run draws with.  Greedy until the lease names otherwise (S_CFG), and back to greedy
+        // when that run ends - see greedy_serving_sampling() in orin_shared_serve.hpp.
+        strata::kernels::SamplerParams sampling = greedy_serving_sampling();
+        bool sampling_named = false;
     };
     // The pictures one lease names for its next run: the grids from the wire, the rows read from the engine's
     // picture directory, and one identity per picture.
@@ -100,6 +106,10 @@ class Adapter {
                                                 const std::vector<uint8_t>&, const std::vector<uint8_t>&,
                                                 const std::vector<uint8_t>&, const std::vector<uint8_t>&,
                                                 const std::vector<uint8_t>&, uint64_t)>;
+    // The model side's sampling hook: install this slot's sampler parameters (and whatever penalty history it needs
+    // with them) before the run's first step.  Empty by default: an engine that never installs one has no sampling
+    // path and refuses S_CFG, exactly as it did before this frame existed.
+    using Configure = std::function<bool(uint32_t, const strata::kernels::SamplerParams&)>;
     Pool& pool_;
     const std::array<SessionState*, Pool::slot_count> views_;
     Reset reset_;
@@ -128,6 +138,7 @@ class Adapter {
     CheckpointAdmission admit_checkpoint_;
     CheckpointSave save_checkpoint_;
     CheckpointRestore restore_checkpoint_;
+    Configure configure_;
     static constexpr uint32_t chunk_ = 1024;
     // Put this run's pictures in front of the callback that is about to run a unit of them, then take them back.
     // A run with no picture hands over nothing, and a caller that asked for no handoff notices nothing: every
@@ -377,6 +388,78 @@ public:
         return true;
     }
     bool checkpoints_enabled() const { return checkpoints_.has_value() && checkpoints_->enabled(); }
+
+    // Open the sampling path on this adapter, exactly once and before any run is active.  A lane started without
+    // this call has no sampling path at all: it answers S_CFG with invalid_request and every run stays greedy.
+    bool enable_sampling(Configure configure) {
+        if (run_.pool || !configure || configure_) return false;
+        configure_ = std::move(configure);
+        return true;
+    }
+    bool sampling_enabled() const { return static_cast<bool>(configure_); }
+
+    // S_CFG: the sampling this lease's next run draws with.  Nothing about the lease's cells, pictures or history
+    // changes - only what its next decode draws - and the parameters belong to the lease, not to the pool: the run's
+    // preflight installs them for that lease, and the run ending puts the lease back to greedy.  A lease that never
+    // names a sampling draws greedy, exactly as every lease has always done.
+    bool apply_sampling(uint32_t slot, uint64_t gen, const strata::kernels::SamplerParams& params,
+                        Error& error, std::string& reply) {
+        if (slot >= owners_.size()) {
+            error = Error::invalid_request;
+            return false;
+        }
+        if (run_.pool) {
+            std::fprintf(stderr, "strata: Orin serving sampling refused: a run is active on slot %u\n", slot);
+            error = Error::invalid_request;
+            return false;
+        }
+        if (!configure_) {
+            std::fprintf(stderr, "strata: Orin serving sampling refused: this engine was started without "
+                                 "--orin-shared-sampling, so no run names its own sampling\n");
+            error = Error::invalid_request;
+            return false;
+        }
+        if (!live(slot, gen)) { error = Error::stale; return false; }
+        // The parser bounds every field; this is the same rule restated where the parameters become model state, so
+        // a caller that built them some other way cannot install what the wire would have refused.
+        if (params.temperature < 0.0f || params.top_k < 0 || params.top_k > 64 || params.top_p < 0.0f ||
+            params.top_p > 1.0f || params.min_p < 0.0f || params.min_p > 1.0f || params.min_keep < 1 ||
+            params.min_keep > 64 || params.penalty_last_n < 0 || params.penalty_last_n > 4096) {
+            error = Error::invalid_request;
+            return false;
+        }
+        strata::kernels::SamplerParams fresh = params;
+        // The wire cannot name these, and a frame must not smuggle them in: no device logit bias, no Gumbel pick,
+        // and the draw counter starts with the run (the model side advances it per decoded token).
+        fresh.logit_bias = nullptr;
+        fresh.gumbel = false;
+        fresh.counter = 0;
+        // temperature <= 0 is the argmax path, and the argmax kernel still applies a penalty window when one is
+        // named (sampler.cu: sampler_greedy_kernel takes the history and penalty_last_n), so a penalty at
+        // temperature 0 is a real request and not a contradiction.
+        fresh.greedy = fresh.temperature <= 0.0f;
+        // Installed where the sampler state lives, outside any captured graph.  This is also where a penalty window
+        // the model side cannot supply is refused: sample_tokens exits the process if penalty_last_n > 0 reaches it
+        // with no history, so a run that cannot install its history is refused before it starts.
+        if (!configure_(slot, fresh)) {
+            std::fprintf(stderr, "strata: Orin serving sampling refused for slot=%u generation=%llu: the model side "
+                                 "cannot install these parameters (penalties need the penalty-history window this "
+                                 "engine was started with)\n", slot, (unsigned long long) gen);
+            error = Error::invalid_request;
+            return false;
+        }
+        auto& owner = owners_[slot];
+        owner.sampling = fresh;
+        owner.sampling_named = true;
+        reply = "S_CFG " + std::to_string(slot) + " " + std::to_string(gen);
+        std::fprintf(stderr, "strata: Orin serving sampling set slot=%u generation=%llu greedy=%d temperature=%.6g "
+                             "top_k=%d top_p=%.6g min_p=%.6g min_keep=%d penalty_last_n=%d penalty_repeat=%.6g "
+                             "penalty_freq=%.6g penalty_present=%.6g seed=%llu\n", slot, (unsigned long long) gen,
+                     fresh.greedy ? 1 : 0, fresh.temperature, fresh.top_k, fresh.top_p, fresh.min_p, fresh.min_keep,
+                     fresh.penalty_last_n, fresh.penalty_repeat, fresh.penalty_freq, fresh.penalty_present,
+                     (unsigned long long) fresh.seed);
+        return true;
+    }
     std::vector<uint32_t> checkpoint_cells(uint32_t slot) const {
         std::vector<uint32_t> out;
         if (!checkpoints_) return out;
@@ -548,6 +631,8 @@ public:
         owner.handle = handle;
         owner.history.clear();
         owner.next = -1;
+        owner.sampling = greedy_serving_sampling();
+        owner.sampling_named = false;
         clear_pictures(slot);
         if (checkpoints_) checkpoints_->reset(slot);
         gen = handle.generation;
@@ -564,6 +649,8 @@ public:
         owner.handle = {};
         owner.history.clear();
         owner.next = -1;
+        owner.sampling = greedy_serving_sampling();
+        owner.sampling_named = false;
         clear_pictures(slot);
         if (checkpoints_) checkpoints_->reset(slot);
         end_run();
@@ -691,6 +778,18 @@ public:
             error = Error::capacity;
             return false;
         }
+        // This run draws with its own lease's sampling - the parameters its S_CFG frame named, or greedy for a lease
+        // that named none.  Installed per run, from the lease, so a frame one lease sent cannot reach another's run.
+        // It is host state outside every captured graph (verify.hpp: set_sampling and set_history run outside the
+        // graph), so the graph witness counts this run reports do not move with it.
+        if (configure_ && !configure_(slot, owner.sampling)) {
+            std::fprintf(stderr, "strata: Orin serving sampling could not be installed for slot=%u generation=%llu: "
+                                 "the run is refused\n", slot, (unsigned long long) gen);
+            run_checkpoint_ = {};
+            plan_ = {};
+            error = Error::invalid_request;
+            return false;
+        }
         run_ = owner.handle;
         return true;
     }
@@ -768,6 +867,14 @@ public:
             std::fprintf(stderr, "strata: Orin serving checkpoint replay slot=%u generation=%llu reused=%u "
                                  "freed_pages=%u recycled_pages=%u\n", slot, (unsigned long long) gen,
                          run_checkpoint_.cells, run_checkpoint_.released_page_count, run_checkpoint_.recycled_pages);
+        // The frame configured one run, and that run is over: the lease names nothing for its next one.  The model
+        // side's slot state is re-installed by the next run's preflight, from that lease, so nothing sampled leaks
+        // into a later greedy run.
+        auto& owner = owners_[slot];
+        if (owner.sampling_named) {
+            owner.sampling = greedy_serving_sampling();
+            owner.sampling_named = false;
+        }
         end_run();
         return true;
     }
