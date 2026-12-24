@@ -40,18 +40,72 @@ def _has_pictures(messages) -> bool:
                for m in messages if isinstance(m, dict))
 
 
-def _parts_ok(content) -> bool:
-    return (isinstance(content, list) and bool(content) and all(
-        isinstance(part, dict) and isinstance(part.get('type'), str) and (part.get('type') in _IMAGE_PARTS or
-                                    (part.get('type') in _TEXT_PARTS and isinstance(part.get('text'), str)))
-        for part in content))
+# Only metadata known not to alter the rendered conversation is dropped. Non-empty images or tool calls in
+# these extra fields are refused: neither may be silently lost while normalizing a message.
+_MESSAGE_EXTRAS = {'name', 'images', 'reasoning_content', 'reasoning', 'refusal', 'annotations', 'tool_calls',
+                   'id', 'parentId', 'childrenIds', 'timestamp', 'model', 'modelName', 'done', 'status',
+                   'usage', 'metadata'}
 
 
-def _messages_ok(messages) -> bool:
-    return (isinstance(messages, list) and bool(messages) and all(
-        isinstance(m, dict) and set(m) == {'role', 'content'} and
-        m['role'] in ('system', 'user', 'assistant') and
-        (isinstance(m['content'], str) or _parts_ok(m['content'])) for m in messages))
+def _normalize_messages(messages):
+    """Return (canonical messages, None), or (None, a text-free structural reason)."""
+    def reject(reason, index=None, part_index=None, value=None):
+        detail = {'reason': reason}
+        if index is not None:
+            detail['message_index'] = index
+        if part_index is not None:
+            detail['part_index'] = part_index
+        if value is not None:
+            detail['value_type'] = type(value).__name__
+        return None, detail
+
+    if not isinstance(messages, list):
+        return reject('messages_not_list', value=messages)
+    if not messages:
+        return reject('messages_empty')
+    normalized = []
+    pictures = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            return reject('message_not_object', index, value=message)
+        if 'role' not in message or 'content' not in message:
+            return reject('missing_role_or_content', index)
+        if set(message) - {'role', 'content'} - _MESSAGE_EXTRAS:
+            return reject('unsupported_message_keys', index)
+        role = message['role']
+        if not isinstance(role, str) or role not in ('system', 'developer', 'user', 'assistant'):
+            return reject('unsupported_role', index, value=role)
+        if message.get('images') is not None and message['images'] != []:
+            return reject('unsupported_message_images', index)
+        if message.get('tool_calls') is not None and message['tool_calls'] != []:
+            return reject('unsupported_message_tool_calls', index)
+        content = message['content']
+        if content is None and role != 'user':
+            content = ''
+        elif isinstance(content, list):
+            if not content:
+                return reject('content_parts_empty', index)
+            for part_index, part in enumerate(content):
+                if not isinstance(part, dict):
+                    return reject('part_not_object', index, part_index, value=part)
+                kind = part.get('type')
+                if not isinstance(kind, str) or kind not in _IMAGE_PARTS | _TEXT_PARTS:
+                    return reject('unsupported_part_type', index, part_index, value=kind)
+                if kind in _TEXT_PARTS:
+                    if not isinstance(part.get('text'), str):
+                        return reject('text_part_not_string', index, part_index, value=part.get('text'))
+                    if set(part) - {'type', 'text', 'annotations'}:
+                        return reject('unsupported_text_part_keys', index, part_index)
+                else:
+                    pictures = True
+        elif not isinstance(content, str):
+            return reject('unsupported_content_type', index, value=content)
+        normalized.append({'role': 'system' if role == 'developer' else role, 'content': content})
+    if not pictures:
+        for message in normalized:
+            if isinstance(message['content'], list):
+                message['content'] = ''.join(part['text'] for part in message['content'])
+    return normalized, None
 
 
 # This route uses the engine's greedy profile, not the sampled-MTP batch sampler.  Do not silently accept
@@ -325,6 +379,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
         def _lease_id(value):
             return isinstance(value, str) and 0 < len(value) <= 128 and value.isascii()
 
+        def _message_error(self, detail, *, batch_index=None):
+            record = dict(detail)
+            if batch_index is not None:
+                record['batch_index'] = batch_index
+            # Only fixed reason labels, indices, and JSON value types; no message text, keys, or media data.
+            print('Orin shared HTTP rejected messages: ' + json.dumps(record, ensure_ascii=True, sort_keys=True),
+                  file=sys.stderr, flush=True)
+            return self._error(400, 'Only text chat messages are supported')
+
         def _batch(self, body, cancel):
             if set(body) - _BATCH_ALLOWED or body.get('model', model) != model:
                 return self._error(400, 'Invalid sampled-MTP batch request')
@@ -333,20 +396,18 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, 'A sampled-MTP batch must contain one to four requests')
             work = []
             messages_by_index = []
-            for item in requests:
+            for batch_index, item in enumerate(requests):
                 if not isinstance(item, dict) or set(item) - _BATCH_ITEM_ALLOWED:
                     return self._error(400, 'Unsupported sampled-MTP batch field')
                 lease = item.get('strata_lease')
                 if 'strata_lease' in item and not self._lease_id(lease):
                     return self._error(400, 'Invalid lease')
-                messages = item.get('messages')
-                if not _messages_ok(messages):
-                    return self._error(400, 'Only text chat messages are supported')
+                messages, message_error = _normalize_messages(item.get('messages'))
+                if message_error is not None:
+                    return self._message_error(message_error, batch_index=batch_index)
                 if _has_pictures(messages):
                     # The sampled-MTP batch profile does not support S_IMG.
                     return self._error(400, 'Images are not supported in a batch request on this route')
-                if any(not isinstance(m['content'], str) for m in messages):
-                    return self._error(400, 'Only text chat messages are supported')
                 maximum = item.get('max_completion_tokens', item.get('max_tokens', 256))
                 if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
                         ('max_completion_tokens' in item and 'max_tokens' in item)):
@@ -454,14 +515,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             lease = body.get('strata_lease')
             if 'strata_lease' in body and not self._lease_id(lease):
                 return self._error(400, 'Invalid lease')
-            messages = body.get('messages')
-            if not _messages_ok(messages):
-                return self._error(400, 'Only text chat messages are supported')
+            messages, message_error = _normalize_messages(body.get('messages'))
+            if message_error is not None:
+                return self._message_error(message_error)
             pictures = _has_pictures(messages)
             if pictures and picture_stager is None:
                 return self._error(400, 'Images are not enabled on this serving route')
-            if not pictures and any(not isinstance(m['content'], str) for m in messages):
-                return self._error(400, 'Only text chat messages are supported')
             options = body.get('options') or {}
             completion_max = body.get('max_completion_tokens')
             legacy_max = body.get('max_tokens')

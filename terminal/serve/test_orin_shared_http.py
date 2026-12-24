@@ -25,6 +25,7 @@ class FakeWire:
         self.tokens = [11, 12]
         self.token_data = {11: b'hello', 12: b'!'}
         self.render_modes = []
+        self.rendered_messages = []
         self.history = {}
         self.capacity_refusal = False
         self.next_gate = None
@@ -99,6 +100,7 @@ def serving():
     lifecycle = Lifecycle(wire, io_timeout=.5)
     def render_prompt(messages, *, enable_thinking=False):
         wire.render_modes.append(enable_thinking)
+        wire.rendered_messages.append(messages)
         return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
     handler = create_handler(lifecycle, model="test-model", render_prompt=render_prompt,
                              token_bytes=lambda t: wire.token_data[t], eos_ids={12},
@@ -164,6 +166,108 @@ def test_malformed_messages_return_http_400(pictures_enabled):
         server.server_close()
         lifecycle.close()
         thread.join()
+
+
+def test_webui_messages_normalize_parts_roles_and_benign_keys(serving):
+    server, wire = serving
+    messages = [
+        {'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Follow '},
+                                          {'type': 'text', 'text': 'instructions.'}], 'name': 'dev'},
+        {'role': 'system', 'content': None},
+        {'role': 'assistant', 'content': None, 'reasoning_content': 'ignored private reasoning',
+         'reasoning': 'ignored', 'refusal': None, 'annotations': [], 'tool_calls': []},
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'h'}, {'type': 'input_text', 'text': 'i'}],
+         'name': 'webui', 'images': [], 'id': 'message-1'},
+    ]
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(messages=messages))
+    assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'hello'
+    assert wire.rendered_messages == [[{'role': 'system', 'content': 'Follow instructions.'},
+                                       {'role': 'system', 'content': ''},
+                                       {'role': 'assistant', 'content': ''},
+                                       {'role': 'user', 'content': 'hi'}]]
+
+
+@pytest.mark.parametrize('pictures_enabled', [False, True])
+def test_text_parts_do_not_invoke_picture_stager(pictures_enabled):
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    rendered = []
+    def render(messages):
+        rendered.append(messages)
+        return [1, 2]
+    def stage(messages):
+        raise AssertionError('text-only parts must not use the image stager')
+    handler = create_handler(lifecycle, model='test-model', render_prompt=render,
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12}, api_key='secret',
+                             picture_stager=stage if pictures_enabled else None)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = payload(messages=[{'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}], 'images': []}])
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 200
+        assert rendered == [[{'role': 'user', 'content': 'hi'}]]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_batch_normalizes_text_parts_before_rendering():
+    class BatchLifecycle:
+        def run_batch(self, requests, *, timeout, cancel):
+            return [{'lease': None, 'epoch': None, 'prompt': len(item['prompt']), 'generated': 1,
+                     'tokens': [11], 'submitted_prompt': item['prompt']} for item in requests]
+    rendered = []
+    def render(messages):
+        rendered.append(messages)
+        return [1, 2]
+    handler = create_handler(BatchLifecycle(), model='test-model', render_prompt=render,
+                             token_bytes=lambda token: b'hello', api_key='secret')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        item = {'messages': [{'role': 'developer', 'content': [{'type': 'input_text', 'text': 'hi'}],
+                              'name': 'webui', 'images': []}]}
+        status, _, raw = request(server, 'POST', '/v1/orin/batch', {'requests': [item]})
+        assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'hello'
+        assert rendered == [[{'role': 'system', 'content': 'hi'}]]
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+
+
+def test_invalid_message_shapes_log_safe_structural_reasons(serving, capsys):
+    server, wire = serving
+    secret = 'SENSITIVE-MESSAGE-OR-IMAGE-DATA'
+    cases = [
+        ({}, 'messages_not_list'),
+        ({'messages': None}, 'messages_not_list'),
+        ({'messages': 7}, 'messages_not_list'),
+        ({'messages': []}, 'messages_empty'),
+        ({'messages': [None]}, 'message_not_object'),
+        ({'messages': [{'role': 'user'}]}, 'missing_role_or_content'),
+        ({'messages': [{'role': secret, 'content': secret}]}, 'unsupported_role'),
+        ({'messages': [{'role': 'user', 'content': None}]}, 'unsupported_content_type'),
+        ({'messages': [{'role': 'user', 'content': []}]}, 'content_parts_empty'),
+        ({'messages': [{'role': 'user', 'content': [{'type': 'input_audio', 'data': secret}]}]}, 'unsupported_part_type'),
+        ({'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 7}]}]}, 'text_part_not_string'),
+        ({'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': secret, 'image_url': secret}]}]},
+         'unsupported_text_part_keys'),
+        ({'messages': [{'role': 'user', 'content': secret, 'images': [secret]}]}, 'unsupported_message_images'),
+        ({'messages': [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': secret}]}]},
+         'unsupported_message_tool_calls'),
+        ({'messages': [{'role': 'user', 'content': secret, secret: 'value'}]}, 'unsupported_message_keys'),
+    ]
+    for body, reason in cases:
+        for path, wrapped in (('/v1/chat/completions', body), ('/v1/orin/batch', {'requests': [body]})):
+            status, _, raw = request(server, 'POST', path, wrapped)
+            assert status == 400 and json.loads(raw)['error']['message'] == 'Only text chat messages are supported'
+            log = capsys.readouterr().err
+            assert secret not in log and log.count('\n') == 1
+            detail = json.loads(log.removeprefix('Orin shared HTTP rejected messages: '))
+            assert detail['reason'] == reason
+            if path.endswith('/batch'):
+                assert detail['batch_index'] == 0
+    assert wire.seen == []
 
 
 def test_sse_first_delta_before_final_eos_and_finish(serving):

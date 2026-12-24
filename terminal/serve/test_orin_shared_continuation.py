@@ -206,6 +206,32 @@ def test_trimmed_answer_continuation_keeps_committed_ids(trimmed_answer):
     assert lifecycle.retained_ids(lease) == engine.committed[owner]  # bookkeeping matches the owner
 
 
+def test_developer_is_rendered_as_system_by_real_template(trimmed_answer):
+    server, engine, _, _, render_prompt = trimmed_answer
+    messages = [{'role': 'developer', 'content': [{'type': 'input_text', 'text': 'hi'}], 'name': 'webui'},
+                {'role': 'user', 'content': 'next'}]
+    expected = render_prompt([{'role': 'system', 'content': 'hi'}, {'role': 'user', 'content': 'next'}])
+    assert chat(server, messages)[0] == 200
+    assert list(engine.seen[0][1]) == expected
+
+
+def test_normalized_webui_history_reuses_only_the_exact_committed_prefix(trimmed_answer):
+    server, engine, lifecycle, _, _ = trimmed_answer
+    lease = new_lease(server)
+    owner = owner_of(lifecycle, lease)
+    first = [{'role': 'user', 'content': [{'type': 'text', 'text': 'h'},
+                                          {'type': 'input_text', 'text': 'i'}], 'images': [], 'name': 'webui'}]
+    assert chat(server, first, lease)[0] == 200
+    committed = list(engine.committed[owner])
+    messages = GREET + [{'role': 'assistant', 'content': ' yes ', 'reasoning_content': 'ignored', 'tool_calls': []},
+                        {'role': 'user', 'content': [{'type': 'text', 'text': 'next'}]}]
+    assert chat(server, messages, lease)[0] == 200
+    assert list(engine.seen[1][1])[:len(committed)] == committed
+    edited = [{'role': 'user', 'content': 'no'}] + messages[1:]
+    assert chat(server, edited, lease)[0] == 409
+    assert len(engine.seen) == 2
+
+
 def test_generated_ids_that_retokenize_differently_are_kept(split_answer):
     server, engine, lifecycle, tok, render_prompt = split_answer
     lease = new_lease(server)

@@ -294,6 +294,23 @@ def test_a_staged_picture_request_reaches_the_engine_with_its_records():
         server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
 
+def test_image_request_preserves_parts_and_normalizes_message_metadata():
+    stager = StubStager()
+    server, wire, lifecycle, thread = _serve(stager=stager)
+    try:
+        body = _picture_body()
+        original_parts = body['messages'][0]['content']
+        body['messages'][0].update(name='webui', images=[])
+        body['messages'].insert(0, {'role': 'developer', 'content': [{'type': 'text', 'text': 'hi'}]})
+        status, _ = _call(server, body)
+        assert status == 200
+        assert stager.seen == [[{'role': 'system', 'content': [{'type': 'text', 'text': 'hi'}]},
+                                {'role': 'user', 'content': original_parts}]]
+        assert 'attach' in [call[0] for call in wire.calls]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
 def test_picture_reasoning_hint_reaches_stager():
     stager = StubStager()
     server, wire, lifecycle, thread = _serve(stager=stager)
