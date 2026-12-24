@@ -269,9 +269,17 @@ def serial_sampling(body, *, lane_open):
     a penalty therefore changes what the run writes on an engine started with the switch, where the same request is
     ignored without it.
 
-    `bad` names a field whose value could not be given to this engine's sampler: the wire bounds (top_k past 64,
-    penalty_last_n past 4096, a repeat penalty outside 0.01..100) and the two spellings of one control named twice
-    with different values.  With the lane closed those are not enforced, because nothing is sent.
+    `bad` names a field whose value could not be given to this engine's sampler: the wire bounds (a negative or
+    non-integer top_k, penalty_last_n past 4096, a repeat penalty outside 0.01..100, a seed outside 0..2^64-1) and the
+    two spellings of one control named twice with different values.  With the lane closed those are not enforced,
+    because nothing is sent.
+
+    Two values are answered rather than refused, because the engine has an unambiguous reading for them.  A `top_k`
+    above 64 is clamped to 64: the sampler's shortlist is 64 wide (`kSelMax`, engine/src/kernels/cuda/sampler.cu), so
+    a request asking for a wider one is asking for the widest draw it can be given.  A frame that is being emitted
+    without a seed - the request named `seed: -1`, or named no seed at all - is given a fresh 64-bit seed, so two
+    identical sampled requests are two draws.  Neither applies to a request that names nothing: it gets no frame and
+    draws greedy, whatever these rules say.
     """
     options = body.get('options')
     values = {}
@@ -291,8 +299,11 @@ def serial_sampling(body, *, lane_open):
     for name, field in _SAMPLING_MAP.items():
         if name in values:
             sampling[field] = values[name]
-    if not 0 <= sampling.get('top_k', 0) <= 64:
+    top_k = sampling.get('top_k', 0)
+    if type(top_k) is not int or top_k < 0:
         bad.add('top_k')
+    elif top_k > 64:
+        sampling['top_k'] = 64   # kSelMax: 64 is the widest shortlist this sampler has
     if not 0 <= sampling.get('penalty_last_n', 0) <= 4096:
         bad.add('penalty_last_n')
     if not 0.01 <= sampling.get('penalty_repeat', 1.0) <= 100:
@@ -313,12 +324,15 @@ def serial_sampling(body, *, lane_open):
     if not changes:
         return None, bad
     seed = sampling.get('seed')
-    if seed == -1:
-        sampling['seed'] = secrets.randbits(64)   # the client asked for a different draw each time
-    if 'seed' in sampling and (type(sampling['seed']) is not int or not 0 <= sampling['seed'] < (1 << 64)):
+    if seed is not None and seed != -1 and (type(seed) is not int or not 0 <= seed < (1 << 64)):
         bad.add('seed')
     if bad:
         return None, bad
+    if seed is None or seed == -1:
+        # This request is being sampled, and it did not say which draw to take.  Draw one here - the same reading an
+        # unset seed gets on every other route this server answers - instead of sending the fixed 0 the frame's
+        # default carries, which would make every unseeded sampled request the same draw.
+        sampling['seed'] = secrets.randbits(64)
     return {name: sampling.get(name, default) for name, default in SAMPLING_DEFAULTS.items()}, set()
 
 

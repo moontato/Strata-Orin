@@ -41,7 +41,7 @@ S_CFG <slot> <generation> <seed> <temperature> <top_k> <top_p> <min_p> <min_keep
 | --- | --- | --- | --- |
 | `seed` | 0 .. 2^64-1 | yes | yes |
 | `temperature` | 0 .. 100 | yes (`orin_shared_wire.py`) | yes (`apply_sampling`) |
-| `top_k` | 0 .. 64 | yes | yes |
+| `top_k` | 0 .. 64 (a wider integer is clamped to 64, not refused: 64 is the widest shortlist the sampler has) | yes | yes |
 | `top_p`, `min_p` | 0 .. 1 | yes | yes |
 | `min_keep` | 1 .. 64 | yes | yes |
 | `penalty_last_n` | 0 .. 4096 | yes | yes, and against the window the serving lane actually allocated |
@@ -62,7 +62,7 @@ frame can point at.
 | --- | --- | --- |
 | `temperature` | `temperature` | |
 | `top_p`, `top_k`, `min_p`, `min_keep` | same name | |
-| `seed` | `seed` | `seed: -1` (OpenAI's "no seed") becomes a random draw; a seed is only sent when a draw would read it |
+| `seed` | `seed` | a seed is only sent when a draw would read it; when a frame is being emitted and the request gave `seed: -1` (OpenAI's "no seed") or no seed at all, the route draws a fresh 64-bit one, so two identical sampled requests are two draws |
 | `penalty_last_n` | `penalty_last_n` | |
 | `repeat_penalty`, `repetition_penalty` | `penalty_repeat` | one control, two spellings; naming both with different values is refused |
 | `frequency_penalty` | `penalty_freq` | |
@@ -135,11 +135,13 @@ Development host only (no GPU, no model). Stand-ins are named so a reader can se
 * `tools/test_orin_shared_serve_cuda.py` - the adapter's frame tests: growth, isolation, capacity, cancellation,
   shutdown, per-lease sampling and fail-stop pass against the CUDA-shaped stand-in, including a sampled run whose
   parameters reach the model and a stale frame refused.
-* `terminal/serve/test_orin_shared_wire.py` (34), `test_orin_shared_http.py` (79), `test_orin_shared_lifecycle.py`
+* `terminal/serve/test_orin_shared_wire.py` (34), `test_orin_shared_http.py` (84), `test_orin_shared_lifecycle.py`
   (13), `test_orin_shared_bootstrap.py` (14): with the lane closed, ten requests naming temperature, `top_p`,
   `top_k`, `min_p`, penalties, seeds, `min_keep`, `penalty_last_n` and nested `options` all return 200 and no run is
   given a sampling; with it open, the mapped ten-field set is asserted per request, out-of-range values return 400
-  and never reach the engine, and a stand-in engine refuses to continue unless the request naming `temperature 0.7`
+  and never reach the engine, a `top_k` above 64 is answered with 64 while `top_k: -1` is refused, an unseeded
+  sampled request is given a fresh seed (four identical requests, four different seeds) while a named seed passes
+  through unchanged, and a stand-in engine refuses to continue unless the request naming `temperature 0.7`
   and `seed 7` arrives as `S_CFG 0 1 7 0.7 0 1 0 1 0 1 0 0` before its `S_RUN`, then runs a second request that names
   nothing with no frame in front of it.
 * `tools/check_cuda_source_syntax.py`: 16 compilations clean - `g++ -fsyntax-only -std=c++20` over `generate.cpp`

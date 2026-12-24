@@ -835,6 +835,13 @@ GREEDY = {'seed': 0, 'temperature': 0.0, 'top_k': 0, 'top_p': 1.0, 'min_p': 0.0,
           'penalty_last_n': 0, 'penalty_repeat': 1.0, 'penalty_freq': 0.0, 'penalty_present': 0.0}
 
 
+def greedy(**changed):
+    """The ten S_CFG fields with only these changed, seed left out: an unseeded frame draws its own seed."""
+    fields = {**GREEDY, **changed}
+    fields.pop('seed')
+    return fields
+
+
 def _ask(server, **extra):
     return request(server, 'POST', '/v1/chat/completions', payload(**extra))
 
@@ -852,23 +859,32 @@ def test_closed_sampling_lane_names_no_frame(serving):
     assert wire.samplings == [None] * len(bodies)
 
 
+def _mapped(wire, **changed):
+    """The frame a request that changes exactly these should have produced, and the seed it drew."""
+    given = wire.samplings[-1]
+    assert given is not None
+    assert {name: value for name, value in given.items() if name != 'seed'} == greedy(**changed)
+    # A frame is being emitted and the request named no seed, so the route drew one: an integer the wire accepts.
+    assert type(given['seed']) is int and 0 <= given['seed'] < (1 << 64)
+    return given['seed']
+
+
 def test_open_sampling_lane_sends_what_the_request_named(serving_sampling):
     """With the lane open, a field the argmax path would use goes to the engine on that run's frame."""
     server, wire = serving_sampling
     assert _ask(server, temperature=0.7)[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7}
+    _mapped(wire, temperature=0.7)
     assert _ask(server, temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, min_keep=4)[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'top_k': 40, 'top_p': 0.9,
-                                  'min_p': 0.05, 'min_keep': 4}
+    _mapped(wire, temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, min_keep=4)
     # A penalty names a window when the request does not: the same default serve's own request path gives it.
     assert _ask(server, repeat_penalty=1.1)[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'penalty_repeat': 1.1, 'penalty_last_n': 64}
+    _mapped(wire, penalty_repeat=1.1, penalty_last_n=64)
     assert _ask(server, presence_penalty=0.3, frequency_penalty=-0.2, penalty_last_n=200)[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'penalty_present': 0.3, 'penalty_freq': -0.2, 'penalty_last_n': 200}
+    _mapped(wire, penalty_present=0.3, penalty_freq=-0.2, penalty_last_n=200)
     # The llama.cpp spelling in `options` reaches the same field.
     assert _ask(server, options={'repeat_penalty': 1.05})[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'penalty_repeat': 1.05, 'penalty_last_n': 64}
-    # A seed rides along with a draw that changed; a temperature-0 draw does not read it, so it names nothing.
+    _mapped(wire, penalty_repeat=1.05, penalty_last_n=64)
+    # A seed the request named is sent as it was named; a temperature-0 draw reads nothing, so it names nothing.
     assert _ask(server, temperature=0.7, seed=7)[0] == 200
     assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'seed': 7}
     assert _ask(server, seed=7)[0] == 200
@@ -882,13 +898,53 @@ def test_open_sampling_lane_sends_what_the_request_named(serving_sampling):
     assert wire.samplings[-1] is None
 
 
+def test_sampled_request_without_a_seed_draws_a_new_one_every_time(serving_sampling):
+    """Two identical sampled requests are two draws: the frame carries a seed, and it is not the fixed 0."""
+    server, wire = serving_sampling
+    seeds = []
+    for _ in range(4):
+        assert _ask(server, temperature=0.7)[0] == 200
+        seeds.append(wire.samplings[-1]['seed'])
+    assert len(set(seeds)) == len(seeds), seeds
+    assert all(type(seed) is int and 0 <= seed < (1 << 64) for seed in seeds)
+    # A named seed is not touched: the same request repeated twice carries the seed the client gave it.
+    assert _ask(server, temperature=0.7, seed=7)[0] == 200
+    assert wire.samplings[-1]['seed'] == 7
+    assert _ask(server, temperature=0.7, seed=7)[0] == 200
+    assert wire.samplings[-1]['seed'] == 7
+    # -1 asks for a different draw each time, exactly like naming no seed at all.
+    assert _ask(server, temperature=0.7, seed=-1)[0] == 200
+    assert 0 <= wire.samplings[-1]['seed'] < (1 << 64)
+    # An unseeded greedy request still gets no frame: the seed rule belongs to a draw that is actually taken.
+    assert _ask(server)[0] == 200
+    assert _ask(server, seed=-1)[0] == 200
+    assert wire.samplings[-2:] == [None, None]
+
+
+def test_open_sampling_lane_clamps_top_k_to_the_widest_shortlist(serving_sampling):
+    """A top_k wider than the sampler's 64-wide shortlist is answered with 64, not refused."""
+    server, wire = serving_sampling
+    assert _ask(server, temperature=0.7, top_k=80)[0] == 200
+    assert wire.samplings[-1]['top_k'] == 64
+    assert _ask(server, temperature=0.7, top_k=64)[0] == 200
+    assert wire.samplings[-1]['top_k'] == 64
+    assert _ask(server, temperature=0.7, top_k=65)[0] == 200
+    assert wire.samplings[-1]['top_k'] == 64
+    # A width the sampler has no reading for stays a refusal, and a refusal never reaches the wire.
+    assert request(server, 'POST', '/v1/chat/completions', payload(temperature=0.7, top_k=-1))[0] == 400
+    assert request(server, 'POST', '/v1/chat/completions', payload(top_k=-1))[0] == 400
+    assert request(server, 'POST', '/v1/chat/completions', payload(options={'top_k': 'many'}))[0] == 400
+    assert sum(1 for given in wire.samplings if given is not None) == 3
+
+
 def test_open_sampling_lane_refuses_what_its_sampler_cannot_be_given(serving_sampling):
     server, wire = serving_sampling
-    for body in (payload(top_k=65), payload(top_k=-1), payload(penalty_last_n=4097),
+    for body in (payload(top_k=-1), payload(penalty_last_n=4097),
                  payload(repeat_penalty=200), payload(repeat_penalty=0.001),
                  payload(repetition_penalty=1.1, repeat_penalty=1.2),
                  payload(min_keep=0), payload(min_keep=65),
-                 payload(options={'top_k': 'many'}), payload(temperature='warm')):
+                 payload(options={'top_k': 'many'}), payload(temperature='warm'),
+                 payload(temperature=0.7, seed=1 << 64), payload(temperature=0.7, seed='seven')):
         assert request(server, 'POST', '/v1/chat/completions', body)[0] == 400
     # Refused before the run: none of these reached the engine, and none of them sampled.
     assert wire.samplings == []
@@ -897,27 +953,45 @@ def test_open_sampling_lane_refuses_what_its_sampler_cannot_be_given(serving_sam
 def test_sampling_lane_flags_are_read_from_the_launch_record():
     """serial_sampling is the whole mapping, with no HTTP and no engine in the way."""
     from server_parts.orin_shared_http import serial_sampling
+
+    def mapped(**request_fields):
+        given, bad = serial_sampling(dict(request_fields), lane_open=True)
+        assert bad == set() and given is not None
+        assert type(given['seed']) is int and 0 <= given['seed'] < (1 << 64)
+        return {name: value for name, value in given.items() if name != 'seed'}
+
     # Closed: the same request that would have been mapped returns None, and every field stays validated elsewhere.
     assert serial_sampling({'temperature': 0.7, 'top_k': 65}, lane_open=False) == (None, set())
     # Open: a field the argmax path reads, or nothing.
     assert serial_sampling({'temperature': 0.0}, lane_open=True) == (None, set())
-    assert serial_sampling({'min_p': 0.1}, lane_open=True)[0] == {**GREEDY, 'min_p': 0.1}
-    # Out of the wire's bounds, named back with the spelling the client used.
-    assert serial_sampling({'top_k': 65}, lane_open=True) == (None, {'top_k'})
+    assert mapped(min_p=0.1) == greedy(min_p=0.1)
+    # Wider than the sampler's shortlist is answered with 64; a width it has no reading for is named back.
+    assert mapped(top_k=80) == greedy(top_k=64)
+    assert mapped(top_k=64) == greedy(top_k=64)
+    assert serial_sampling({'top_k': -1}, lane_open=True) == (None, {'top_k'})
+    assert serial_sampling({'top_k': 'many'}, lane_open=True) == (None, {'top_k'})
     assert serial_sampling({'penalty_last_n': 4097}, lane_open=True) == (None, {'penalty_last_n'})
     assert serial_sampling({'repetition_penalty': 101}, lane_open=True) == (None, {'repetition_penalty'})
+    assert serial_sampling({'temperature': 0.7, 'seed': 1 << 64}, lane_open=True) == (None, {'seed'})
+    assert serial_sampling({'temperature': 0.7, 'seed': 'seven'}, lane_open=True) == (None, {'seed'})
     # One control under two spellings, named twice with different values, is not a coin flip.
     assert serial_sampling({'repeat_penalty': 1.1, 'repetition_penalty': 1.2}, lane_open=True) == (
         None, {'repeat_penalty', 'repetition_penalty'})
-    assert serial_sampling({'repeat_penalty': 1.1, 'repetition_penalty': 1.1}, lane_open=True)[0] == {
-        **GREEDY, 'penalty_repeat': 1.1, 'penalty_last_n': 64}
+    assert mapped(repeat_penalty=1.1, repetition_penalty=1.1) == greedy(penalty_repeat=1.1, penalty_last_n=64)
     # The argmax path reads a penalty window, so a penalty is a change even at temperature 0.
-    mapped = serial_sampling({'presence_penalty': 0.5}, lane_open=True)[0]
-    assert mapped['temperature'] == 0.0 and mapped['penalty_last_n'] == 64
+    mapped_penalties = serial_sampling({'presence_penalty': 0.5}, lane_open=True)[0]
+    assert mapped_penalties['temperature'] == 0.0 and mapped_penalties['penalty_last_n'] == 64
     # `options` is the llama.cpp spelling of the same controls, and a top-level field wins.
-    assert serial_sampling({'options': {'temperature': 0.9}}, lane_open=True)[0] == {**GREEDY, 'temperature': 0.9}
-    assert serial_sampling({'temperature': 0.2, 'options': {'temperature': 0.9}}, lane_open=True)[0] == {
-        **GREEDY, 'temperature': 0.2}
+    assert mapped(options={'temperature': 0.9}) == greedy(temperature=0.9)
+    assert mapped(temperature=0.2, options={'temperature': 0.9}) == greedy(temperature=0.2)
+    # The seed: named is passed through, -1 and unset both draw a fresh one, and it is only drawn for a frame that
+    # is actually being emitted.
+    assert serial_sampling({'temperature': 0.7, 'seed': 7}, lane_open=True)[0]['seed'] == 7
+    drawn = {serial_sampling({'temperature': 0.7}, lane_open=True)[0]['seed'] for _ in range(8)}
+    assert len(drawn) > 1, drawn
+    assert serial_sampling({'temperature': 0.7, 'seed': -1}, lane_open=True)[0]['seed'] >= 0
+    assert serial_sampling({'seed': -1}, lane_open=True) == (None, set())
+    assert serial_sampling({'seed': 7}, lane_open=True) == (None, set())
 
 
 def test_open_sampling_lane_leaves_the_tool_path_alone(serving_sampling):
@@ -930,7 +1004,7 @@ def test_open_sampling_lane_leaves_the_tool_path_alone(serving_sampling):
     assert status == 200
     assert wire.rendered_tools[-1] == tools
     assert json.loads(raw)['choices'][0]['message']['content'] == 'hello'
-    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7}
+    _mapped(wire, temperature=0.7)
 
 
 def test_open_sampling_lane_leaves_stop_truncation_alone(serving_sampling):
@@ -944,7 +1018,7 @@ def test_open_sampling_lane_leaves_stop_truncation_alone(serving_sampling):
     # The stop sequence is honoured here, in Python, exactly as it was with the lane closed: the tokens after it are
     # generated by the engine and discarded, and the usage counts them.
     assert choice['message']['content'] == 'hello ' and choice['finish_reason'] == 'stop'
-    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7}
+    _mapped(wire, temperature=0.7)
 
 
 def test_the_same_request_is_answered_the_same_way_whether_the_lane_is_open(serving, serving_sampling):
