@@ -187,7 +187,8 @@ def test_sse_first_delta_before_final_eos_and_finish(serving):
 
 def test_reject_before_output_models_and_leases_reset(serving):
     server, wire = serving
-    status, _, _ = request(server, "POST", "/v1/chat/completions", payload(tools=[]))
+    status, _, _ = request(server, "POST", "/v1/chat/completions",
+                           payload(tools=[{'type': 'function', 'function': {'name': 'example'}}]))
     assert status == 400 and wire.seen == []
     status, _, raw = request(server, "GET", "/v1/models")
     assert status == 200 and json.loads(raw)["data"][0]["id"] == "test-model"
@@ -210,6 +211,65 @@ def test_auth_header_bounds_and_unsupported_sampling(serving):
     response = conn.getresponse()
     assert response.status == 413
     response.read(); conn.close()
+
+
+def test_webui_payload_streaming_usage_and_empty_tools(serving):
+    server, wire = serving
+    body = payload(model='test-model', stream=True, stream_options={'include_usage': True}, user='client',
+                   max_completion_tokens=1, temperature=0, top_p=1, top_k=0, min_p=0,
+                   presence_penalty=0, frequency_penalty=0, repeat_penalty=1, seed=42,
+                   stop=[], n=1, reasoning_effort='none', metadata={'project': 'example'},
+                   options={'temperature': 0, 'top_p': 1, 'top_k': 0, 'min_p': 0, 'seed': 42},
+                   chat_id='chat', session_id='session', message_id='message', tools=[], tool_choice=None)
+    status, headers, raw = request(server, 'POST', '/v1/chat/completions', body)
+    assert status == 200 and headers['Content-Type'] == 'text/event-stream'
+    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+    usage = [e for e in events if e.get('choices') == []]
+    assert len(usage) == 1
+    assert all(e.get('usage', 'missing') is None for e in events if e.get('choices'))
+    assert usage[0]['usage'] == {'prompt_tokens': 2, 'completion_tokens': 1, 'total_tokens': 3}
+    assert raw.endswith(b'data: [DONE]\n\n') and wire.seen == [(1, 2)]
+
+
+def test_webui_options_num_predict_and_empty_tool_choices(serving):
+    server, wire = serving
+    for choice in (None, '', [], {}, 'none'):
+        status, _, raw = request(server, 'POST', '/v1/chat/completions',
+                                 payload(options={'num_predict': 1, 'seed': -1}, max_completion_tokens=None,
+                                         tools=None, tool_choice=choice))
+        assert status == 200 and json.loads(raw)['usage']['completion_tokens'] == 1
+    assert len(wire.seen) == 5
+
+
+def test_non_neutral_controls_are_refused_before_generation(serving, capsys):
+    server, wire = serving
+    cases = ({'top_p': .5}, {'top_k': 40}, {'min_p': .1}, {'presence_penalty': 1},
+             {'frequency_penalty': 1}, {'repeat_penalty': 1.1}, {'seed': True}, {'n': 2},
+             {'stop': ['END']}, {'reasoning_effort': 'high'}, {'tool_choice': 'required'},
+             {'tools': [{'type': 'function'}]}, {'options': {'top_p': .5}},
+             {'options': {'num_predict': 1}, 'max_tokens': 1},
+             {'stream': True, 'stream_options': {'include_usage': 'yes'}},
+             {'stream_options': {'include_usage': True}})
+    for fields in cases:
+        status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(**fields))
+        assert status == 400, (fields, raw)
+    assert wire.seen == []
+    assert 'Unsupported chat request field' in raw.decode()
+    assert 'top_p' in capsys.readouterr().err
+
+
+def test_unsupported_fields_log_names_only_and_escape_newlines(serving, capsys):
+    server, wire = serving
+    status, _, raw = request(server, 'POST', '/v1/chat/completions',
+                             payload(**{'z_unknown': 'private-value', 'a\nfield': 'another-secret',
+                                        'options': {'mystery': 'nested-secret'}}))
+    assert status == 400
+    assert json.loads(raw)['error']['message'] == 'Unsupported chat request field'
+    log = capsys.readouterr().err
+    assert json.loads(log.removeprefix('Orin shared HTTP rejected chat fields: ')) == [
+        'a\nfield', 'options.mystery', 'z_unknown']
+    assert 'private-value' not in log and 'another-secret' not in log and 'nested-secret' not in log
+    assert log.count('\n') == 1 and wire.seen == []
 
 
 def test_retained_continuation_and_refusal_before_sse(serving):

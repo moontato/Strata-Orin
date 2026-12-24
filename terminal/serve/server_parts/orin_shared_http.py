@@ -7,6 +7,7 @@ import json
 import secrets
 import select
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -15,7 +16,10 @@ from http.server import BaseHTTPRequestHandler
 from .orin_shared_wire import OWNER_CELLS, Refused
 
 
-_ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease'}
+_ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
+            'stream_options', 'user', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty',
+            'repeat_penalty', 'seed', 'stop', 'n', 'reasoning_effort', 'metadata', 'options', 'chat_id',
+            'session_id', 'message_id', 'tools', 'tool_choice'}
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
@@ -47,6 +51,70 @@ def _messages_ok(messages) -> bool:
         isinstance(m, dict) and set(m) == {'role', 'content'} and
         m['role'] in ('system', 'user', 'assistant') and
         (isinstance(m['content'], str) or _parts_ok(m['content'])) for m in messages))
+
+
+# This route uses the engine's greedy profile, not the sampled-MTP batch sampler.  Do not silently accept
+# controls that would change generation.  Metadata and a seed in a greedy run do not change the result.
+_NEUTRAL_SAMPLING = {'top_p': 1, 'top_k': 0, 'min_p': 0, 'presence_penalty': 0,
+                     'frequency_penalty': 0, 'repeat_penalty': 1}
+_OPTION_FIELDS = set(_NEUTRAL_SAMPLING) | {'temperature', 'seed', 'num_predict'}
+
+
+def _unsupported_chat_fields(body):
+    bad = set(body) - _ALLOWED
+
+    def check_controls(values, prefix=''):
+        for name, neutral in _NEUTRAL_SAMPLING.items():
+            if name in values and values[name] is not None:
+                value = values[name]
+                if type(value) not in (int, float) or value != neutral:
+                    bad.add(prefix + name)
+        if 'seed' in values and values['seed'] is not None:
+            seed = values['seed']
+            if type(seed) is not int or not -1 <= seed < (1 << 64):
+                bad.add(prefix + 'seed')
+
+    check_controls(body)
+    for name in ('user', 'chat_id', 'session_id', 'message_id'):
+        if name in body and body[name] is not None and not isinstance(body[name], str):
+            bad.add(name)
+    if body.get('metadata') is not None and not isinstance(body['metadata'], dict):
+        bad.add('metadata')
+    if body.get('n') is not None and (type(body['n']) is not int or body['n'] != 1):
+        bad.add('n')
+    if body.get('stop') is not None and body['stop'] != []:
+        bad.add('stop')
+    if body.get('reasoning_effort') not in (None, 'none'):
+        bad.add('reasoning_effort')
+    if body.get('tools') is not None and body['tools'] != []:
+        bad.add('tools')
+    if body.get('tool_choice') not in (None, '', [], {}, 'none'):
+        bad.add('tool_choice')
+    stream_options = body.get('stream_options')
+    if stream_options is not None:
+        if not isinstance(stream_options, dict):
+            bad.add('stream_options')
+        else:
+            bad.update('stream_options.' + name for name in set(stream_options) - {'include_usage'})
+            if ('include_usage' in stream_options and type(stream_options['include_usage']) is not bool) or (
+                    stream_options.get('include_usage') is True and body.get('stream') is not True):
+                bad.add('stream_options.include_usage')
+    options = body.get('options')
+    if options is not None:
+        if not isinstance(options, dict):
+            bad.add('options')
+        else:
+            bad.update('options.' + name for name in set(options) - _OPTION_FIELDS)
+            check_controls(options, 'options.')
+            if ('temperature' in options and options['temperature'] is not None and
+                    (type(options['temperature']) not in (int, float) or options['temperature'] != 0)):
+                bad.add('options.temperature')
+            if 'num_predict' in options and options['num_predict'] is not None:
+                maximum = options['num_predict']
+                if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
+                        body.get('max_tokens') is not None or body.get('max_completion_tokens') is not None):
+                    bad.add('options.num_predict')
+    return bad
 
 
 def _turn_digest(messages):
@@ -356,7 +424,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                        'total_tokens': usage_prompt + usage_completion}})
 
         def _chat(self, body, cancel):
-            if set(body) - _ALLOWED:
+            rejected = _unsupported_chat_fields(body)
+            if rejected:
+                # Names only: JSON escaping prevents log-line injection; never log field values or request bodies.
+                print('Orin shared HTTP rejected chat fields: ' + json.dumps(sorted(rejected), ensure_ascii=True),
+                      file=sys.stderr, flush=True)
                 return self._error(400, 'Unsupported chat request field')
             if body.get('model', model) != model:
                 return self._error(404, 'Unknown model')
@@ -374,9 +446,13 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, 'Images are not enabled on this serving route')
             if not pictures and any(not isinstance(m['content'], str) for m in messages):
                 return self._error(400, 'Only text chat messages are supported')
-            max_new = body.get('max_completion_tokens', body.get('max_tokens', 256))
+            options = body.get('options') or {}
+            completion_max = body.get('max_completion_tokens')
+            legacy_max = body.get('max_tokens')
+            option_max = options.get('num_predict')
+            max_new = next((value for value in (completion_max, legacy_max, option_max) if value is not None), 256)
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
-                    or ('max_completion_tokens' in body and 'max_tokens' in body)):
+                    or (completion_max is not None and legacy_max is not None)):
                 return self._error(400, 'Invalid output token limit')
             images = None
             try:
@@ -428,9 +504,14 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             answer = []
             finish = 'length'
 
+            include_usage = (body.get('stream_options') or {}).get('include_usage', False)
+
             def chunk(delta, reason=None):
-                self._sse_json({**common, 'object': 'chat.completion.chunk',
-                                'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]})
+                payload = {**common, 'object': 'chat.completion.chunk',
+                           'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+                if include_usage:
+                    payload['usage'] = None
+                self._sse_json(payload)
 
             def emit(text):
                 if text:
@@ -475,6 +556,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                             pass
                 if stream:
                     chunk({}, finish)
+                    if include_usage:
+                        self._sse_json({**common, 'object': 'chat.completion.chunk', 'choices': [],
+                                        'usage': {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
+                                                  'total_tokens': event.prompt + event.generated}})
                     self._sse(b'[DONE]')
                 else:
                     self._json(200, {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
