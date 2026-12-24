@@ -1137,6 +1137,7 @@ struct Options {
     bool orin_checkpoint_slots_given = false;
     bool orin_checkpoint_min_target_given = false;
     std::string orin_shared_picture_dir;   // --orin-shared-picture-dir: where S_IMG picture embeddings are read from
+    bool orin_shared_sampling = false;     // --orin-shared-sampling: a run draws with its own S_CFG sampling frame
     bool orin_probe() const { return orin_two_owner_probe || orin_four_slot_probe; }
     bool orin_shared_storage() const { return orin_four_slot_probe || orin_shared_kv; }
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
@@ -1544,6 +1545,7 @@ void usage() {
                  "  --orin-shared-kv        require --serve and the closed Orin shared INT8 KV profile\n"
                  "  --orin-shared-mtp-batch opt in to sampled-MTP S_BATCH serving (requires --orin-shared-kv, --mtp, --stop-eos)\n"
                  "  --orin-shared-picture-dir DIR  shared serving takes S_IMG pictures, rows read from DIR/<id>.sve1\n"
+                 "  --orin-shared-sampling  shared serving takes each run's sampling from that run's S_CFG frame\n"
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
@@ -3890,6 +3892,8 @@ int main(int argc, char** argv) {
     }
     // The picture directory the closed profile validated, kept here until the parsed options exist.
     std::string orin_shared_picture_dir_armed;
+    // ...and the same for the sampling switch: the closed profile is the only thing that may open this lane.
+    bool orin_shared_sampling_armed = false;
 #ifdef STRATA_ORIN_SHARED_PROBE
     // Keep monitoring through teardown, including owners, weights and CUDA views.
     std::optional<strata::program::orin_shared_serve_guard::HostWatchdog> orin_host_guard;
@@ -3952,6 +3956,12 @@ int main(int argc, char** argv) {
         if (!orin_shared_picture_dir_armed.empty())
             std::fprintf(stderr, "strata: Orin serving picture lane armed (picture embeddings read from %s)\n",
                          orin_shared_picture_dir_armed.c_str());
+        // Witness line: which sampling this engine accepts, printed before any model byte is read and only when the
+        // lane is open.  The profile's --temperature 0 is what a run with no S_CFG frame draws with either way.
+        orin_shared_sampling_armed = orin_checkpoint_launch.sampling;
+        if (orin_shared_sampling_armed)
+            std::fprintf(stderr, "strata: Orin serving sampling lane armed (a run draws with its own S_CFG frame; "
+                                 "a run without one draws greedy)\n");
         if (!orin_wire.open()) {
             std::fprintf(stderr, "strata: could not reserve stdout for the Orin serving protocol\n"); return 2;
         }
@@ -4430,6 +4440,7 @@ int main(int argc, char** argv) {
         else if (a == "--orin-shared-mtp-batch") { o.orin_shared_mtp_batch = true; }
         else if (a == "--orin-shared-checkpoints") { o.orin_shared_checkpoints = true; }
         else if (a == "--orin-shared-picture-dir") { o.orin_shared_picture_dir = next(a.c_str()); }
+        else if (a == "--orin-shared-sampling") { o.orin_shared_sampling = true; }
         else if (a == "--orin-checkpoint-interval" || a == "--orin-checkpoint-slots" ||
                  a == "--orin-checkpoint-min-target") {
             const std::string value = next(a.c_str());
@@ -4714,6 +4725,16 @@ int main(int argc, char** argv) {
     }
     if (!o.orin_shared_picture_dir.empty() && o.orin_shared_mtp_batch) {
         std::fprintf(stderr, "strata: sampled-MTP serving does not take pictures\n");
+        return 2;
+    }
+    if (orin_shared_sampling_armed) o.orin_shared_sampling = true;
+    if (o.orin_shared_sampling && !o.orin_shared_kv) {
+        std::fprintf(stderr, "strata: --orin-shared-sampling requires --orin-shared-kv\n");
+        return 2;
+    }
+    if (o.orin_shared_sampling && o.orin_shared_mtp_batch) {
+        // That lane already names sampling per owner on S_BATCH; two ways to set one run's sampler is one way too many.
+        std::fprintf(stderr, "strata: sampled-MTP serving names its sampling on each S_BATCH owner\n");
         return 2;
     }
     if (o.orin_probe()) {

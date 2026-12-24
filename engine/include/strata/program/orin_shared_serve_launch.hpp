@@ -23,6 +23,10 @@ struct CheckpointLaunch {
     // --orin-shared-picture-dir: the directory the serving engine reads <id>.sve1 picture embeddings from.
     // Empty (the default) keeps the lane closed: S_IMG is refused and no picture file is opened.
     std::string picture_dir;
+    // --orin-shared-sampling: this lane takes a run's sampling from that run's own S_CFG frame.
+    // False (the default) keeps the lane closed: S_CFG is refused and every run draws greedy.  The profile's
+    // --temperature 0 stays required either way - it is what a run with no frame draws with.
+    bool sampling = false;
 };
 
 inline bool decimal_value(std::string_view value, uint32_t low, uint32_t high, uint32_t& out) {
@@ -50,7 +54,7 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
     std::array<bool, sizeof(profile) / sizeof(profile[0])> seen{};
     CheckpointLaunch parsed;
     bool checkpoint_seen = false, policy_seen = false, interval_seen = false, slots_seen = false, min_seen = false;
-    bool picture_seen = false;
+    bool picture_seen = false, sampling_seen = false;
     for (int i = 1; i < argc; ++i) {
         size_t n = 0;
         while (n < seen.size() && profile[n].name != argv[i]) ++n;
@@ -111,6 +115,11 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
             picture_seen = true;
             continue;
         }
+        if (flag == "--orin-shared-sampling") {
+            if (sampling_seen) return false;
+            sampling_seen = true;
+            continue;
+        }
         return false;
     }
     if ((policy_seen || interval_seen || slots_seen || min_seen) && !checkpoint_seen) return false;
@@ -121,7 +130,10 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
     // The sampled-MTP backend has no picture path: S_IMG is refused there, so a picture directory is not accepted
     // on that profile either.
     if (batch_mtp && picture_seen) return false;
+    // The sampled-MTP lane already names each owner's sampling on its S_BATCH clause; S_CFG is the serial lane's.
+    if (batch_mtp && sampling_seen) return false;
     parsed.enabled = checkpoint_seen;
+    parsed.sampling = sampling_seen;
     parsed.interval_given = interval_seen;
     parsed.slots_given = slots_seen;
     parsed.min_given = min_seen;

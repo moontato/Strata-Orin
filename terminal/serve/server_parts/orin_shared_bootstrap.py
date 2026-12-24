@@ -35,14 +35,21 @@ class Assets:
     picture_mmproj: Path | None = None
     picture_exe: Path | None = None
     picture_on_cpu: bool = False
+    # --orin-shared-sampling: the engine takes each run's sampling from that run's S_CFG frame.  Off (the default)
+    # and the engine has no sampling path: every run draws greedy, exactly as before this switch existed.
+    sampling: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.checkpoints, bool) or
                 not isinstance(self.checkpoint_interval, int) or not isinstance(self.checkpoint_slots, int) or
                 not isinstance(self.checkpoint_min_target, int) or
                 not 1 <= self.checkpoint_interval <= 262144 or not 2 <= self.checkpoint_slots <= 4 or
-                not 1 <= self.checkpoint_min_target <= 262144 or type(self.mtp_batch) is not bool):
+                not 1 <= self.checkpoint_min_target <= 262144 or type(self.mtp_batch) is not bool or
+                type(self.sampling) is not bool):
             raise ValueError('invalid Orin serving configuration')
+        if self.sampling and self.mtp_batch:
+            # The sampled-MTP lane names sampling per owner on S_BATCH; it has no S_CFG reader.
+            raise ValueError('sampled-MTP batch serving names its sampling on each S_BATCH owner')
         if self.mtp_batch:
             if self.checkpoints or self.mtp_runtime is None or not self.mtp_runtime.is_dir():
                 raise ValueError('sampled-MTP batch serving needs an existing runtime and no adaptive checkpoints')
@@ -86,6 +93,8 @@ class Assets:
                         '--orin-checkpoint-min-target', str(self.checkpoint_min_target)]
         if self.picture_dir is not None:
             command += ['--orin-shared-picture-dir', str(self.picture_dir.resolve(strict=False))]
+        if self.sampling:
+            command += ['--orin-shared-sampling']
         if self.mtp_batch:
             ids = sorted(set(eos_ids))
             if not ids or any(type(token) is not int or token < 0 for token in ids):
@@ -400,6 +409,9 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--vision-exe', type=Path, default=None, help='the image reader (strata-vision)')
     parser.add_argument('--vision-mmproj', type=Path, default=None, help="the model's mmproj file")
     parser.add_argument('--vision-cpu', action='store_true', help='read pictures on the processor, not the GPU')
+    parser.add_argument('--orin-shared-sampling', action='store_true',
+                        help='let a request name its own sampling (temperature, top_p, top_k, min_p, penalties, seed); '
+                             'without it every request draws greedy')
     args = parser.parse_args(argv)
     if args.orin_shared_mtp_batch and args.orin_shared_checkpoints:
         parser.error('sampled-MTP batch mode does not support adaptive checkpoints')
@@ -411,6 +423,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         parser.error('the picture lane needs --orin-shared-picture-dir, --vision-exe and --vision-mmproj together')
     if args.orin_shared_picture_dir is not None and args.orin_shared_mtp_batch:
         parser.error('sampled-MTP batch serving does not read pictures')
+    if args.orin_shared_sampling and args.orin_shared_mtp_batch:
+        parser.error('sampled-MTP batch serving names its sampling on each S_BATCH owner')
     checkpoint_bounds = (args.orin_checkpoint_interval is not None,
                          args.orin_checkpoint_slots is not None,
                          args.orin_checkpoint_min_target is not None)
@@ -426,7 +440,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
                     args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
                     args.orin_shared_mtp_batch, args.mtp_runtime, args.orin_shared_picture_dir,
-                    args.vision_mmproj, args.vision_exe, args.vision_cpu)
+                    args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling)
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = vision = None

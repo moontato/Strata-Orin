@@ -82,6 +82,33 @@ def test_bootstrap_checkpoint_command(tmp_path):
                True, 1024, 1, 16)
 
 
+def test_sampling_switch_is_opt_in_and_reaches_the_engine_command(tmp_path):
+    base = _assets(tmp_path)
+    greedy = base.command()
+    assert '--orin-shared-sampling' not in greedy
+    opened = replace(base, sampling=True).command()
+    assert opened == greedy + ['--orin-shared-sampling']
+    # The order the engine reads is the order the profile appends: checkpoints, pictures, then the sampling switch.
+    both = replace(base, picture_dir=str(tmp_path / 'pictures'), sampling=True).command()
+    assert both.index('--orin-shared-sampling') > both.index('--orin-shared-picture-dir')
+    with pytest.raises(ValueError, match='invalid Orin serving configuration'):
+        replace(base, sampling=1)
+    with pytest.raises(ValueError, match='S_BATCH'):
+        replace(base, sampling=True, mtp_batch=True)
+
+
+def test_sampling_switch_alongside_sampled_mtp_batch_is_refused_before_the_engine(tmp_path):
+    base = _assets(tmp_path)
+    argv = ['--engine', str(base.engine), '--pack', str(base.pack), '--native', str(base.native),
+            '--ple', str(base.ple), '--expert-profile', str(base.expert_profile),
+            '--chat-template', str(base.chat_template), '--home', str(tmp_path), '--model', 'fake',
+            '--port', '0', '--api-key', 'test-only', '--orin-shared-mtp-batch',
+            '--mtp-runtime', str(tmp_path / 'mtp'), '--orin-shared-sampling']
+    with pytest.raises(SystemExit) as exit_info:
+        orin_shared_bootstrap.main(argv)
+    assert exit_info.value.code == 2
+
+
 def test_picture_directory_checks_raw_spelling_before_path_conversion(tmp_path):
     base = _assets(tmp_path)
     raw = str(tmp_path / 'pictures')

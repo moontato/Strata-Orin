@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     CheckpointLaunch parsed;
     if (!launch_arguments(argc, argv, &parsed)) return 2;
     if (!parsed.picture_dir.empty()) std::fprintf(stderr, "picture dir %s\n", parsed.picture_dir.c_str());
+    if (parsed.sampling) std::fprintf(stderr, "sampling armed\n");
     WireOutput output;
     if (!output.open()) return 3;
     std::printf("library stdout\n");
@@ -67,10 +68,31 @@ def check_graph_witness_scope(engine):
     assert '--orin-shared-kv' in ARGS
 
 
+def check_sampling_gate(engine):
+    """The serial sampling lane is closed unless the closed profile says otherwise, in both languages."""
+    launch = (engine / 'include/strata/program/orin_shared_serve_launch.hpp').read_text()
+    assert 'bool sampling = false;' in launch
+    assert 'if (flag == "--orin-shared-sampling") {' in launch
+    assert 'if (batch_mtp && sampling_seen) return false;' in launch
+    assert 'parsed.sampling = sampling_seen;' in launch
+    source = (engine / 'src/program/generate.cpp').read_text()
+    usage = source.index('"  --orin-shared-sampling')
+    armed = source.index('orin_shared_sampling_armed = orin_checkpoint_launch.sampling;')
+    witness = source.index('strata: Orin serving sampling lane armed', armed)
+    carried = source.index('if (orin_shared_sampling_armed) o.orin_shared_sampling = true;')
+    conflict = source.index('strata: sampled-MTP serving names its sampling on each S_BATCH owner', carried)
+    assert usage < armed < witness < carried < conflict
+    # The witness prints only for an armed lane, so a launch that never names the switch reads as it always did.
+    witness_guard = source.rindex('if (orin_shared_sampling_armed)', armed, witness)
+    assert witness_guard < witness
+    assert 'if (o.orin_shared_sampling && !o.orin_shared_kv)' in source
+
+
 def main():
     engine = Path(__file__).resolve().parents[1] / 'engine'
     check_graph_witness_scope(engine)
     check_prompt_tail_shape(engine)
+    check_sampling_gate(engine)
     with tempfile.TemporaryDirectory(prefix='orin-serve-launch-') as scratch:
         source, binary = (Path(scratch) / name for name in ('probe.cpp', 'probe'))
         source.write_text(TEST)
@@ -100,6 +122,23 @@ def main():
         assert picture_checkpoint.stdout == good.stdout, picture_checkpoint.stdout
         assert set(picture_checkpoint.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
                                                                b'picture dir /test/pictures'}, picture_checkpoint.stderr
+        # The sampling switch is opt-in on the serial profile and changes nothing else about the launch: the same
+        # wire pipe, the same frames, one extra line on stderr saying the lane is open.
+        sampling = subprocess.run([binary, *ARGS, '--orin-shared-sampling'], capture_output=True, check=True, timeout=5)
+        assert sampling.stdout == good.stdout, sampling.stdout
+        assert set(sampling.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
+                                                     b'sampling armed'}, sampling.stderr
+        sampling_checkpoint = subprocess.run([binary, *checkpoint_good, '--orin-shared-sampling'],
+                                             capture_output=True, check=True, timeout=5)
+        assert sampling_checkpoint.stdout == good.stdout, sampling_checkpoint.stdout
+        assert set(sampling_checkpoint.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
+                                                                b'sampling armed'}, sampling_checkpoint.stderr
+        sampling_picture = subprocess.run([binary, *ARGS, '--orin-shared-picture-dir', '/test/pictures',
+                                           '--orin-shared-sampling'], capture_output=True, check=True, timeout=5)
+        assert sampling_picture.stdout == good.stdout, sampling_picture.stdout
+        assert set(sampling_picture.stderr.splitlines()) == {b'library stdout', b'ordinary stderr',
+                                                             b'picture dir /test/pictures',
+                                                             b'sampling armed'}, sampling_picture.stderr
         for bad in [ARGS[1:], ARGS[:-1], ARGS[:-2], ARGS + ['--serve'], ARGS + ['--help'],
                     ARGS + ['--mtp', '/test/mtp'],
                     ARGS + ['--orin-shared-mtp-batch'],
@@ -123,12 +162,21 @@ def main():
                     ARGS + ['--orin-shared-picture-dir', ''],
                     ARGS + ['--orin-shared-picture-dir', '/test/pictures',
                             '--orin-shared-picture-dir', '/test/other'],
+                    ARGS + ['--orin-shared-sampling', '--orin-shared-sampling'],
+                    ARGS + ['--serve', '--orin-shared-sampling', '--orin-shared-kv'] + ARGS[2:],
+                    mtp_good + ['--orin-shared-sampling'],
+                    mtp_good[:2] + ['--orin-shared-sampling'] + mtp_good[2:],
+                    ARGS[:ARGS.index('--temperature')] + ['--temperature', '0.7'] +
+                    ARGS[ARGS.index('--temperature') + 2:] + ['--orin-shared-sampling'],
+                    ARGS[:ARGS.index('--temperature')] + ['--temperature', '1'] +
+                    ARGS[ARGS.index('--temperature') + 2:],
                     ['8192garbage' if v == '8192' else v for v in ARGS],
                     ['--serve' if v == '/test/pack' else v for v in ARGS],
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:
             result = subprocess.run([binary, *bad], capture_output=True, timeout=5)
             assert result.returncode == 2 and not result.stdout and not result.stderr, result
-    print('Orin serving launch profile, picture-directory opt-in, prompt-tail isolation and opt-in graph-witness fence ordering passed')
+    print('Orin serving launch profile, picture-directory opt-in, sampling-switch opt-in, prompt-tail isolation '
+          'and opt-in graph-witness fence ordering passed')
 
 
 if __name__ == '__main__':
