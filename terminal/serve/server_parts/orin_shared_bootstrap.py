@@ -30,7 +30,7 @@ class Assets:
     checkpoint_min_target: int = 2048
     mtp_batch: bool = False
     mtp_runtime: Path | None = None
-    picture_dir: Path | None = None
+    picture_dir: Path | str | None = None
     picture_mmproj: Path | None = None
     picture_exe: Path | None = None
     picture_on_cpu: bool = False
@@ -55,8 +55,11 @@ class Assets:
                 # launch that names one without the other is a mistake, and a launch with neither is an engine-only
                 # picture lane - what the board harness uses when it stages the picture files itself.
                 raise ValueError('the image reader (strata-vision) and its mmproj file are named together or not at all')
-            if not self.picture_dir.is_absolute() or str(self.picture_dir).endswith('/') or len(str(self.picture_dir)) > 512:
+            raw_picture_dir = os.fspath(self.picture_dir)
+            if (not isinstance(raw_picture_dir, str) or raw_picture_dir.endswith('/') or
+                    len(raw_picture_dir) > 512 or not Path(raw_picture_dir).is_absolute()):
                 raise ValueError('the picture directory must be an absolute path the engine can open')
+            object.__setattr__(self, 'picture_dir', Path(raw_picture_dir))
 
 
     def command(self, eos_ids=()):
@@ -380,7 +383,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--orin-checkpoint-interval', type=int, default=None)
     parser.add_argument('--orin-checkpoint-slots', type=int, default=None)
     parser.add_argument('--orin-checkpoint-min-target', type=int, default=None)
-    parser.add_argument('--orin-shared-picture-dir', type=Path, default=None,
+    parser.add_argument('--orin-shared-picture-dir', default=None,
                         help='the directory the engine reads picture files from; pictures are accepted only with it')
     parser.add_argument('--vision-exe', type=Path, default=None, help='the image reader (strata-vision)')
     parser.add_argument('--vision-mmproj', type=Path, default=None, help="the model's mmproj file")
@@ -413,7 +416,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = vision = None
-    picture_root = args.orin_shared_picture_dir
+    picture_root = assets.picture_dir
     result = 1
 
     def terminate(_sig, _frame):

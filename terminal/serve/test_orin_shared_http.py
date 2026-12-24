@@ -129,6 +129,39 @@ def payload(**extra):
     return {"messages": [{"role": "user", "content": "hi"}], **extra}
 
 
+@pytest.mark.parametrize('pictures_enabled', [False, True])
+def test_malformed_messages_return_http_400(pictures_enabled):
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    staged = []
+    def stage(messages):
+        staged.append(messages)
+        raise AssertionError('malformed messages must not reach the picture stager')
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda m: [1, 2],
+                             token_bytes=lambda t: b'hello', api_key='secret', request_timeout=2,
+                             picture_stager=stage if pictures_enabled else None)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        malformed = ({}, {'messages': None}, {'messages': 7}, {'messages': []},
+                     {'messages': [None]}, {'messages': [{'role': 'invalid', 'content': 'hi'}]},
+                     {'messages': [{'role': 'user', 'content': [{'type': []}]}]})
+        for value in malformed:
+            for path, body in (('/v1/chat/completions', value), ('/v1/orin/batch', {'requests': [value]})):
+                status, headers, raw = request(server, 'POST', path, body)
+                assert status == 400, (pictures_enabled, path, value, raw)
+                assert headers['Content-Type'] == 'application/json'
+                assert json.loads(raw)['error']['type'] == 'invalid_request_error'
+        assert wire.seen == [] and not staged
+        assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+
+
 def test_sse_first_delta_before_final_eos_and_finish(serving):
     server, wire = serving
     wire.next_gate = threading.Event()

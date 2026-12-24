@@ -37,9 +37,16 @@ def _has_pictures(messages) -> bool:
 
 def _parts_ok(content) -> bool:
     return (isinstance(content, list) and bool(content) and all(
-        isinstance(part, dict) and (part.get('type') in _IMAGE_PARTS or
+        isinstance(part, dict) and isinstance(part.get('type'), str) and (part.get('type') in _IMAGE_PARTS or
                                     (part.get('type') in _TEXT_PARTS and isinstance(part.get('text'), str)))
         for part in content))
+
+
+def _messages_ok(messages) -> bool:
+    return (isinstance(messages, list) and bool(messages) and all(
+        isinstance(m, dict) and set(m) == {'role', 'content'} and
+        m['role'] in ('system', 'user', 'assistant') and
+        (isinstance(m['content'], str) or _parts_ok(m['content'])) for m in messages))
 
 
 def _turn_digest(messages):
@@ -240,10 +247,6 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             requests = body.get('requests')
             if not isinstance(requests, list) or not 1 <= len(requests) <= 4:
                 return self._error(400, 'A sampled-MTP batch must contain one to four requests')
-            if any(_has_pictures(item.get('messages') or []) for item in requests if isinstance(item, dict)):
-                # The sampled-MTP batch profile is started without a picture directory and the engine refuses S_IMG
-                # on it; a batch request carries text only.
-                return self._error(400, 'Images are not supported in a batch request on this route')
             work = []
             messages_by_index = []
             for item in requests:
@@ -253,10 +256,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 if 'strata_lease' in item and not self._lease_id(lease):
                     return self._error(400, 'Invalid lease')
                 messages = item.get('messages')
-                if not isinstance(messages, list) or not messages or any(
-                    not isinstance(m, dict) or set(m) != {'role', 'content'} or
-                    m['role'] not in ('system', 'user', 'assistant') or not isinstance(m['content'], str) for m in messages
-                ):
+                if not _messages_ok(messages):
+                    return self._error(400, 'Only text chat messages are supported')
+                if _has_pictures(messages):
+                    # The sampled-MTP batch profile does not support S_IMG.
+                    return self._error(400, 'Images are not supported in a batch request on this route')
+                if any(not isinstance(m['content'], str) for m in messages):
                     return self._error(400, 'Only text chat messages are supported')
                 maximum = item.get('max_completion_tokens', item.get('max_tokens', 256))
                 if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
@@ -362,14 +367,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if 'strata_lease' in body and not self._lease_id(lease):
                 return self._error(400, 'Invalid lease')
             messages = body.get('messages')
+            if not _messages_ok(messages):
+                return self._error(400, 'Only text chat messages are supported')
             pictures = _has_pictures(messages)
             if pictures and picture_stager is None:
                 return self._error(400, 'Images are not enabled on this serving route')
-            if not isinstance(messages, list) or not messages or any(
-                not isinstance(m, dict) or set(m) != {'role', 'content'} or
-                m['role'] not in ('system', 'user', 'assistant') or
-                not (isinstance(m['content'], str) or (pictures and _parts_ok(m['content']))) for m in messages
-            ):
+            if not pictures and any(not isinstance(m['content'], str) for m in messages):
                 return self._error(400, 'Only text chat messages are supported')
             max_new = body.get('max_completion_tokens', body.get('max_tokens', 256))
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT

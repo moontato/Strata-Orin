@@ -1,6 +1,7 @@
 """Bootstrap through real HTTP and binary pipes, with a fake engine and tokenizer."""
 import http.client
 import json
+from dataclasses import replace
 from pathlib import Path
 import select
 import subprocess
@@ -79,6 +80,25 @@ def test_bootstrap_checkpoint_command(tmp_path):
     with pytest.raises(ValueError):
         Assets(base.engine, base.pack, base.native, base.ple, base.expert_profile, base.chat_template,
                True, 1024, 1, 16)
+
+
+def test_picture_directory_checks_raw_spelling_before_path_conversion(tmp_path):
+    base = _assets(tmp_path)
+    raw = str(tmp_path / 'pictures')
+    assert replace(base, picture_dir=raw).picture_dir == Path(raw)
+    assert replace(base, picture_dir=Path(raw)).picture_dir == Path(raw)
+    for invalid in (raw + '/', 'relative', raw + '/' * 513):
+        with pytest.raises(ValueError, match='picture directory'):
+            replace(base, picture_dir=invalid)
+
+    # Exercise argparse too: converting to Path in the parser would discard the slash first.
+    argv = ['--engine', str(base.engine), '--pack', str(base.pack), '--native', str(base.native),
+            '--ple', str(base.ple), '--expert-profile', str(base.expert_profile),
+            '--chat-template', str(base.chat_template), '--home', str(tmp_path), '--model', 'fake',
+            '--port', '0', '--orin-shared-picture-dir', raw + '/',
+            '--vision-exe', str(tmp_path / 'reader'), '--vision-mmproj', str(tmp_path / 'mmproj')]
+    with pytest.raises(ValueError, match='picture directory'):
+        orin_shared_bootstrap.main(argv)
 
 
 def test_bootstrap_rejects_checkpoint_bounds_without_the_switch(tmp_path):
