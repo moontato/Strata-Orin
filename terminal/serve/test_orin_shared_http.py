@@ -33,6 +33,7 @@ class FakeWire:
         self.next_gate = None
         self.entered = threading.Event()
         self.cancelled = threading.Event()
+        self.samplings = []
 
     def new(self, timeout):
         self.next += 1
@@ -43,7 +44,9 @@ class FakeWire:
         self.live.remove(lease)
         self.history.pop(lease, None)
 
-    def run(self, lease, prompt, max_new, timeout):
+    def run(self, lease, prompt, max_new, timeout, sampling=None):
+        # What this run was given for its draw: None is the greedy call every request has always made.
+        self.samplings.append(sampling)
         if lease not in self.live:
             raise Refused("stale")
         if self.capacity_refusal:
@@ -96,8 +99,7 @@ class FakeRun:
         return Event("token", token=token)
 
 
-@pytest.fixture
-def serving():
+def _serve(sampling_lane):
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5)
     def render_prompt(messages, *, enable_thinking=False, tools=None):
@@ -107,10 +109,28 @@ def serving():
         return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
     handler = create_handler(lifecycle, model="test-model", render_prompt=render_prompt,
                              token_bytes=lambda t: wire.token_data[t], eos_ids={12},
-                             api_key="secret", request_timeout=2, body_limit=2048)
+                             api_key="secret", request_timeout=2, body_limit=2048, sampling=sampling_lane)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    return server, wire, lifecycle, thread
+
+
+@pytest.fixture
+def serving():
+    # The route as the board measured it: --orin-shared-sampling absent.
+    server, wire, lifecycle, thread = _serve(False)
+    yield server, wire
+    server.shutdown()
+    server.server_close()
+    lifecycle.close()
+    thread.join()
+
+
+@pytest.fixture
+def serving_sampling():
+    # The same route on an engine started with --orin-shared-sampling.
+    server, wire, lifecycle, thread = _serve(True)
     yield server, wire
     server.shutdown()
     server.server_close()
@@ -808,3 +828,93 @@ def test_parallel_clients_are_serialized_by_lifecycle(serving):
     for t in threads: t.join(5)
     assert results == [200] * 4
     assert not wire.overlap and wire.max_active == 1
+
+
+# The engine's ten S_CFG fields with every one left at its greedy-neutral value (orin_shared_wire.SAMPLING_DEFAULTS).
+GREEDY = {'seed': 0, 'temperature': 0.0, 'top_k': 0, 'top_p': 1.0, 'min_p': 0.0, 'min_keep': 1,
+          'penalty_last_n': 0, 'penalty_repeat': 1.0, 'penalty_freq': 0.0, 'penalty_present': 0.0}
+
+
+def _ask(server, **extra):
+    return request(server, 'POST', '/v1/chat/completions', payload(**extra))
+
+
+def test_closed_sampling_lane_names_no_frame(serving):
+    """Without --orin-shared-sampling every control is validated and then ignored, as it was before S_CFG existed."""
+    server, wire = serving
+    bodies = (payload(temperature=0.7), payload(top_p=0.9, top_k=40, min_p=0.05),
+              payload(repeat_penalty=1.1, presence_penalty=0.3, frequency_penalty=-0.2),
+              payload(seed=7), payload(seed=-1), payload(top_k=65), payload(penalty_last_n=4096),
+              payload(min_keep=4), payload(options={'temperature': 0.9, 'min_keep': 2}))
+    for body in bodies:
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 200
+    # Ten runs, ten greedy calls: no request put a sampling on any of them.
+    assert wire.samplings == [None] * len(bodies)
+
+
+def test_open_sampling_lane_sends_what_the_request_named(serving_sampling):
+    """With the lane open, a field the argmax path would use goes to the engine on that run's frame."""
+    server, wire = serving_sampling
+    assert _ask(server, temperature=0.7)[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7}
+    assert _ask(server, temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, min_keep=4)[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'top_k': 40, 'top_p': 0.9,
+                                  'min_p': 0.05, 'min_keep': 4}
+    # A penalty names a window when the request does not: the same default serve's own request path gives it.
+    assert _ask(server, repeat_penalty=1.1)[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'penalty_repeat': 1.1, 'penalty_last_n': 64}
+    assert _ask(server, presence_penalty=0.3, frequency_penalty=-0.2, penalty_last_n=200)[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'penalty_present': 0.3, 'penalty_freq': -0.2, 'penalty_last_n': 200}
+    # The llama.cpp spelling in `options` reaches the same field.
+    assert _ask(server, options={'repeat_penalty': 1.05})[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'penalty_repeat': 1.05, 'penalty_last_n': 64}
+    # A seed rides along with a draw that changed; a temperature-0 draw does not read it, so it names nothing.
+    assert _ask(server, temperature=0.7, seed=7)[0] == 200
+    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'seed': 7}
+    assert _ask(server, seed=7)[0] == 200
+    assert wire.samplings[-1] is None
+    assert _ask(server, seed=-1)[0] == 200
+    assert wire.samplings[-1] is None
+    assert _ask(server, temperature=0.7, seed=-1)[0] == 200
+    assert 0 <= wire.samplings[-1]['seed'] < (1 << 64)
+    # A request that names nothing draws greedy and receives no frame at all.
+    assert _ask(server)[0] == 200
+    assert wire.samplings[-1] is None
+
+
+def test_open_sampling_lane_refuses_what_its_sampler_cannot_be_given(serving_sampling):
+    server, wire = serving_sampling
+    for body in (payload(top_k=65), payload(top_k=-1), payload(penalty_last_n=4097),
+                 payload(repeat_penalty=200), payload(repeat_penalty=0.001),
+                 payload(repetition_penalty=1.1, repeat_penalty=1.2),
+                 payload(min_keep=0), payload(min_keep=65),
+                 payload(options={'top_k': 'many'}), payload(temperature='warm')):
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 400
+    # Refused before the run: none of these reached the engine, and none of them sampled.
+    assert wire.samplings == []
+
+
+def test_sampling_lane_flags_are_read_from_the_launch_record():
+    """serial_sampling is the whole mapping, with no HTTP and no engine in the way."""
+    from server_parts.orin_shared_http import serial_sampling
+    # Closed: the same request that would have been mapped returns None, and every field stays validated elsewhere.
+    assert serial_sampling({'temperature': 0.7, 'top_k': 65}, lane_open=False) == (None, set())
+    # Open: a field the argmax path reads, or nothing.
+    assert serial_sampling({'temperature': 0.0}, lane_open=True) == (None, set())
+    assert serial_sampling({'min_p': 0.1}, lane_open=True)[0] == {**GREEDY, 'min_p': 0.1}
+    # Out of the wire's bounds, named back with the spelling the client used.
+    assert serial_sampling({'top_k': 65}, lane_open=True) == (None, {'top_k'})
+    assert serial_sampling({'penalty_last_n': 4097}, lane_open=True) == (None, {'penalty_last_n'})
+    assert serial_sampling({'repetition_penalty': 101}, lane_open=True) == (None, {'repetition_penalty'})
+    # One control under two spellings, named twice with different values, is not a coin flip.
+    assert serial_sampling({'repeat_penalty': 1.1, 'repetition_penalty': 1.2}, lane_open=True) == (
+        None, {'repeat_penalty', 'repetition_penalty'})
+    assert serial_sampling({'repeat_penalty': 1.1, 'repetition_penalty': 1.1}, lane_open=True)[0] == {
+        **GREEDY, 'penalty_repeat': 1.1, 'penalty_last_n': 64}
+    # The argmax path reads a penalty window, so a penalty is a change even at temperature 0.
+    mapped = serial_sampling({'presence_penalty': 0.5}, lane_open=True)[0]
+    assert mapped['temperature'] == 0.0 and mapped['penalty_last_n'] == 64
+    # `options` is the llama.cpp spelling of the same controls, and a top-level field wins.
+    assert serial_sampling({'options': {'temperature': 0.9}}, lane_open=True)[0] == {**GREEDY, 'temperature': 0.9}
+    assert serial_sampling({'temperature': 0.2, 'options': {'temperature': 0.9}}, lane_open=True)[0] == {
+        **GREEDY, 'temperature': 0.2}

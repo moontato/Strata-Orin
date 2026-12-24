@@ -216,3 +216,93 @@ def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch, host, wi
             if server.poll() is None:
                 server.kill()
                 server.wait(timeout=3.)
+
+
+PEER_SAMPLING = '''#!/usr/bin/python3
+import os
+from pathlib import Path
+import sys
+assert sys.argv[1:3] == ['--serve', '--orin-shared-kv']
+assert '--orin-shared-sampling' in sys.argv, sys.argv
+
+def send(value):
+    print(value, flush=True)
+
+def need(value):
+    actual = sys.stdin.readline().rstrip('\\n')
+    if actual != value:
+        raise RuntimeError(repr((actual, value)))
+
+def run(slot, generation):
+    need('S_RUN %d %d 2 4,5' % (slot, generation)); send('S_ACCEPT %d %d' % (slot, generation))
+    for _ in range(3):
+        send('S_POLL %d %d' % (slot, generation)); need('S_NEXT %d %d' % (slot, generation))
+    send('S_T %d %d 6' % (slot, generation)); need('S_NEXT %d %d' % (slot, generation))
+    send('S_T %d %d 7' % (slot, generation)); need('S_FINISH %d %d' % (slot, generation))
+    send('S_DONE %d %d 2 0 2 4' % (slot, generation))
+
+send('S_READY 1 4 524288 262144')
+# A request that names temperature and a seed: the frame names them in the engine's own order, before that run.
+need('S_NEW 0'); send('S_NEW 0 1')
+need('S_CFG 0 1 7 0.7 0 1 0 1 0 1 0 0'); send('S_CFG 0 1')
+run(0, 1)
+need('S_DROP 0 1'); send('S_DROP 0 1')
+# A request that names nothing on the same lane: the wire is byte-for-byte the greedy wire it always was, with no
+# S_CFG in front of it and nothing sampled for the lease that asked for nothing.
+need('S_NEW 0'); send('S_NEW 0 2')
+run(0, 2)
+need('S_DROP 0 2'); send('S_DROP 0 2')
+need('S_QUIT')
+Path(os.environ['HOME'], 'quit-confirmed').write_text('quit')
+send('S_BYE')
+'''
+
+
+def test_sampling_switch_reaches_the_engine_and_a_named_request_reaches_it_on_the_frame(tmp_path, monkeypatch):
+    """HTTP body -> lifecycle -> wire frame, with only the engine stood in."""
+    monkeypatch.delenv('STRATA_API_KEY', raising=False)
+    monkeypatch.setenv('STRATA_PREFILL_CPU_SHARE', '1')
+    engine = tmp_path / 'engine'
+    engine.write_text(PEER_SAMPLING)
+    engine.chmod(0o755)
+    pack = tmp_path / 'pack'
+    pack.mkdir()
+    names = ['native', 'ple', 'expert-profile', 'chat-template']
+    for name in names:
+        (tmp_path / name).touch()
+    command = [sys.executable, '-c', BOOT, '--engine', str(engine), '--pack', str(pack),
+               '--home', str(tmp_path), '--model', 'fake', '--port', '0', '--orin-shared-sampling',
+               *(part for name in names for part in ('--' + name, str(tmp_path / name)))]
+    terminal = Path(__file__).resolve().parents[1]
+    with subprocess.Popen(command, cwd=terminal, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
+        try:
+            poll = select.poll()
+            poll.register(server.stdout, select.POLLIN)
+            assert poll.poll(5000), 'bootstrap did not return readiness'
+            ready = server.stdout.readline()
+            assert 'ready at http://127.0.0.1:' in ready
+            port = int(ready.rsplit(':', 1)[1])
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.)
+            try:
+                named = json.dumps({'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 2,
+                                    'temperature': 0.7, 'seed': 7})
+                conn.request('POST', '/v1/chat/completions', named, {'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                assert response.status == 200, response.read()
+                response.read()
+                plain = json.dumps({'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 2})
+                conn.request('POST', '/v1/chat/completions', plain, {'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                assert response.status == 200, response.read()
+                response.read()
+            finally:
+                conn.close()
+            server.terminate()
+            _, error = server.communicate(timeout=8.)
+            assert server.returncode == 0, error
+            # The peer stopped only after it saw the S_CFG frame it expected, in the order it expected it.
+            assert (tmp_path / 'quit-confirmed').read_text() == 'quit'
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait(timeout=3.)

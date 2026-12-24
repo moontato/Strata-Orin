@@ -221,7 +221,8 @@ class Lifecycle:
             return True
         return self._submit(op, timeout)
 
-    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False, images=None):
+    def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False, images=None,
+            sampling=None):
         """Preflight a run on the worker and return once accepted.
 
         `prepare(record)` runs on the worker with this lease's retained history (or
@@ -231,6 +232,11 @@ class Lifecycle:
         `images` is the list of (image id, columns, rows) this run carries; it is named on the wire before the
         run, and the engine's preflight is what matches it against the prompt. None - the text-only path - sends
         no picture frame at all.
+
+        `sampling` is this run's sampling (the ten S_CFG fields, or a mapping that leaves them at their greedy
+        defaults); None - the path every request took before that frame existed - sends no sampling frame at all.
+        Like the picture frame it is written on this worker, on the same held lock as the run itself, so no other
+        owner's frame lands between them, and it configures this run and nothing after it.
         """
         session = _Session(self)
 
@@ -256,7 +262,12 @@ class Lifecycle:
                     clause = image_clause(images)
                     # Named before the run, on the same worker, so no other owner's frame lands between them.
                     self._client.attach(wire, list(images), self._io)
-                cursor = self._client.run(wire, chosen, max_new, self._io)
+                if sampling is None:
+                    # The call every request has always made, spelled exactly as it was: a client whose run takes no
+                    # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
+                    cursor = self._client.run(wire, chosen, max_new, self._io)
+                else:
+                    cursor = self._client.run(wire, chosen, max_new, self._io, sampling=sampling)
             except Refused as exc:
                 if exc.reason == 'stale':
                     raise WireError('engine rejected a live lease') from exc

@@ -329,3 +329,38 @@ def test_retain_replacement_budget_and_run_invalidation(monkeypatch):
         lifecycle.drop(b)
         with pytest.raises(ValueError):
             retain(b, eb, [1])
+
+
+def test_a_run_can_be_given_its_own_sampling():
+    seen = []
+
+    class Sampling(Fake):
+        def run(self, lease, prompt, max_new, timeout, sampling=None):
+            self.record('run')
+            seen.append(sampling)
+            return FakeRun(self, lease)
+
+    f = Sampling()
+    with Lifecycle(f, io_timeout=.5) as lifecycle:
+        with lifecycle.run(None, [1], 1, sampling={'temperature': 0.7, 'top_k': 40}) as run:
+            assert run.event().kind == 'poll'
+            assert run.respond('next').kind == 'token'
+            assert run.respond('finish').kind == 'done'
+        with lifecycle.run(None, [1], 1) as run:
+            assert run.event().kind == 'poll'
+            assert run.respond('next').kind == 'token'
+            assert run.respond('finish').kind == 'done'
+    # The sampling belongs to the run it was named on; the next run of the same lease names nothing.
+    assert seen[0] == {'temperature': 0.7, 'top_k': 40}
+    assert seen[1] is None
+
+    # A client whose run has no sampling - the sampled-MTP batch client, for one - is still called the way it has
+    # always been called, and asking it for a sampling is said out loud rather than dropped on the floor.
+    plain = Fake()
+    with Lifecycle(plain, io_timeout=.5) as lifecycle:
+        with lifecycle.run(None, [1], 1) as run:
+            assert run.event().kind == 'poll'
+            assert run.respond('next').kind == 'token'
+            assert run.respond('finish').kind == 'done'
+        with pytest.raises(TypeError):
+            lifecycle.run(None, [1], 1, sampling={'temperature': 0.7})

@@ -484,11 +484,15 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
 
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
-                                 continuation=compose, picture_stager=stage_pictures,
+                                 continuation=compose, picture_stager=stage_pictures, sampling=assets.sampling,
                                  body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024))
         with OrinListener(args.port, handler, host=args.host) as listener:
             host, port = listener.server_address[:2]
             print(f'[strata] Orin shared serving ready at http://{host}:{port}', flush=True)
+            if assets.sampling:
+                print('[strata] Orin shared serving sampling lane open: a request that names temperature, top_p, '
+                      'top_k, min_p, min_keep, a penalty or a seed hands them to the engine on that run\'s frame, '
+                      'and a request that names none draws greedy', flush=True)
             if lifecycle_event is not None:
                 try:
                     lifecycle_event('ready', {'host': host, 'port': port, 'model': args.model})

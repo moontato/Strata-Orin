@@ -15,12 +15,13 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from .orin_shared_wire import OWNER_CELLS, Refused
+from .orin_shared_wire import OWNER_CELLS, SAMPLING_DEFAULTS, Refused
 
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
             'stream_options', 'user', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty',
-            'repeat_penalty', 'seed', 'stop', 'n', 'reasoning_effort', 'metadata', 'options', 'chat_id',
+            'repeat_penalty', 'repetition_penalty', 'min_keep', 'penalty_last_n', 'seed', 'stop', 'n',
+            'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls'}
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
@@ -160,8 +161,13 @@ def _normalize_messages(messages):
     return normalized, None
 
 
-# Serial generation is greedy: these valid sampling controls are accepted but not applied by its backend.
-_SAMPLING = {'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repeat_penalty'}
+# The sampling controls this route understands.  With the engine started --orin-shared-sampling, a request that names
+# one the draw would actually use is mapped onto the engine's S_CFG fields (serial_sampling below).  With it closed -
+# the default - every one of them is validated and then ignored, exactly as it was before that frame existed, and no
+# frame is written.  `repeat_penalty` and `repetition_penalty` are the same control under the two spellings clients
+# use; `min_keep` and `penalty_last_n` are the two names the sampled-MTP batch lane already took.
+_SAMPLING = {'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repeat_penalty',
+             'repetition_penalty', 'min_keep', 'penalty_last_n'}
 _OPTION_FIELDS = _SAMPLING | {'temperature', 'seed', 'num_predict', 'stop'}
 
 
@@ -183,6 +189,9 @@ def _unsupported_chat_fields(body):
                     (name in ('top_p', 'min_p') and not 0 <= value <= 1) or
                     (name in ('presence_penalty', 'frequency_penalty') and not -2 <= value <= 2) or
                     (name == 'repeat_penalty' and value <= 0) or
+                    (name == 'repetition_penalty' and value <= 0) or
+                    (name == 'min_keep' and (type(value) is not int or not 1 <= value <= 64)) or
+                    (name == 'penalty_last_n' and (type(value) is not int or not 0 <= value <= 4096)) or
                     (name == 'temperature' and not 0 <= value <= 2)):
                 bad.add(prefix + name)
         if not _valid_stop(values.get('stop')):
@@ -235,6 +244,84 @@ def _unsupported_chat_fields(body):
     return bad
 
 
+# The request's name -> the engine's S_CFG field (program/orin_shared_serve.hpp), in the order the wire writes them.
+_SAMPLING_MAP = {'temperature': 'temperature', 'top_k': 'top_k', 'top_p': 'top_p', 'min_p': 'min_p',
+                 'min_keep': 'min_keep', 'seed': 'seed', 'penalty_last_n': 'penalty_last_n',
+                 'repeat_penalty': 'penalty_repeat', 'repetition_penalty': 'penalty_repeat',
+                 'frequency_penalty': 'penalty_freq', 'presence_penalty': 'penalty_present'}
+_NEUTRAL = {'temperature': 0.0, 'top_k': 0, 'top_p': 1.0, 'min_p': 0.0, 'min_keep': 1,
+            'penalty_last_n': 0, 'penalty_repeat': 1.0, 'penalty_freq': 0.0, 'penalty_present': 0.0}
+
+
+def serial_sampling(body, *, lane_open):
+    """What this request asks the serial route's draw to change, or None when it asks nothing.
+
+    `lane_open` is whether the engine was started with --orin-shared-sampling.  With it closed this returns None for
+    every request: the controls have already been validated by _unsupported_chat_fields and are then ignored, exactly
+    as they were before the S_CFG frame existed, and no frame is written.  With it open, a request that names a field
+    the argmax path would use is mapped onto the engine's ten sampling fields, and a request that names nothing - or
+    names only a seed, which the argmax path does not read - gets no frame at all, so its run is the run it would
+    have had anyway.
+
+    A penalty named without a window gets a window of 64 tokens, the default serve's own request path uses
+    (terminal/serve/server.py:1541).  That window counts this run's own reply (issue #4590), and it applies on the
+    argmax path too: sampler_greedy_kernel takes the history and penalty_last_n.  A temperature-0 request that names
+    a penalty therefore changes what the run writes on an engine started with the switch, where the same request is
+    ignored without it.
+
+    `bad` names a field whose value could not be given to this engine's sampler: the wire bounds (top_k past 64,
+    penalty_last_n past 4096, a repeat penalty outside 0.01..100) and the two spellings of one control named twice
+    with different values.  With the lane closed those are not enforced, because nothing is sent.
+    """
+    options = body.get('options')
+    values = {}
+    for name in _SAMPLING_MAP:
+        value = body.get(name)
+        if value is None and isinstance(options, dict):
+            value = options.get(name)
+        if value is not None:
+            values[name] = value
+    bad = set()
+    if ('repeat_penalty' in values and 'repetition_penalty' in values and
+            values['repeat_penalty'] != values['repetition_penalty']):
+        return None, {'repeat_penalty', 'repetition_penalty'}
+    if not lane_open:
+        return None, bad
+    sampling = {}
+    for name, field in _SAMPLING_MAP.items():
+        if name in values:
+            sampling[field] = values[name]
+    if not 0 <= sampling.get('top_k', 0) <= 64:
+        bad.add('top_k')
+    if not 0 <= sampling.get('penalty_last_n', 0) <= 4096:
+        bad.add('penalty_last_n')
+    if not 0.01 <= sampling.get('penalty_repeat', 1.0) <= 100:
+        bad.add('repetition_penalty' if 'repetition_penalty' in values else 'repeat_penalty')
+    for name in ('penalty_freq', 'penalty_present'):
+        if not -100 <= sampling.get(name, 0.0) <= 100:
+            bad.add('frequency_penalty' if name == 'penalty_freq' else 'presence_penalty')
+    if bad:
+        return None, bad
+    penalties = [name for name in ('penalty_repeat', 'penalty_freq', 'penalty_present')
+                 if sampling.get(name, _NEUTRAL[name]) != _NEUTRAL[name]]
+    if penalties and 'penalty_last_n' not in sampling:
+        sampling['penalty_last_n'] = 64   # the window serve's own request path gives a penalty it was not given one for
+    # What the argmax path actually reads.  A run that changes none of these draws the token it always drew, so it
+    # gets no frame: the greedy wire bytes and the engine's log stay exactly what they were.
+    changes = any(sampling.get(name, _NEUTRAL[name]) != _NEUTRAL[name]
+                  for name in ('temperature', 'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n'))
+    if not changes:
+        return None, bad
+    seed = sampling.get('seed')
+    if seed == -1:
+        sampling['seed'] = secrets.randbits(64)   # the client asked for a different draw each time
+    if 'seed' in sampling and (type(sampling['seed']) is not int or not 0 <= sampling['seed'] < (1 << 64)):
+        bad.add('seed')
+    if bad:
+        return None, bad
+    return {name: sampling.get(name, default) for name, default in SAMPLING_DEFAULTS.items()}, set()
+
+
 def _turn_digest(messages):
     # surrogatepass: a client may send an unpaired surrogate, and a bookkeeping digest
     # must not be the thing that breaks an otherwise completed turn.
@@ -244,12 +331,16 @@ def _turn_digest(messages):
 
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
-                   continuation=None, picture_stager=None):
+                   continuation=None, picture_stager=None, sampling=False):
     """The caller owns a bounded listener, the resident Lifecycle, and readiness.
 
     `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
     conversation that carries pictures, encodes them, and stages what the engine reads.  With no stager the route
     is text-only and a request carrying a picture is refused by name, exactly as before.
+
+    `sampling` says the engine was started with --orin-shared-sampling, so a run may be given its own S_CFG frame.
+    Left False (the default), every sampling control in a request is validated and then ignored and no frame is sent:
+    the greedy route the board measured.
     """
     if not isinstance(model, str) or not model:
         raise ValueError('model required')
@@ -269,6 +360,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     picture_thinking = accepts_keyword(picture_stager, 'enable_thinking')
     render_tools = accepts_keyword(render_prompt, 'tools')
     picture_tools = accepts_keyword(picture_stager, 'tools')
+
+    sampling_open = bool(sampling)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -591,6 +684,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
                     or (completion_max is not None and legacy_max is not None)):
                 return self._error(400, 'Invalid output token limit')
+            # Checked before any picture is encoded: a request the engine could not sample with is refused here, not
+            # after the work.  With the lane closed this always returns None, so no frame is sent and the run is the
+            # greedy run it has always been.
+            wanted, sampling_bad = serial_sampling(body, lane_open=sampling_open)
+            if sampling_bad:
+                # Names only, as above: never a field's value and never the request body.
+                print('Orin shared HTTP rejected sampling fields: '
+                      + json.dumps(sorted(sampling_bad), ensure_ascii=True), file=sys.stderr, flush=True)
+                return self._error(400, 'Unsupported chat request field')
             # The serial renderer has a thinking switch, not separate effort budgets.
             thinking = body.get('reasoning_effort') not in (None, 'none')
             tools = body.get('tools') or []
@@ -643,7 +745,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     return composed
             try:
                 session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
-                                        prepare=prepare, collect=lease is not None, images=images)
+                                        prepare=prepare, collect=lease is not None, images=images,
+                                        sampling=wanted)
             except Refused as exc:
                 if exc.reason == 'capacity':
                     return self._error(413, 'Request exceeds available context capacity')
