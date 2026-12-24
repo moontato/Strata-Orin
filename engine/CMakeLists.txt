@@ -835,6 +835,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(env_flag_test PRIVATE include)
   add_test(NAME env_flag_test COMMAND env_flag_test)
 
+  # #10774 (adapted): the head state belongs to the captured window graph, and every replay of that graph says it
+  # again - so a sampled window cannot read an earlier token's logits after the consumer rebuilt them (no GPU)
+  add_executable(head_graph_state_test tests/core/head_graph_state_test.cpp)
+  target_include_directories(head_graph_state_test PRIVATE include)
+  add_test(NAME head_graph_state_test COMMAND head_graph_state_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)

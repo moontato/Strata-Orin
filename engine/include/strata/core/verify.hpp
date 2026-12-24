@@ -26,6 +26,7 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
+#include "strata/core/head_graph_state.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -572,6 +573,7 @@ private:
     bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
     std::chrono::steady_clock::time_point batch_commit_t0_{};
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<std::vector<int>, bool> head_bm_;   ///< each batch window graph's head state, same key as exec_bm_
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
@@ -709,7 +711,8 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
+    bool head_bitplane_used_ = false;     ///< the graph this window replayed ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy); set at every launch from head_state_
+    strata::core::HeadGraphState head_state_;   ///< per captured graph: did it write head_logits_ (head_graph_state.hpp)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
@@ -743,6 +746,7 @@ private:
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        strata::core::HeadGraphState state;   // the head state travels with the graphs it belongs to (cyc_select)
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -820,6 +824,10 @@ private:
     // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
     // scores; see run()); without it only [0] is ever captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
+    static_assert(strata::kernels::kVerifyLongT <= strata::core::kHeadGraphMaxT,
+                  "head_graph_state.hpp table is narrower than the captured window graphs it must describe");
+    static_assert(strata::spec::TreePlan::kMaxT <= strata::core::kHeadGraphMaxT,
+                  "head_graph_state.hpp table is narrower than the tree window graphs it must describe");
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     const strata::spec::TreePlan* active_tree_ = nullptr;
     bool tree_rec_ = false;

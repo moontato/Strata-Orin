@@ -858,14 +858,18 @@ Verifier::~Verifier() {
             for (auto& e : row)
                 if (e) cudaGraphExecDestroy(e);
 #endif
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    head_state_.clear();   // #10774: every window graph of every bank is destroyed here, so no entry may outlive one
 #ifdef STRATA_WITH_LOOP
+    for (auto& cg : cyc_graphs_) cg.state.clear();
+    bypass_graphs_.state.clear();
     if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
 #endif
+    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    head_bm_.clear();   // #10774: the batch layouts' head states go with their graphs
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
@@ -1749,11 +1753,13 @@ void Verifier::cyc_select(int visit) {
     std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
     std::memcpy(out.launched, launched_, sizeof launched_);
     std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    out.state = head_state_;
     const CycGraphs& in = cyc_graphs_[(size_t) visit];
     std::memcpy(exec_, in.exec, sizeof exec_);
     std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
     std::memcpy(launched_, in.launched, sizeof launched_);
     std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    head_state_ = in.state;   // #10774: the head state travels with the graphs it describes
     cyc_loaded_ = visit;
 }
 
@@ -1771,11 +1777,14 @@ void Verifier::select_loop_bypass(bool bypass) {
         std::memcpy(tmp.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(tmp.launched, launched_, sizeof launched_);
         std::memcpy(tmp.launched_nr, launched_nr_, sizeof launched_nr_);
+        tmp.state = head_state_;
+        strata::core::HeadGraphState was = bypass_graphs_.state;   // #10774
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
         bypass_graphs_ = tmp;
+        head_state_ = was;
     } else if (bypass) {
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             CycGraphs& out = cyc_graphs_[(size_t) cyc_loaded_];
@@ -1788,22 +1797,26 @@ void Verifier::select_loop_bypass(bool bypass) {
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        head_state_ = bypass_graphs_.state;   // #10774
     } else {
         std::memcpy(bypass_graphs_.exec, exec_, sizeof exec_);
         std::memcpy(bypass_graphs_.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(bypass_graphs_.launched, launched_, sizeof launched_);
         std::memcpy(bypass_graphs_.launched_nr, launched_nr_, sizeof launched_nr_);
+        bypass_graphs_.state = head_state_;
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             const CycGraphs& in = cyc_graphs_[(size_t) cyc_loaded_];
             std::memcpy(exec_, in.exec, sizeof exec_);
             std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
             std::memcpy(launched_, in.launched, sizeof launched_);
             std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+            head_state_ = in.state;   // #10774
         } else {
             std::memset(exec_, 0, sizeof exec_);
             std::memset(exec_nr_, 0, sizeof exec_nr_);
             std::memset(launched_, 0, sizeof launched_);
             std::memset(launched_nr_, 0, sizeof launched_nr_);
+            head_state_.clear();   // no graph of any bank is loaded
         }
     }
     std::swap(commit_exec_, bypass_commit_exec_);
@@ -4558,6 +4571,10 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    // #10774: the head state belongs to the graph just captured.  Every replay of it says the same thing again
+    // before anything in the window can read head_logits_, so a sampled window that rebuilt the logits cannot leave
+    // a stale "the logits are there" for the next token of the same conversation.
+    head_state_.record(strata::core::head_bank(is_tree, ar_off_), sel_long_, T, head_bitplane_used_);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -4966,6 +4983,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    head_bitplane_used_ = head_state_.of(strata::core::head_bank(false, ar_off_), sel_long_, T);   // #10774, before the launch
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -5220,6 +5238,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        head_bitplane_used_ = head_state_.of(strata::core::head_bank(active_tree_ != nullptr, ar_off_), sel_long_, T);   // #10774
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
@@ -5242,6 +5261,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        head_bitplane_used_ = head_state_.of(strata::core::head_bank(active_tree_ != nullptr, ar_off_), sel_long_, T);   // #10774
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -5685,6 +5705,9 @@ void Verifier::megakernel_off() {
         for (auto& row : *tab)
             for (auto& e : row)
                 if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+    head_state_.clear();   // #10774: those graphs are gone; the windows re-captured without the megakernel record their own state
+    for (auto& cg : cyc_graphs_) cg.state.clear();
+    bypass_graphs_.state.clear();
     if (was_bypass) select_loop_bypass(true);
 #endif
 }
@@ -5797,7 +5820,7 @@ void Verifier::ensure_head_logits(int T) {
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
-    head_bitplane_used_ = false;
+    head_logits_rebuilt(head_bitplane_used_);   // only this window: the captured graph's own entry stays as it was
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -6286,6 +6309,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    head_bm_[bkey(rows, S, hbase)] = head_bitplane_used_;   // #10774: the batch window's graph keeps its own head state
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
@@ -6597,6 +6621,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
+    {
+        const auto hs = head_bm_.find(key);   // #10774: say what this graph did when it was captured, before any row samples
+        head_bitplane_used_ = hs != head_bm_.end() && hs->second;
+    }
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -6661,6 +6689,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     const auto old_key = old->first;
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
+    head_bm_.erase(old_key);   // #10774: the layout's head state goes with its graph
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
@@ -6735,6 +6764,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    head_state_.forget_entry(strata::core::head_bank(false, ar_off_), sel_long_, victim);   // #10774: no entry outlives its graph; the other sizes keep theirs
     evicted = true;
     return true;
 }
@@ -7349,6 +7379,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         }
     }
     ensure_full_logits(S, false);
+    if (head_bitplane_used_) ensure_head_logits(S);   // #10774: this batch graph wrote picks only, so its rows need their logits before any row samples
     std::vector<SamplerSlotRow> sampled;
     sampled.reserve(draws.size());
     for (const auto& row : draws) {
@@ -7375,6 +7406,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
         if (r < 0) return false;
         if (r == 0) continue;
+        if (head_bitplane_used_) ensure_head_logits(S);   // #10774: the batch graph wrote picks only
         ensure_full_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
