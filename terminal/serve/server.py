@@ -9882,7 +9882,7 @@ def thinking_level_line(config_effort: str | None, inkling: bool, source: str | 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     selected = sys.argv[1:] if argv is None else argv
     if selected and selected[0] == '--orin-shared-kv':
-        # An explicit, closed, loopback-only lane. Do not route its workers
+        # An explicit, closed lane, loopback by default. Do not route its workers
         # through legacy GEN/BGEN or the ordinary configuration fallback.
         from serve.server_parts.orin_shared_bootstrap import main as orin_main
         return orin_main(selected[1:], lifecycle_event=lifecycle_event, interrupt_exit_code=interrupt_exit_code)

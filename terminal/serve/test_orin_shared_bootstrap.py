@@ -111,8 +111,34 @@ def test_bootstrap_rejects_checkpoint_bounds_without_the_switch(tmp_path):
     assert exit_info.value.code == 2
 
 
-def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch):
-    monkeypatch.setenv('STRATA_API_KEY', 'test-only')
+@pytest.mark.parametrize('host', ['100.64.0.1', '0.0.0.0', '127.0.0.2', 'localhost'])
+def test_nondefault_host_requires_api_key_before_engine_start(tmp_path, monkeypatch, capsys, host):
+    monkeypatch.delenv('STRATA_API_KEY', raising=False)
+    base = _assets(tmp_path)
+    argv = ['--engine', str(base.engine), '--pack', str(base.pack), '--native', str(base.native),
+            '--ple', str(base.ple), '--expert-profile', str(base.expert_profile),
+            '--chat-template', str(base.chat_template), '--home', str(tmp_path), '--model', 'fake',
+            '--host', host]
+    with pytest.raises(SystemExit) as exit_info:
+        orin_shared_bootstrap.main(argv)
+    assert exit_info.value.code == 2
+    assert 'requires an API key' in capsys.readouterr().err
+
+
+def test_listener_passes_explicit_tailscale_ipv4_to_bind(monkeypatch):
+    seen = []
+    monkeypatch.setattr(orin_shared_bootstrap.ThreadingHTTPServer, '__init__',
+                        lambda self, address, handler: seen.append(address))
+    orin_shared_bootstrap.OrinListener(11436, object(), host='100.64.0.1')
+    assert seen == [('100.64.0.1', 11436)]
+
+
+@pytest.mark.parametrize('host,with_key', [(None, False), (None, True), ('127.0.0.2', True)])
+def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch, host, with_key):
+    if with_key:
+        monkeypatch.setenv('STRATA_API_KEY', 'test-only')
+    else:
+        monkeypatch.delenv('STRATA_API_KEY', raising=False)
     monkeypatch.setenv('STRATA_PREFILL_CPU_SHARE', '1')
     engine = tmp_path / 'engine'
     engine.write_text(PEER)
@@ -128,16 +154,24 @@ def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch):
     terminal = Path(__file__).resolve().parents[1]
     command = [sys.executable, '-c', BOOT, '--engine', str(engine), '--pack', str(pack),
                '--home', str(tmp_path), '--model', 'fake', '--port', '0',
+               *(('--host', host) if host is not None else ()),
                *(part for name in names for part in ('--' + name, str(tmp_path / name)))]
+    expected_host = host or '127.0.0.1'
     with subprocess.Popen(command, cwd=terminal, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
         try:
             poll = select.poll()
             poll.register(server.stdout, select.POLLIN)
             assert poll.poll(5000), 'bootstrap did not return readiness'
             ready = server.stdout.readline()
-            assert 'ready at http://127.0.0.1:' in ready
+            assert f'ready at http://{expected_host}:' in ready
             port = int(ready.rsplit(':', 1)[1])
-            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.)
+            unauthorized = http.client.HTTPConnection(expected_host, port, timeout=3.)
+            unauthorized.request('GET', '/v1/models')
+            response = unauthorized.getresponse()
+            assert response.status == (401 if with_key else 200)
+            response.read()
+            unauthorized.close()
+            conn = http.client.HTTPConnection(expected_host, port, timeout=3.)
             try:
                 body = json.dumps({'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 2, 'stream': True})
                 conn.request('POST', '/v1/chat/completions', body, {'Authorization': 'Bearer test-only'})

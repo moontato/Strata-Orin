@@ -340,9 +340,9 @@ class OrinListener(ThreadingHTTPServer):
     request_queue_size = 16
     allow_reuse_address = False
 
-    def __init__(self, port, handler):
+    def __init__(self, port, handler, host='127.0.0.1'):
         self._requests = threading.BoundedSemaphore(16)
-        super().__init__(('127.0.0.1', port), handler)
+        super().__init__((host, port), handler)
         self.timeout = .2
 
     def process_request(self, request, client_address):
@@ -369,13 +369,14 @@ class OrinListener(ThreadingHTTPServer):
 
 
 def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
-    parser = argparse.ArgumentParser(description='Run the opt-in, loopback-only Orin shared-KV OpenAI chat server.',
+    parser = argparse.ArgumentParser(description='Run the opt-in Orin shared-KV OpenAI chat server.',
                                      allow_abbrev=False)
     for name in ('engine', 'pack', 'native', 'ple', 'expert-profile', 'chat-template', 'home'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--library-dir', type=Path, action='append', default=[])
     parser.add_argument('--model', required=True)
     parser.add_argument('--port', type=int, default=8095)
+    parser.add_argument('--host', default='127.0.0.1', help='IPv4 bind host (default: 127.0.0.1)')
     parser.add_argument('--api-key', default=os.environ.get('STRATA_API_KEY', ''))
     parser.add_argument('--orin-shared-checkpoints', action='store_true')
     parser.add_argument('--orin-shared-mtp-batch', action='store_true')
@@ -407,8 +408,10 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     checkpoint_interval = 4096 if args.orin_checkpoint_interval is None else args.orin_checkpoint_interval
     checkpoint_slots = 3 if args.orin_checkpoint_slots is None else args.orin_checkpoint_slots
     checkpoint_min_target = 2048 if args.orin_checkpoint_min_target is None else args.orin_checkpoint_min_target
-    if sys.platform != 'linux' or not 0 <= args.port <= 65535 or not args.model or not args.api_key.isascii():
-        parser.error('Orin serving requires Linux, a valid port and model name, and an ASCII API key if supplied')
+    if sys.platform != 'linux' or not 0 <= args.port <= 65535 or not args.model or not args.host or not args.api_key.isascii():
+        parser.error('Orin serving requires Linux, a valid host, port and model name, and an ASCII API key if supplied')
+    if args.host != '127.0.0.1' and not args.api_key:
+        parser.error('binding beyond 127.0.0.1 requires an API key (--api-key or STRATA_API_KEY)')
     assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
                     args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
                     args.orin_shared_mtp_batch, args.mtp_runtime, args.orin_shared_picture_dir,
@@ -458,12 +461,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
                                  continuation=compose, picture_stager=stage_pictures,
                                  body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024))
-        with OrinListener(args.port, handler) as listener:
-            port = listener.server_address[1]
-            print(f'[strata] Orin shared serving ready at http://127.0.0.1:{port}', flush=True)
+        with OrinListener(args.port, handler, host=args.host) as listener:
+            host, port = listener.server_address[:2]
+            print(f'[strata] Orin shared serving ready at http://{host}:{port}', flush=True)
             if lifecycle_event is not None:
                 try:
-                    lifecycle_event('ready', {'host': '127.0.0.1', 'port': port, 'model': args.model})
+                    lifecycle_event('ready', {'host': host, 'port': port, 'model': args.model})
                 except (OSError, ValueError):
                     pass
             while not stop.is_set() and ready():
