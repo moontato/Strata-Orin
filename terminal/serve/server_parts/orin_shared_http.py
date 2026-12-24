@@ -5,6 +5,7 @@ from array import array
 import hashlib
 import inspect
 import json
+import math
 import secrets
 import select
 import socket
@@ -159,22 +160,33 @@ def _normalize_messages(messages):
     return normalized, None
 
 
-# This route uses the engine's greedy profile, not the sampled-MTP batch sampler.  Do not silently accept
-# controls that would change generation.  Metadata and a seed in a greedy run do not change the result.
-_NEUTRAL_SAMPLING = {'top_p': 1, 'top_k': 0, 'min_p': 0, 'presence_penalty': 0,
-                     'frequency_penalty': 0, 'repeat_penalty': 1}
-_OPTION_FIELDS = set(_NEUTRAL_SAMPLING) | {'temperature', 'seed', 'num_predict'}
+# Serial generation is greedy: these valid sampling controls are accepted but not applied by its backend.
+_SAMPLING = {'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repeat_penalty'}
+_OPTION_FIELDS = _SAMPLING | {'temperature', 'seed', 'num_predict', 'stop'}
+
+
+def _valid_stop(value):
+    return value is None or (isinstance(value, str) and bool(value)) or (
+        isinstance(value, list) and all(isinstance(item, str) and bool(item) for item in value))
 
 
 def _unsupported_chat_fields(body):
     bad = set(body) - _ALLOWED
 
     def check_controls(values, prefix=''):
-        for name, neutral in _NEUTRAL_SAMPLING.items():
-            if name in values and values[name] is not None:
-                value = values[name]
-                if type(value) not in (int, float) or value != neutral:
-                    bad.add(prefix + name)
+        for name in _SAMPLING | {'temperature'}:
+            value = values.get(name)
+            if value is None:
+                continue
+            if (type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)) or
+                    (name == 'top_k' and (type(value) is not int or value < 0)) or
+                    (name in ('top_p', 'min_p') and not 0 <= value <= 1) or
+                    (name in ('presence_penalty', 'frequency_penalty') and not -2 <= value <= 2) or
+                    (name == 'repeat_penalty' and value <= 0) or
+                    (name == 'temperature' and not 0 <= value <= 2)):
+                bad.add(prefix + name)
+        if not _valid_stop(values.get('stop')):
+            bad.add(prefix + 'stop')
         if 'seed' in values and values['seed'] is not None:
             seed = values['seed']
             if type(seed) is not int or not -1 <= seed < (1 << 64):
@@ -188,11 +200,11 @@ def _unsupported_chat_fields(body):
         bad.add('metadata')
     if body.get('n') is not None and (type(body['n']) is not int or body['n'] != 1):
         bad.add('n')
-    if body.get('stop') is not None and body['stop'] != []:
-        bad.add('stop')
     if body.get('reasoning_effort') not in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'default'):
         bad.add('reasoning_effort')
-    if body.get('tools') is not None and not isinstance(body['tools'], list):
+    if body.get('tools') is not None and (not isinstance(body['tools'], list) or any(
+            not isinstance(t, dict) or t.get('type') != 'function' or not isinstance(t.get('function'), dict) or
+            not isinstance(t['function'].get('name'), str) or not t['function']['name'] for t in body['tools'])):
         bad.add('tools')
     choice = body.get('tool_choice')
     if choice is not None and not isinstance(choice, (str, dict)) and choice != []:
@@ -215,9 +227,6 @@ def _unsupported_chat_fields(body):
         else:
             bad.update('options.' + name for name in set(options) - _OPTION_FIELDS)
             check_controls(options, 'options.')
-            if ('temperature' in options and options['temperature'] is not None and
-                    (type(options['temperature']) not in (int, float) or options['temperature'] != 0)):
-                bad.add('options.temperature')
             if 'num_predict' in options and options['num_predict'] is not None:
                 maximum = options['num_predict']
                 if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
@@ -247,17 +256,19 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
     end = frozenset(eos_ids)
 
-    def accepts_thinking(callback):
+    def accepts_keyword(callback, keyword):
         if callback is None:
             return False
         try:
-            inspect.signature(callback).bind([], enable_thinking=True)
+            inspect.signature(callback).bind([], **{keyword: True})
             return True
         except (TypeError, ValueError):
             return False
 
-    render_thinking = accepts_thinking(render_prompt)
-    picture_thinking = accepts_thinking(picture_stager)
+    render_thinking = accepts_keyword(render_prompt, 'enable_thinking')
+    picture_thinking = accepts_keyword(picture_stager, 'enable_thinking')
+    render_tools = accepts_keyword(render_prompt, 'tools')
+    picture_tools = accepts_keyword(picture_stager, 'tools')
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -560,9 +571,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, 'Unsupported chat request field')
             if body.get('model', model) != model:
                 return self._error(404, 'Unknown model')
-            stream, temperature = body.get('stream', False), body.get('temperature', 0)
-            if type(stream) is not bool or type(temperature) not in (float, int) or temperature != 0:
-                return self._error(400, 'Expected boolean stream and temperature 0')
+            stream = body.get('stream', False)
+            if type(stream) is not bool:
+                return self._error(400, 'Expected boolean stream')
             lease = body.get('strata_lease')
             if 'strata_lease' in body and not self._lease_id(lease):
                 return self._error(400, 'Invalid lease')
@@ -580,21 +591,34 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
                     or (completion_max is not None and legacy_max is not None)):
                 return self._error(400, 'Invalid output token limit')
-            # The renderer has a thinking on/off switch, not separate effort budgets. Tool fields are accepted
-            # for compatibility but are not passed to the template or parsed from the answer.
+            # The serial renderer has a thinking switch, not separate effort budgets.
             thinking = body.get('reasoning_effort') not in (None, 'none')
+            tools = body.get('tools') or []
+            schemas = [tool['function'] for tool in tools]
+            stop = body.get('stop') if body.get('stop') is not None else options.get('stop')
+            stops = [stop] if isinstance(stop, str) else (stop or [])
+            if tools and not (picture_tools if pictures else render_tools):
+                return self._error(400, 'Tool definitions are not supported by this renderer')
             images = None
             try:
                 if pictures:
                     # The stager renders the conversation, encodes its pictures, and stages the embedding files the
                     # engine reads by name; the ids it returns carry one <|image_pad|> per image token.
-                    prompt, images = (picture_stager(messages, enable_thinking=True) if thinking and picture_thinking
-                                      else picture_stager(messages))
+                    kwargs = {}
+                    if thinking and picture_thinking:
+                        kwargs['enable_thinking'] = True
+                    if tools:
+                        kwargs['tools'] = tools
+                    prompt, images = picture_stager(messages, **kwargs)
                     if not isinstance(prompt, (list, tuple)) or not prompt or not isinstance(images, list) or not images:
                         raise ValueError('prompt and its pictures do not match')
                 else:
-                    prompt = (render_prompt(messages, enable_thinking=True) if thinking and render_thinking
-                              else render_prompt(messages))
+                    kwargs = {}
+                    if thinking and render_thinking:
+                        kwargs['enable_thinking'] = True
+                    if tools:
+                        kwargs['tools'] = tools
+                    prompt = render_prompt(messages, **kwargs)
                 if not isinstance(prompt, (list, tuple)) or not prompt:
                     raise ValueError
                 decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
@@ -603,7 +627,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                    'Could not read this request\'s prompt or its image')
             submitted = prompt
             prepare = None
-            if lease is not None and continuation is not None and not pictures and not thinking:
+            if lease is not None and continuation is not None and not pictures and not thinking and not tools and not stops:
                 def prepare(record, _prompt=prompt):
                     # Runs on the lifecycle worker, after this lease's previous run has
                     # reached its terminal event, and only for this lease's own history.
@@ -632,8 +656,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(503, 'Engine unavailable', 'server_error')
             ident, created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
             common = {'id': ident, 'created': created, 'model': model}
-            answer = []
+            from serve.frontend import OutputParser
+            parser = (OutputParser(thinking=thinking and (picture_thinking if pictures else render_thinking),
+                                   tools=schemas, declared_only=True) if thinking or tools else None)
+            answer, reasoning, calls = [], [], []
             finish = 'length'
+            stop_buffer = ''
+            stop_hit = False
+            # A few models emit an opening tag even when the prompt already prefills it.
+            lead = '' if thinking and (picture_thinking if pictures else render_thinking) else None
 
             include_usage = (body.get('stream_options') or {}).get('include_usage', False)
 
@@ -644,11 +675,64 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     payload['usage'] = None
                 self._sse_json(payload)
 
-            def emit(text):
-                if text:
-                    answer.append(text)
-                    if stream:
-                        chunk({'content': text})
+            def emit_events(events):
+                nonlocal finish
+                for parsed in events:
+                    if parsed.kind in ('content', 'reasoning') and parsed.text:
+                        field = 'content' if parsed.kind == 'content' else 'reasoning_content'
+                        (answer if parsed.kind == 'content' else reasoning).append(parsed.text)
+                        if stream:
+                            chunk({field: parsed.text})
+                    elif parsed.kind == 'tool_call':
+                        call = {'id': parsed.call.id, 'type': 'function',
+                                'function': {'name': parsed.call.name,
+                                             'arguments': json.dumps(parsed.call.arguments, ensure_ascii=True)}}
+                        calls.append(call)
+                        finish = 'tool_calls'
+                        if stream:
+                            chunk({'tool_calls': [{'index': len(calls) - 1, **call}]})
+
+            def parse_text(text, final=False):
+                nonlocal lead
+                if lead is not None:
+                    lead += text
+                    tag = '<think>'
+                    if not final and tag.startswith(lead) and len(lead) < len(tag):
+                        return
+                    text = lead[len(tag):] if lead.startswith(tag) else lead
+                    lead = None
+                if parser is None:
+                    if text:
+                        answer.append(text)
+                        if stream:
+                            chunk({'content': text})
+                else:
+                    if text:
+                        emit_events(parser.feed(text))
+                    if final:
+                        emit_events(parser.finish())
+
+            def emit(text, final=False):
+                nonlocal stop_buffer, stop_hit, finish
+                if stop_hit:
+                    return
+                stop_buffer += text
+                positions = [stop_buffer.find(s) for s in stops if s in stop_buffer]
+                if positions:
+                    position = min(positions)
+                    parse_text(stop_buffer[:position])
+                    stop_buffer = ''
+                    stop_hit = True
+                    if finish != 'tool_calls':
+                        finish = 'stop'
+                    return
+                keep = 0
+                if not final:
+                    keep = max((n for s in stops for n in range(1, min(len(s), len(stop_buffer) + 1))
+                                if stop_buffer.endswith(s[:n])), default=0)
+                ready = stop_buffer[:-keep] if keep else stop_buffer
+                stop_buffer = stop_buffer[-keep:] if keep else ''
+                parse_text(ready, final=final)
 
             try:
                 with session:
@@ -664,16 +748,23 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         action = 'next'
                         if event.kind == 'token':
                             if event.token in end:
-                                action, finish = 'finish', 'stop'
+                                action = 'finish'
+                                if finish != 'tool_calls':
+                                    finish = 'stop'
                             else:
                                 emit(decoder.decode(token_bytes(event.token), final=False))
+                                if stop_hit:
+                                    action = 'finish'
                         elif event.kind != 'poll':
                             raise RuntimeError('unexpected lifecycle event')
                         event = session.respond(action)
                     if event.kind == 'cancelled' or cancel.is_set():
                         return
-                    emit(decoder.decode(b'', final=True))
-                if lease is not None and continuation is not None and not thinking:
+                    if stop_hit:
+                        parse_text('', final=True)
+                    else:
+                        emit(decoder.decode(b'', final=True), final=True)
+                if lease is not None and continuation is not None and not thinking and not tools and not stops:
                     # Thinking turns use a different template prefix. Do not publish continuation records for them;
                     # a later turn falls back to plain rendering and the engine's exact-prefix check.
                     # Bookkeeping only, and only for what this owner actually committed.
@@ -695,8 +786,13 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                   'total_tokens': event.prompt + event.generated}})
                     self._sse(b'[DONE]')
                 else:
+                    message = {'role': 'assistant', 'content': ''.join(answer)}
+                    if reasoning:
+                        message['reasoning_content'] = ''.join(reasoning)
+                    if calls:
+                        message['tool_calls'] = calls
                     self._json(200, {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
-                        'message': {'role': 'assistant', 'content': ''.join(answer)}, 'finish_reason': finish}],
+                        'message': message, 'finish_reason': finish}],
                         'usage': {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
                                   'total_tokens': event.prompt + event.generated}})
             except OSError:

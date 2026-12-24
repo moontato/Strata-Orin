@@ -26,6 +26,7 @@ class FakeWire:
         self.tokens = [11, 12]
         self.token_data = {11: b'hello', 12: b'!'}
         self.render_modes = []
+        self.rendered_tools = []
         self.rendered_messages = []
         self.history = {}
         self.capacity_refusal = False
@@ -99,7 +100,8 @@ class FakeRun:
 def serving():
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5)
-    def render_prompt(messages, *, enable_thinking=False):
+    def render_prompt(messages, *, enable_thinking=False, tools=None):
+        wire.rendered_tools.append(tools)
         wire.render_modes.append(enable_thinking)
         wire.rendered_messages.append(messages)
         return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
@@ -422,7 +424,7 @@ def test_reject_before_output_models_and_leases_reset(serving):
 def test_auth_header_bounds_and_unsupported_sampling(serving):
     server, _ = serving
     assert request(server, "POST", "/v1/chat/completions", payload(), auth=False)[0] == 401
-    for fields in ({"temperature": .2}, {"top_p": .5}, {"messages": [{"role": "user", "content": [{"type": "image"}]}]}):
+    for fields in ({"temperature": 'bad'}, {"top_p": 'bad'}, {"messages": [{"role": "user", "content": [{"type": "image"}]}]}):
         assert request(server, "POST", "/v1/chat/completions", payload(**fields))[0] == 400
     conn = http.client.HTTPConnection(*server.server_address, timeout=4)
     conn.request("POST", "/v1/chat/completions", "{}", {"Authorization": "Bearer secret", "Content-Length": "9999999"})
@@ -461,10 +463,10 @@ def test_webui_options_num_predict_and_empty_tool_choices(serving):
 
 def test_non_neutral_controls_are_refused_before_generation(serving, capsys):
     server, wire = serving
-    cases = ({'top_p': .5}, {'top_k': 40}, {'min_p': .1}, {'presence_penalty': 1},
-             {'frequency_penalty': 1}, {'repeat_penalty': 1.1}, {'seed': True}, {'n': 2},
-             {'stop': ['END']}, {'reasoning_effort': 'invalid'}, {'tool_choice': ['required']},
-             {'tools': {}}, {'parallel_tool_calls': 'yes'}, {'options': {'top_p': .5}},
+    cases = ({'top_p': 'bad'}, {'top_k': -1}, {'min_p': []}, {'presence_penalty': 'bad'},
+             {'frequency_penalty': True}, {'repeat_penalty': 0}, {'seed': True}, {'n': 2},
+             {'stop': [7]}, {'reasoning_effort': 'invalid'}, {'tool_choice': ['required']},
+             {'tools': {}}, {'parallel_tool_calls': 'yes'}, {'options': {'top_p': 'bad'}},
              {'options': {'num_predict': 1}, 'max_tokens': 1},
              {'stream': True, 'stream_options': {'include_usage': 'yes'}},
              {'stream_options': {'include_usage': True}})
@@ -502,9 +504,13 @@ def test_reasoning_hint_and_nonempty_tools_are_accepted_but_not_parsed(serving, 
     status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
     assert status == 200
     answer = json.loads(raw)['choices'][0]['message']
-    assert answer['content'] == '<think>private thoughts</think>answer'
-    assert 'tool_calls' not in answer and 'reasoning_content' not in answer
-    assert wire.render_modes == [thinking]
+    if thinking:
+        assert answer['content'] == 'answer' and answer['reasoning_content'] == 'private thoughts'
+    else:
+        assert answer['content'] == '<think>private thoughts</think>answer'
+        assert 'reasoning_content' not in answer
+    assert 'tool_calls' not in answer and wire.render_modes == [thinking]
+    assert wire.rendered_tools == [body['tools']]
 
 
 def test_thinking_stream_emits_tags_in_content_without_parsing(serving):
@@ -514,14 +520,93 @@ def test_thinking_stream_emits_tags_in_content_without_parsing(serving):
     assert status == 200 and raw.endswith(b'data: [DONE]\n\n')
     chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
     deltas = [item['choices'][0]['delta'] for item in chunks]
-    assert any(delta.get('content') == '<think>reason</think>answer' for delta in deltas)
-    assert all('reasoning_content' not in delta and 'tool_calls' not in delta for delta in deltas)
+    assert ''.join(delta.get('reasoning_content', '') for delta in deltas) == 'reason'
+    assert ''.join(delta.get('content', '') for delta in deltas) == 'answer'
+    assert all('tool_calls' not in delta for delta in deltas)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('opening', [False, True])
+def test_prefilled_reasoning_split_across_tokens(serving, stream, opening):
+    server, wire = serving
+    wire.tokens = [11, 13, 14, 12]
+    wire.token_data.update({11: (b'<thi' if opening else b'private '),
+                            13: (b'nk>private ' if opening else b'thought</thi'),
+                            14: (b'thought</think>answer' if opening else b'nk>answer')})
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(stream=stream, reasoning_effort='high'))
+    assert status == 200
+    if stream:
+        events = [json.loads(line[6:])['choices'][0]['delta'] for line in raw.splitlines()
+                  if line.startswith(b'data: {')]
+        assert ''.join(e.get('reasoning_content', '') for e in events) == 'private thought'
+        assert ''.join(e.get('content', '') for e in events) == 'answer'
+    else:
+        message = json.loads(raw)['choices'][0]['message']
+        assert message['reasoning_content'] == 'private thought' and message['content'] == 'answer'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_native_tool_call_emission(serving, stream):
+    server, wire = serving
+    wire.tokens = [11, 13, 14, 12]
+    wire.token_data.update({11: b'<tool_ca', 13: b'll>\n<function=weather>\n<parameter=city>\n',
+                            14: b'Paris\n</parameter>\n</function>\n</tool_call>'})
+    tools = [{'type': 'function', 'function': {'name': 'weather', 'parameters': {
+        'type': 'object', 'properties': {'city': {'type': 'string'}}}}}]
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(stream=stream, tools=tools))
+    assert status == 200 and wire.rendered_tools == [tools]
+    if stream:
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+        call = next(e['choices'][0]['delta']['tool_calls'][0] for e in events
+                    if 'tool_calls' in e['choices'][0]['delta'])
+        assert call['index'] == 0 and events[-1]['choices'][0]['finish_reason'] == 'tool_calls'
+    else:
+        choice = json.loads(raw)['choices'][0]
+        assert choice['finish_reason'] == 'tool_calls'
+        call = choice['message']['tool_calls'][0]
+    assert call['id'].startswith('call_') and call['type'] == 'function'
+    assert call['function']['name'] == 'weather' and json.loads(call['function']['arguments']) == {'city': 'Paris'}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_sampling_values_accepted_and_stop_crosses_token_boundary(serving, stream):
+    server, wire = serving
+    wire.tokens = [11, 13, 12]
+    wire.token_data.update({11: b'hello ST', 13: b'OP hidden'})
+    body = payload(stream=stream, top_p=.5, top_k=40, min_p=.1, temperature=.7,
+                   presence_penalty=1, frequency_penalty=-.5, repeat_penalty=1.1,
+                   options={'top_p': .8, 'stop': ['STOP']})
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
+    assert status == 200
+    if stream:
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+        assert ''.join(e['choices'][0]['delta'].get('content', '') for e in events) == 'hello '
+        assert events[-1]['choices'][0]['finish_reason'] == 'stop'
+    else:
+        choice = json.loads(raw)['choices'][0]
+        assert choice['message']['content'] == 'hello ' and choice['finish_reason'] == 'stop'
+
+
+def test_make_renderers_pass_tools_to_real_qwen_template():
+    from serve.frontend import ChatTemplate, literal_tags
+    from server_parts.orin_shared_bootstrap import make_renderers
+    class Tokenizer:
+        def encode(self, text, **kwargs):
+            self.text = text
+            return [1, 2]
+    tokenizer = Tokenizer()
+    template = ChatTemplate(Path(__file__).parent.parent / 'tests/data/qwen4/chat_template.jinja')
+    _, render_prompt = make_renderers(tokenizer, template, literal_tags([]))
+    tools = [{'type': 'function', 'function': {'name': 'weather', 'parameters': {'type': 'object'}}}]
+    assert render_prompt([{'role': 'user', 'content': 'hi'}], tools=tools) == [1, 2]
+    assert '<tools>' in tokenizer.text and 'weather' in tokenizer.text
 
 
 def test_string_tool_choice_and_parallel_false_are_accepted(serving):
     server, _ = serving
     assert request(server, 'POST', '/v1/chat/completions', payload(
-        tools=[{'type': 'function'}], tool_choice='required', parallel_tool_calls=False))[0] == 200
+        tools=[{'type': 'function', 'function': {'name': 'weather'}}], tool_choice='required',
+        parallel_tool_calls=False))[0] == 200
 
 
 def test_reasoning_hint_is_accepted_if_custom_renderer_has_no_switch():

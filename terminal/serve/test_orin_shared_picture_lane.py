@@ -228,8 +228,9 @@ class StubStager:
         self.error, self.seen = error, []
         self.thinking = []
 
-    def __call__(self, messages, *, enable_thinking=False):
+    def __call__(self, messages, *, enable_thinking=False, tools=None):
         self.seen.append(messages)
+        self.tools = tools
         self.thinking.append(enable_thinking)
         if self.error is not None:
             raise self.error
@@ -315,9 +316,10 @@ def test_picture_reasoning_hint_reaches_stager():
     stager = StubStager()
     server, wire, lifecycle, thread = _serve(stager=stager)
     try:
-        status, out = _call(server, _picture_body(reasoning_effort='high', tools=[{'type': 'function'}]))
+        tools = [{'type': 'function', 'function': {'name': 'weather'}}]
+        status, out = _call(server, _picture_body(reasoning_effort='high', tools=tools))
         assert status == 200 and '"choices"' in out
-        assert stager.thinking == [True] and 'attach' in [call[0] for call in wire.calls]
+        assert stager.thinking == [True] and stager.tools == tools and 'attach' in [call[0] for call in wire.calls]
     finally:
         server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
