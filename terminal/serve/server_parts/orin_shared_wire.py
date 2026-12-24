@@ -74,6 +74,55 @@ class Event:
     occupied: int | None = None
 
 
+# Sampling one lease's next run draws with: the same ten numbers, in the same order and with the same ranges, as the
+# sampled-MTP batch clause and the engine's S_CFG parser
+# (engine/include/strata/program/orin_shared_serve.hpp; the ranges match orin_shared_mtp_batch.hpp).  A value this
+# function would accept, the engine accepts too - and one it rejects never reaches the wire.
+SAMPLING_FIELDS = ("seed", "temperature", "top_k", "top_p", "min_p", "min_keep",
+                   "penalty_last_n", "penalty_repeat", "penalty_freq", "penalty_present")
+# What an absent field means on the wire.  Together these are the greedy-neutral shape: temperature 0 is the argmax
+# path (strata/kernels/sampler.hpp), penalty_last_n 0 asks for no penalty window.  The HTTP route decides its own
+# defaults before it gets here; this table only says what a field the caller left out spells on the wire.
+SAMPLING_DEFAULTS = {"seed": 0, "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "min_keep": 1,
+                     "penalty_last_n": 0, "penalty_repeat": 1.0, "penalty_freq": 0.0, "penalty_present": 0.0}
+_SAMPLING_INT = {"seed": (0, 2**64 - 1), "top_k": (0, 64), "min_keep": (1, 64), "penalty_last_n": (0, 4096)}
+_SAMPLING_FLOAT = {"temperature": (0.0, 100.0), "top_p": (0.0, 1.0), "min_p": (0.0, 1.0),
+                   "penalty_repeat": (0.01, 100.0), "penalty_freq": (-100.0, 100.0),
+                   "penalty_present": (-100.0, 100.0)}
+
+
+def sampling_clause(sampling):
+    """The ten sampling numbers in the order the engine's S_CFG parser reads them.
+
+    `sampling` is a mapping; a field it does not name is written with SAMPLING_DEFAULTS.  Integers are written as
+    integers, floats with nine significant digits (the spelling the sampled-MTP lane writes and `parse_float` reads).
+    A wrong type, a bool where a number is expected, a nan or inf, or a value outside the engine's range raises
+    ValueError before any frame is written.
+    """
+    if not isinstance(sampling, dict):
+        raise ValueError("sampling must be a mapping of the S_CFG fields")
+    unknown = sorted(str(k) for k in sampling if k not in SAMPLING_FIELDS)
+    if unknown:
+        raise ValueError("unknown sampling field: " + ", ".join(unknown))
+    parts = []
+    for name in SAMPLING_FIELDS:
+        value = sampling[name] if name in sampling else SAMPLING_DEFAULTS[name]
+        if name in _SAMPLING_INT:
+            low, high = _SAMPLING_INT[name]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"invalid {name}")
+            parts.append(str(value))
+            continue
+        low, high = _SAMPLING_FLOAT[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or isinstance(value, complex):
+            raise ValueError(f"invalid {name}")
+        number = float(value)
+        if not math.isfinite(number) or not low <= number <= high:
+            raise ValueError(f"invalid {name}")
+        parts.append(format(number, ".9g"))
+    return " ".join(parts)
+
+
 class _Lease:
     def __init__(self, owner, slot, generation):
         self._owner, self._slot, self._generation = owner, slot, generation
@@ -251,7 +300,31 @@ class Client:
         finally:
             self._lock.release()
 
-    def run(self, lease, prompt, max_new, timeout):
+    def configure(self, lease, sampling, timeout):
+        """Name the sampling this lease's next run draws with.
+
+        The frame is not sticky: it configures the next run of this lease, and a run that receives no S_CFG draws
+        greedily, exactly as it did before this frame existed.  A lease that is not live is refused as `stale`.
+        """
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._lease(lease)
+            self._send_sampling(lease, sampling, deadline)
+        finally:
+            self._lock.release()
+
+    def _send_sampling(self, lease, sampling, deadline):
+        clause = sampling_clause(sampling)
+        suffix = f"{lease._slot} {lease._generation}"
+        self._write(f"S_CFG {suffix} {clause}", deadline)
+        reply = self._read(deadline)
+        if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+            raise Refused(reply[6:])
+        if reply != f"S_CFG {suffix}":
+            self._fail("invalid sampling frame")
+
+    def run(self, lease, prompt, max_new, timeout, sampling=None):
         deadline = self._enter(timeout)
         try:
             self._expect_idle()
@@ -264,6 +337,10 @@ class Client:
                 raise Refused("capacity")
             if any(type(t) is not int or not 0 <= t < self._vocab_size for t in prompt):
                 raise ValueError("invalid prompt token")
+            if sampling is not None:
+                # S_CFG first, then S_RUN: the frame names the lease's next run, and the run's own frames are
+                # untouched.  No sampling argument writes no frame at all.
+                self._send_sampling(lease, sampling, deadline)
             suffix = f"{lease._slot} {lease._generation}"
             self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
             reply = self._read(deadline)

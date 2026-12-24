@@ -189,6 +189,99 @@ void picture_frame_on_a_text_only_backend_is_a_named_refusal() {
     check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ERR invalid_request\nS_BYE\n");
     check(fake.prefilled == 0 && fake.decoded == 0);
 }
+
+// S_CFG is the sampling clause of the sampled-MTP batch lane, in the same order and with the same ranges (minus
+// max_new, which S_RUN carries).  A value either lane would refuse is refused before any backend sees it.
+void sampling_frame_parses_the_clause_and_refuses_what_is_out_of_range() {
+    Request request;
+    check(parse_request("S_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3", request) &&
+          request.kind == Request::Kind::sampling && request.sampling.seed == 7 &&
+          request.sampling.temperature == 0.7f && request.sampling.top_k == 40 &&
+          request.sampling.top_p == 0.9f && request.sampling.min_p == 0.05f && request.sampling.min_keep == 2 &&
+          request.sampling.penalty_last_n == 64 && request.sampling.penalty_repeat == 1.1f &&
+          request.sampling.penalty_freq == -0.2f && request.sampling.penalty_present == 0.3f &&
+          !request.sampling.greedy && request.sampling.logit_bias == nullptr);
+    // The shape a greedy request would carry: temperature 0 says the pick is the argmax.
+    check(parse_request("S_CFG 3 9 0 0 0 1 0 1 0 1 0 0", request) && request.kind == Request::Kind::sampling &&
+          request.sampling.greedy && request.sampling.temperature == 0.0f && request.generation == 9);
+    // Exponent spelling is the same number (the batch clause reads it the same way); nan and inf are not numbers here.
+    check(parse_request("S_CFG 0 1 0 7e-1 0 1 0 1 0 1 0 0", request) && request.sampling.temperature == 0.7f);
+    check(!parse_request("S_CFG 0 1 0 nan 0 1 0 1 0 1 0 0", request));
+    check(!parse_request("S_CFG 0 1 0 inf 0 1 0 1 0 1 0 0", request));
+    check(!parse_request("S_CFG 0 1 0 0x1p-1 0 1 0 1 0 1 0 0", request));
+    check(!parse_request("S_CFG 0 1 0 0.7x 0 1 0 1 0 1 0 0", request));
+    check(!parse_request("S_CFG 0 1 0 0.7 65 1 0 1 0 1 0 0", request));        // top_k past 64
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 0 0 1 0 0", request));         // min_keep zero
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 4097 1 0 0", request));      // penalty window past 4096
+    check(!parse_request("S_CFG 0 1 0 -0.5 0 1 0 1 0 1 0 0", request));        // temperature below zero
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1.1 0 1 0 1 0 0", request));       // top_p past one
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 0 0.009 0 0", request));     // penalty_repeat below its floor
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 0 1 101 0", request));       // penalty_freq past its bound
+    check(!parse_request("S_CFG 0 1 -1 0.7 0 1 0 1 0 1 0 0", request));        // a seed is not negative
+    check(!parse_request("S_CFG 4 1 0 0 0 1 0 1 0 1 0 0", request));           // a slot the lane does not have
+    check(!parse_request("S_CFG 0 0 0 0 0 1 0 1 0 1 0 0", request));           // generation zero is no lease
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 0 1 0", request));           // a field missing
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 0 1 0 0 0", request));       // a field too many
+    check(!parse_request("S_CFG 0 1 0 0.7 0 1 0 1 0 1 0 0 ", request));        // a trailing space
+    check(!parse_request("S_CFG 0 1  0 0.7 0 1 0 1 0 1 0 0", request));        // a double space
+    check(!parse_request("S_CFG 0 1", request));
+    check(!parse_request("S_CFGX 0 1 0 0 0 1 0 1 0 1 0 0", request));
+    check(!parse_request("S_CFG 0 1 0 0 0 1 0 1 0 1 0 0 extra", request));
+}
+
+// A backend built without a sampling path refuses the frame by name; the greedy protocol it does answer is intact.
+void sampling_frame_on_a_backend_without_sampling_is_a_named_refusal() {
+    Fake fake;
+    std::istringstream input("S_NEW 0\nS_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3\nS_RUN 0 1 1 10\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+    check(output.str() ==
+          "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
+          "S_DONE 0 1 1 0 1 2\nS_BYE\n");
+    check(fake.prefilled == 1 && fake.decoded == 1);   // the refusal did not disturb the greedy run that followed
+}
+
+// A backend that has apply_sampling is called with the parameters exactly as the parser read them, and its reply
+// names the lease that was configured.
+struct FakeSampling : Fake {
+    std::vector<strata::kernels::SamplerParams> seen;
+    bool apply_sampling(uint32_t slot, uint64_t generation, const strata::kernels::SamplerParams& params,
+                        Error& error, std::string& reply) {
+        if (current[slot] != generation) { error = Error::stale; return false; }
+        seen.push_back(params);
+        events.push_back("sampling:" + std::to_string(slot));
+        reply = "S_CFG " + std::to_string(slot) + " " + std::to_string(generation);
+        return true;
+    }
+};
+
+void sampling_frame_reaches_a_backend_that_has_it() {
+    FakeSampling fake;
+    std::istringstream input("S_NEW 0\nS_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3\nS_RUN 0 1 1 10\n"
+                             "S_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\nS_CFG 0 1 0 0 0 1 0 1 0 1 0 0\n"
+                             "S_CFG 0 9 0 0 0 1 0 1 0 1 0 0\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+    check(output.str() ==
+          "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_CFG 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
+          "S_DONE 0 1 1 0 1 2\nS_CFG 0 1\nS_ERR stale\nS_BYE\n");
+    check(fake.seen.size() == 2);
+    check(fake.seen[0].seed == 7 && fake.seen[0].temperature == 0.7f && fake.seen[0].top_k == 40 &&
+          fake.seen[0].top_p == 0.9f && fake.seen[0].min_p == 0.05f && fake.seen[0].min_keep == 2 &&
+          fake.seen[0].penalty_last_n == 64 && fake.seen[0].penalty_repeat == 1.1f &&
+          fake.seen[0].penalty_freq == -0.2f && fake.seen[0].penalty_present == 0.3f && !fake.seen[0].greedy);
+    check(fake.seen[1].greedy);   // the second frame carries temperature 0
+    check(fake.events == std::vector<std::string>({"create:0", "sampling:0", "preflight:0", "prefill:0", "decode:0", "sampling:0"}));
+}
+
+void sampling_frame_before_a_live_lease_is_refused_as_stale() {
+    FakeSampling fake;
+    std::istringstream input("S_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3\nS_QUIT\n");
+    std::ostringstream output;
+    check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+    check(output.str() == "S_READY 1 4 524288 262144\nS_ERR stale\nS_BYE\n");
+    check(fake.seen.empty() && fake.prefilled == 0 && fake.decoded == 0);
+}
 }
 
 int main() {
@@ -203,4 +296,8 @@ int main() {
     initial_decode_cancel_and_reused_bounds();
     parser_is_strict_and_counts_prompt();
     picture_frame_on_a_text_only_backend_is_a_named_refusal();
+    sampling_frame_parses_the_clause_and_refuses_what_is_out_of_range();
+    sampling_frame_on_a_backend_without_sampling_is_a_named_refusal();
+    sampling_frame_reaches_a_backend_that_has_it();
+    sampling_frame_before_a_live_lease_is_refused_as_stale();
 }

@@ -3,7 +3,10 @@
 
 #include "strata/program/orin_four_slot_probe.hpp"
 #include "strata/program/orin_shared_vision.hpp"
+#include "strata/kernels/sampler.hpp"
 
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <istream>
 #include <ostream>
@@ -17,7 +20,7 @@ namespace vision = strata::program::orin_shared_vision;
 enum class Status { quit, idle_eof, fatal };
 enum class Error { stale, prefix, capacity, invalid_request };
 struct Request {
-    enum class Kind { invalid, quit, create, drop, images, run } kind = Kind::invalid;
+    enum class Kind { invalid, quit, create, drop, images, sampling, run } kind = Kind::invalid;
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t max_new = 0;
@@ -28,7 +31,20 @@ struct Request {
     // sees it, so an adapter never has to trust a grid or an id that the protocol already refuses.
     uint32_t image_count = 0;
     std::string_view image_clause;
+    // S_CFG: the sampling this lease's next run draws with, in the sampled-MTP clause's field order (minus max_new,
+    // see orin_shared_mtp_batch.hpp) so one set of ranges covers both lanes.  A run that receives no S_CFG is
+    // configured exactly as it was before this frame existed: greedy, the launch profile's --temperature 0.
+    strata::kernels::SamplerParams sampling;
 };
+
+// A number on this protocol that is not an integer: fully consumed, no trailing text, and finite - nan and inf are
+// refused rather than reaching a sampler.  Shared with the sampled-MTP clause, which had this rule locally.
+inline bool parse_float(std::string_view text, float& value) {
+    if (text.empty()) return false;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value,
+                                        std::chars_format::general);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && std::isfinite(value);
+}
 
 inline bool parse_request(std::string_view line, Request& out) {
     out = {};
@@ -74,6 +90,39 @@ inline bool parse_request(std::string_view line, Request& out) {
         out.kind = Request::Kind::images;
         return true;
     }
+    // S_CFG: the sampling of this lease's next run.  Ten numbers, the sampled-MTP clause's order and ranges
+    // (orin_shared_mtp_batch.hpp), checked here so no adapter has to trust a temperature or a penalty window that
+    // the protocol already refuses.
+    if (op == "S_CFG") {
+        std::string_view seed, temperature, top_k, top_p, min_p, min_keep, last_n, repeat, freq, present;
+        float t = 0.0f, tp = 0.0f, mp = 0.0f, pr = 0.0f, pf = 0.0f, pp = 0.0f;
+        uint32_t uk = 0, mk = 0, pn = 0;
+        if (!field(seed) || !field(temperature) || !field(top_k) || !field(top_p) || !field(min_p) ||
+            !field(min_keep) || !field(last_n) || !field(repeat) || !field(freq) || !field(present) ||
+            !line.empty() ||
+            !orin_four_slot::number(seed, out.sampling.seed) ||
+            !parse_float(temperature, t) || t < 0.0f || t > 100.0f ||
+            !orin_four_slot::number(top_k, uk) || uk > 64 ||
+            !parse_float(top_p, tp) || tp < 0.0f || tp > 1.0f ||
+            !parse_float(min_p, mp) || mp < 0.0f || mp > 1.0f ||
+            !orin_four_slot::number(min_keep, mk) || mk == 0 || mk > 64 ||
+            !orin_four_slot::number(last_n, pn) || pn > 4096 ||
+            !parse_float(repeat, pr) || pr < 0.01f || pr > 100.0f ||
+            !parse_float(freq, pf) || pf < -100.0f || pf > 100.0f ||
+            !parse_float(present, pp) || pp < -100.0f || pp > 100.0f) return false;
+        out.sampling.temperature = t;
+        out.sampling.top_k = (int) uk;
+        out.sampling.top_p = tp;
+        out.sampling.min_p = mp;
+        out.sampling.min_keep = (int) mk;
+        out.sampling.penalty_last_n = (int) pn;
+        out.sampling.penalty_repeat = pr;
+        out.sampling.penalty_freq = pf;
+        out.sampling.penalty_present = pp;
+        out.sampling.greedy = t == 0.0f;   // temperature <= 0 is the argmax path (strata/kernels/sampler.hpp)
+        out.kind = Request::Kind::sampling;
+        return true;
+    }
     if (op != "S_RUN" || !field(count) || !orin_four_slot::number(count, out.max_new) || !out.max_new || line.empty()) return false;
     out.prompt_csv = line;
     for (std::string_view token = line;;) {
@@ -99,6 +148,17 @@ struct takes_pictures<Backend, std::void_t<decltype(std::declval<Backend&>().att
 
 template<class Backend>
 inline constexpr bool takes_pictures_v = takes_pictures<Backend>::value;
+
+// The same rule for sampling: a backend built before this frame existed refuses it (S_ERR invalid_request) instead
+// of failing to compile; one that has apply_sampling is called with the parameters exactly as they were parsed.
+template<class Backend, class = void> struct takes_sampling : std::false_type {};
+template<class Backend>
+struct takes_sampling<Backend, std::void_t<decltype(std::declval<Backend&>().apply_sampling(
+    std::declval<uint32_t&>(), std::declval<uint64_t&>(), std::declval<const strata::kernels::SamplerParams&>(),
+    std::declval<Error&>(), std::declval<std::string&>()))>> : std::true_type {};
+
+template<class Backend>
+inline constexpr bool takes_sampling_v = takes_sampling<Backend>::value;
 
 inline bool valid_error(Error error) {
     return error == Error::stale || error == Error::prefix || error == Error::capacity || error == Error::invalid_request;
@@ -143,6 +203,9 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 // records the pictures this lease names, with the clause already checked by the parser.  The run's preflight is
 // what matches them against the prompt's <|image_pad|> cells.  A lease with no attached picture has no plan, and
 // every frame of such a run stays in the text-only lane.
+// Sampling arrives the same way: apply_sampling(slot, gen, params, error_out, reply_out) names the parameters this
+// lease's next run draws with, and the reply names the lease it configured (S_CFG <slot> <generation>).  A lease
+// that never received one runs greedy.
 template<class Backend>
 Status pump(std::istream& input, std::ostream& output, Backend& backend,
            uint32_t capacity, int64_t vocab, size_t line_limit) {
@@ -186,6 +249,24 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
                 Error error = Error::invalid_request;
                 if (!backend.attach_images(request.slot, request.generation, request.image_count, request.image_clause,
                                            error, reply)) {
+                    if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
+                    continue;
+                }
+                if (!write_line(output, reply)) return Status::fatal;
+                continue;
+            }
+        }
+
+        if (request.kind == Request::Kind::sampling) {
+            if constexpr (!takes_sampling_v<Backend>) {
+                // This backend has no sampling path: the frame is refused by name, and the greedy protocol it does
+                // answer is untouched.
+                if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+                continue;
+            } else {
+                std::string reply;
+                Error error = Error::invalid_request;
+                if (!backend.apply_sampling(request.slot, request.generation, request.sampling, error, reply)) {
                     if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
                     continue;
                 }

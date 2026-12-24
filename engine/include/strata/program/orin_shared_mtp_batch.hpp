@@ -71,12 +71,9 @@ inline bool to_wave_output(const strata::core::sampled_mtp::Result& result, uint
     return true;
 }
 
-inline bool parse_float(std::string_view text, float& value) {
-    if (text.empty()) return false;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value,
-                                         std::chars_format::general);
-    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && std::isfinite(value);
-}
+// One float rule for both lanes: the serial S_CFG frame and this clause read the same numbers the same way
+// (orin_shared_serve.hpp; it was this file's local helper until the serial lane needed it too).
+using strata::program::orin_shared_serve::parse_float;
 
 inline bool take_word(std::string_view& rest, std::string_view& word) {
     if (rest.empty() || rest.front() == ' ') return false;
