@@ -30,7 +30,21 @@ _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
                        'frequency_penalty', 'presence_penalty'}
-_MAX_OUTPUT = MAX_OUTPUT_TOKENS
+_MAX_OUTPUT = MAX_OUTPUT_TOKENS        # the owner's whole capacity; the prompt's cells come off per request below
+
+
+def _fit_output(prompt_tokens, max_new):
+    """Upstream's `fit_max_tokens` rule on this lane's exact invariant (serve.server.py:6195-6205, on by default;
+    `--no-fit-max-tokens` is what brings back the strict refusal): a prompt that fits is not refused because the
+    client asked for more output than the owner has left - the ask is shortened to the room (`elif max_new > room`,
+    server.py:6205).  A prompt that leaves no room for even one token is refused, never truncated, which is the rule
+    upstream applies at `room < 1` (server.py:6196-6204).  Upstream subtracts CTX_SLACK first because its engine
+    rejects prompt + max_new + 8 > context (server_parts/base.py:221); this engine checks prompt + max_new <= capacity
+    exactly (program/orin_shared_serve.hpp:308), so nothing is taken off the room here and a prompt of
+    OWNER_CELLS - 1 keeps the one token it is owed.  Returns the max_new to send, or None when the request is refused.
+    """
+    room = OWNER_CELLS - prompt_tokens
+    return min(max_new, room) if room >= 1 else None
 
 
 # The content parts that carry a picture, in the three request shapes this server reads (OpenAI chat,
@@ -613,8 +627,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         raise ValueError
                 except (ValueError, RecursionError):
                     return self._error(400, 'Could not render prompt')
-                if len(prompt) + maximum > OWNER_CELLS:
+                fitted = _fit_output(len(prompt), maximum)
+                if fitted is None:
+                    # The prompt alone fills the owner: refused, never truncated.
                     return self._error(413, 'Request exceeds available context capacity')
+                maximum = fitted      # the batch lane shortens a cap the same way the serial route does
                 temperature = item.get('temperature', 0.0)
                 top_k = item.get('top_k', 0)
                 min_keep = item.get('min_keep', 1)
@@ -767,6 +784,14 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             except (ValueError, RecursionError):
                 return self._error(400, 'Could not render prompt' if not pictures else
                                    'Could not read this request\'s prompt or its image')
+            # The room is what this render left, in the owner's cells: text and picture prompts are both counted here
+            # because the picture tokens are cells too.  A lease's continuation can compose a longer prompt on the
+            # worker (below), and the wire's own `prompt + max_new <= OWNER_CELLS` check with it stays the last word -
+            # a composed prompt that no longer fits is still the 413 it has always been.
+            fitted = _fit_output(len(prompt), max_new)
+            if fitted is None:
+                return self._error(413, 'Request exceeds available context capacity')
+            max_new = fitted
             submitted = prompt
             prepare = None
             if lease is not None and continuation is not None and not pictures and not thinking and not tools and not stops:

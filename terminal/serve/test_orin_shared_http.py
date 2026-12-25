@@ -30,6 +30,7 @@ class FakeWire:
         self.rendered_tools = []
         self.rendered_messages = []
         self.history = {}
+        self.max_new_asked = []      # what each run was actually given, after the route's fit
         self.capacity_refusal = False
         self.next_gate = None
         self.entered = threading.Event()
@@ -60,6 +61,7 @@ class FakeWire:
             self.max_active = max(self.max_active, self.active)
             self.overlap |= self.active > 1
         self.seen.append(tuple(prompt))
+        self.max_new_asked.append(max_new)
         # `len(old)` is what S_DONE's reused field means on the board: the cells this owner had already committed.
         return FakeRun(self, lease, prompt, min(max_new, len(self.tokens)), reused=len(old))
 
@@ -104,13 +106,15 @@ class FakeRun:
         return Event("token", token=token)
 
 
-def _serve(sampling_lane):
+def _serve(sampling_lane, prompt_of=None):
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5)
     def render_prompt(messages, *, enable_thinking=False, tools=None):
         wire.rendered_tools.append(tools)
         wire.render_modes.append(enable_thinking)
         wire.rendered_messages.append(messages)
+        if prompt_of is not None:
+            return prompt_of(messages)
         return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
     handler = create_handler(lifecycle, model="test-model", render_prompt=render_prompt,
                              token_bytes=lambda t: wire.token_data[t], eos_ids={12},
@@ -1259,19 +1263,67 @@ def test_tool_definitions_carry_strict_to_the_template_unchanged(serving):
     assert wire.rendered_tools[0][1]['function']['strict'] is False
 
 
-def test_the_output_ceiling_is_64k_tokens_of_the_owner_cells(serving):
-    server, _ = serving
-    # The wire bounds a run by the owner's cells (Client.run refuses prompt + max_new > OWNER_CELLS, and the engine
-    # checks the same rule); MAX_OUTPUT_TOKENS is this serving stack's own stop, a quarter of one owner's capacity.
-    assert MAX_OUTPUT_TOKENS == 65536 and MAX_OUTPUT_TOKENS * 4 == OWNER_CELLS and _MAX_OUTPUT == MAX_OUTPUT_TOKENS
-    assert request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=MAX_OUTPUT_TOKENS))[0] == 200
-    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=MAX_OUTPUT_TOKENS))[0] == 200
-    assert request(server, 'POST', '/v1/chat/completions', payload(options={'num_predict': MAX_OUTPUT_TOKENS}))[0] == 200
+def test_the_output_ceiling_is_the_whole_owner_capacity(serving):
+    server, wire = serving
+    # MAX_OUTPUT_TOKENS is the owner's whole capacity, which is what upstream advertises for a context-bounded route
+    # (Service.output_cap, server.py:5057-5066: "the room the context itself leaves").  The prompt's own cells come
+    # off per request instead, by _fit_output below, so the advertised number needs no discount for a short prompt.
+    assert MAX_OUTPUT_TOKENS == OWNER_CELLS == 262144 and _MAX_OUTPUT == MAX_OUTPUT_TOKENS
+    for body in (payload(max_completion_tokens=MAX_OUTPUT_TOKENS), payload(max_tokens=MAX_OUTPUT_TOKENS),
+                 payload(max_completion_tokens=200000), payload(options={'num_predict': MAX_OUTPUT_TOKENS})):
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 200, body
+    # What the run was actually asked for: the two-cell prompt of this fixture leaves 262,142, and a cap that fits
+    # (200,000) is sent exactly as the client wrote it.
+    assert wire.max_new_asked == [OWNER_CELLS - 2, OWNER_CELLS - 2, 200000, OWNER_CELLS - 2]
     for body in (payload(max_completion_tokens=MAX_OUTPUT_TOKENS + 1), payload(max_tokens=MAX_OUTPUT_TOKENS + 1),
                  payload(options={'num_predict': MAX_OUTPUT_TOKENS + 1})):
         assert request(server, 'POST', '/v1/chat/completions', body)[0] == 400, body
     # The advertised limit says the same number the route enforces.
     assert json.loads(request(server, 'GET', '/v1/models')[2])['data'][0]['limit']['output'] == MAX_OUTPUT_TOKENS
+
+
+# Upstream's fit_max_tokens rule (server.py:6195-6214, on unless --no-fit-max-tokens): a request whose prompt fits is
+# answered with the ask shortened to the room left, and only a prompt that leaves no room at all is refused.  The
+# wire's hard invariant is untouched - Client.run (orin_shared_wire.py:349) and the batch lane's own check
+# (orin_shared_mtp_wire.py:310) still refuse prompt + max_new > OWNER_CELLS - this only stops the route from sending
+# a run the wire would throw away.
+def test_a_cap_bigger_than_the_room_is_shortened_not_refused():
+    prompt = list(range(70000))          # built once: this is a 70,000-cell prompt, not a small one
+    server, wire, lifecycle, thread = _serve(False, prompt_of=lambda messages: prompt)
+    try:
+        status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=200000))
+        assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'hello'
+        # 70,000 prompt cells in a 262,144-cell owner leave 192,144: that is what the run was asked for.
+        assert wire.max_new_asked == [192144] == [OWNER_CELLS - 70000]
+        # A cap that already fits is sent as written: shortening only happens when it has to.
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=1000))[0] == 200
+        assert wire.max_new_asked == [192144, 1000]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_the_last_token_of_an_owner_is_still_its_room():
+    """No CTX_SLACK here.  Upstream keeps 8 because `strata --serve` rejects prompt + max_new + 8 > context
+    (server_parts/base.py:221); this engine checks prompt + max_new <= capacity exactly
+    (program/orin_shared_serve.hpp:308), so a slack would only take back a token the owner has."""
+    prompt = list(range(OWNER_CELLS - 1))
+    server, wire, lifecycle, thread = _serve(False, prompt_of=lambda messages: prompt)
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=200000))[0] == 200
+        assert wire.max_new_asked == [1]
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
+
+
+def test_a_prompt_that_fills_the_owner_is_refused_not_truncated():
+    prompt = list(range(OWNER_CELLS))
+    server, wire, lifecycle, thread = _serve(False, prompt_of=lambda messages: prompt)
+    try:
+        for cap in (1, 256, 200000, MAX_OUTPUT_TOKENS):
+            assert request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=cap))[0] == 413, cap
+        assert wire.seen == [] and wire.max_new_asked == []      # no run was made: there is nothing to answer with
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
 
 def test_the_batch_route_stops_at_the_same_output_ceiling():
@@ -1299,3 +1351,48 @@ def test_the_batch_route_stops_at_the_same_output_ceiling():
                        batch(max_tokens=8, max_completion_tokens=8))[0] == 400
     finally:
         server.shutdown(); server.server_close(); thread.join()
+
+
+def test_the_batch_route_shortens_a_cap_the_owner_cannot_hold():
+    """The same fit as the serial route, decided per item: a batch request is shortened to its own room, and only a
+    prompt that leaves no room at all is refused."""
+    class BatchLifecycle:
+        def __init__(self):
+            self.asked = []
+
+        def run_batch(self, requests, *, timeout, cancel):
+            self.asked.append([item['max_new'] for item in requests])
+            return [{'lease': None, 'epoch': None, 'prompt': len(item['prompt']), 'reused': 0, 'generated': 1,
+                     'occupied': len(item['prompt']) + 1, 'tokens': [11], 'submitted_prompt': item['prompt']}
+                    for item in requests]
+
+    def serve_with(prompt):
+        life = BatchLifecycle()
+        handler = create_handler(life, model='test-model', render_prompt=lambda messages: list(prompt),
+                                 token_bytes=lambda token: b'hello', api_key='secret')
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, life, thread
+
+    long_prompt = list(range(120000))      # built once: 120,000 cells per prompt, and two requests
+    server, life, thread = serve_with(long_prompt)
+    try:
+        status, _, raw = request(server, 'POST', '/v1/orin/batch',
+                                 {'requests': [{'messages': [{'role': 'user', 'content': 'hi'}],
+                                                'max_completion_tokens': 200000}]})
+        assert status == 200 and json.loads(raw)['usage']['completion_tokens'] == 1
+        assert life.asked == [[OWNER_CELLS - 120000]]         # shortened to the 142,144 cells its prompt left
+        assert request(server, 'POST', '/v1/orin/batch',
+                       {'requests': [{'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 4096}]})[0] == 200
+        assert life.asked[-1] == [4096]                       # a cap that fits is sent as written
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+
+    full, full_life, full_thread = serve_with(list(range(OWNER_CELLS)))
+    try:
+        assert request(full, 'POST', '/v1/orin/batch',
+                       {'requests': [{'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1}]})[0] == 413
+        assert full_life.asked == []                          # no batch was made: the prompt fills its owner
+    finally:
+        full.shutdown(); full.server_close(); full_thread.join()

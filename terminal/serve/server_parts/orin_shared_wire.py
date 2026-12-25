@@ -21,13 +21,17 @@ from dataclasses import dataclass
 # 262,144 cells each over a pool of 1,048,576 physical cells, nothing shared between the owners.
 PHYSICAL_CELLS = 1048576
 OWNER_CELLS = 262144
-# The longest reply this serving stack asks one owner to write.  The wire itself bounds a run by the owner's
-# capacity, not by this number - Client.run below refuses prompt + max_new > OWNER_CELLS, and the engine checks the
-# same rule (program/orin_shared_serve.hpp:308 and program/orin_shared_mtp_batch.hpp:248, whose handshake refuses a
-# capacity above 262144) - so any max_new up to the owner's capacity would travel.  This is the serving stack's own
-# ceiling: 64 Ki tokens is a quarter of one owner's cells, so one request cannot fill a whole lease, and it is the
-# length each owner's event queue is sized for on the sampled-MTP batch lane (orin_shared_mtp_wire._Cursor).
-MAX_OUTPUT_TOKENS = 65536
+# The longest reply this serving stack asks one owner to write: the whole capacity of one owner, which is what
+# upstream advertises for a context-bounded route (Service.output_cap, server.py:5057-5066 - "the room the context
+# itself leaves"), because the prompt's own cells are taken off per request by the route's clamp
+# (orin_shared_http._fit_output) rather than by advertising a smaller cap.  The hard invariant stays the wire's own:
+# Client.run below refuses prompt + max_new > OWNER_CELLS, and the engine checks the same rule
+# (program/orin_shared_serve.hpp:308; program/orin_shared_mtp_batch.hpp:248, whose handshake refuses a capacity
+# above 262144), so no max_new here can ever ask an owner for more cells than it has.  Upstream also keeps
+# CTX_SLACK = 8 on its engine's context (server_parts/base.py:221: `strata --serve` rejects prompt + max_new + 8 >
+# context); this lane's engine has no such margin - it checks prompt + max_new <= capacity exactly - so no slack is
+# taken here, and a prompt of OWNER_CELLS - 1 keeps the one token of room it is owed.
+MAX_OUTPUT_TOKENS = OWNER_CELLS
 _MAX_FRAME = 128
 _ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))
 

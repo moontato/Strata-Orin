@@ -423,12 +423,15 @@ def test_the_batch_output_limit_is_the_shared_ceiling_and_refuses_before_the_wir
             self.asked += 1
             return {request['lease']: Cursor(request['prompt']) for request in requests}
 
-    assert MAX_OUTPUT_TOKENS == 65536 and MAX_OUTPUT_TOKENS * 4 == OWNER_CELLS
+    # The ceiling is the owner's whole capacity (MAX_OUTPUT_TOKENS == OWNER_CELLS), and this guard is a bound, not
+    # the fit: the HTTP route shortens a cap to the room its prompt leaves (_fit_output) before a run reaches here,
+    # so the largest max_new that arrives with a one-token prompt is the capacity minus that token.
+    assert MAX_OUTPUT_TOKENS == OWNER_CELLS == 262144
     f = Batch()
     with Lifecycle(f, io_timeout=.5) as lifecycle:
-        for maximum in (MAX_OUTPUT_TOKENS + 1, 0, -1, '65536', None):
+        for maximum in (MAX_OUTPUT_TOKENS + 1, 0, -1, '262144', None):
             with pytest.raises(ValueError):
-                lifecycle.run_batch([{'prompt': [1, 2], 'max_new': maximum}], timeout=.5)
+                lifecycle.run_batch([{'prompt': [1], 'max_new': maximum}], timeout=.5)
         assert f.asked == 0                      # every one of them was refused before the wire was asked
-        results = lifecycle.run_batch([{'prompt': [1, 2], 'max_new': MAX_OUTPUT_TOKENS}], timeout=.5)
-        assert f.asked == 1 and results[0]['prompt'] == 2 and results[0]['generated'] == 0
+        results = lifecycle.run_batch([{'prompt': [1], 'max_new': MAX_OUTPUT_TOKENS - 1}], timeout=.5)
+        assert f.asked == 1 and results[0]['prompt'] == 1 and results[0]['generated'] == 0

@@ -35,7 +35,9 @@ class _Cursor:
     def __init__(self, run, slot, generation):
         self._run, self._slot, self._generation = run, slot, generation
         # One slot for every token this run may write, plus two: a full reply from one owner cannot block another
-        # owner's event stream (the ceiling is MAX_OUTPUT_TOKENS, orin_shared_wire).
+        # owner's event stream.  The ceiling is MAX_OUTPUT_TOKENS (orin_shared_wire), now the owner's whole capacity,
+        # so the bound is the owner's whole capacity in entries - a bound, not an allocation: the queue holds what a
+        # run actually writes.
         self._events = queue.Queue(maxsize=MAX_OUTPUT_TOKENS + 2)
         self._cancel = threading.Event()
         self._terminal = False
