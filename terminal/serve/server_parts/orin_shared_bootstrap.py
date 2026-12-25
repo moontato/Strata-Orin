@@ -119,6 +119,42 @@ def engine_environment(home: Path, library_dirs=()):
     return env
 
 
+_ENGINE_COMMIT_LINE = 'strata: Orin serving commit '   # the C++ serving loop's own line for every committed block
+
+
+def engine_log_commits(env=None):
+    """STRATA_ORIN_LOG_COMMITS=1 (or true/yes/on) keeps the engine's per-commit lines in the service log; unset or any
+    other value keeps them out.  It is read here, from the server's own environment: the engine's environment stays
+    the closed one engine_environment builds, with no implicit STRATA_* passed through."""
+    raw = os.environ if env is None else env
+    return str(raw.get('STRATA_ORIN_LOG_COMMITS', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def forward_engine_stderr(process, *, log_commits=False, sink=None):
+    """Move the engine's stderr to this process's own output line by line, unchanged - except for one class of line:
+    the per-commit line the C++ serving loop writes for every block it commits (`strata: Orin serving commit 128
+tokens` and its siblings), which buries everything else in a service log and is kept only on the opt-in above.
+
+    The pipe is read to its end and never left unread: an engine that cannot write its stderr stops generating.  The
+    drain ends by itself when the engine closes the pipe, and it is a daemon thread, so a hung engine cannot keep
+    this process alive behind it."""
+    out = sys.stderr if sink is None else sink
+
+    def drain():
+        try:
+            for raw in process.stderr or ():
+                line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                if not log_commits and line.startswith(_ENGINE_COMMIT_LINE):
+                    continue
+                print(line, file=out, flush=True)
+        except (OSError, ValueError):
+            pass                      # the pipe closed mid-read; there is nothing left to forward
+
+    thread = threading.Thread(target=drain, daemon=True, name='orin-shared-engine-stderr')
+    thread.start()
+    return thread
+
+
 def make_renderers(tokenizer, template, tags):
     """The one text view of a conversation this server uses, for prompts and for matching."""
     from serve.frontend import mark_think_literals, unmark_think_literals
@@ -446,7 +482,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                     args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling)
     stop = threading.Event()
     previous = {}
-    process = client = lifecycle = vision = None
+    process = client = lifecycle = vision = stderr_drain = None
     picture_root = assets.picture_dir
     result = 1
 
@@ -472,7 +508,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         command = assets.command(end_ids)
         if stop.is_set():
             raise InterruptedError
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=args.home)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=env, cwd=args.home)
+        # The engine's stderr moves through this process so the one line the serving loop repeats per commit can be
+        # kept out of the service log (engine_log_commits); everything else is written out unchanged.  The pipe is
+        # drained from the start, including through the load, so the engine is never blocked by it.
+        stderr_drain = forward_engine_stderr(process, log_commits=engine_log_commits(os.environ))
         client = (MtpBatchClient(process, vocab_size=vocab) if args.orin_shared_mtp_batch
                   else Client(process, vocab_size=vocab))
         if stop.is_set():
@@ -526,6 +567,11 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             result = 1
             print('[strata] Orin shared client cleanup was not confirmed', file=sys.stderr, flush=True)
         finally:
+            if stderr_drain is not None:
+                # The drain ends when the engine's stderr reaches EOF, which the close above causes.  Waiting a moment
+                # lets the last lines out through this process; a drain still running after that is a daemon thread
+                # and is not left holding the exit.
+                stderr_drain.join(timeout=2.)
             for sig, old in previous.items():
                 signal.signal(sig, old)
     return result

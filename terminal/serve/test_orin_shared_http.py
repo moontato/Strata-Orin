@@ -1396,3 +1396,176 @@ def test_the_batch_route_shortens_a_cap_the_owner_cannot_hold():
         assert full_life.asked == []                          # no batch was made: the prompt fills its owner
     finally:
         full.shutdown(); full.server_close(); full_thread.join()
+
+
+# The [strata] progress and completion lines this route writes, in serve's wording (server.py:6407-6425, 7136-7138).
+# The stand-in wire answers in microseconds, so the rate lines are the ones the RATE_MIN_SPAN_S floor produces and
+# the done line says "no speed": a clock younger than the floor says nothing, and this lane's engine reports no
+# decode milliseconds on the wire.
+
+def _logged_serving():
+    """A route whose progress lines land in a list, stepped at every event instead of once a second."""
+    lines = []
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model="test-model",
+                             render_prompt=lambda messages, **kw: [1, 2],
+                             token_bytes=lambda t: wire.token_data[t], eos_ids={12},
+                             api_key="secret", request_timeout=2, body_limit=2048, sampling=False,
+                             progress_out=lines.append, progress_every_s=0.0)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, wire, lifecycle, lines, thread
+
+
+@pytest.fixture
+def serving_logged():
+    server, wire, lifecycle, lines, thread = _logged_serving()
+    yield server, wire, lines
+    server.shutdown()
+    server.server_close()
+    lifecycle.close()
+    thread.join()
+
+
+def test_progress_and_done_lines_are_serve_wording(serving_logged):
+    server, wire, lines = serving_logged
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=256))[0] == 200
+    assert lines == ['[strata] reading the prompt: 2 tokens, 0 s so far',
+                     '[strata] answering: 1 of max 256 tokens, 4.0 tok/s, 0 s',
+                     '[strata] answering: 2 of max 256 tokens, 8.0 tok/s, 0 s',
+                     '[strata] done: 2 tokens in 0 s (no speed) (stop, cancel=False)']
+
+
+def test_progress_lines_count_every_generated_token_the_engine_sent(serving_logged):
+    # The stop token is a generated token: serve counts it (its n rises before the stop check, server.py:6749-6760),
+    # and S_DONE's number is the same count the body reports.
+    server, wire, lines = serving_logged
+    wire.tokens = [11, 11, 11, 12]
+    wire.token_data[11] = b'a'
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=256))[0] == 200
+    assert lines[-1] == '[strata] done: 4 tokens in 0 s (no speed) (stop, cancel=False)'
+    assert lines[-2] == '[strata] answering: 4 of max 256 tokens, 16.0 tok/s, 0 s'
+
+
+def test_progress_names_the_cap_the_run_was_actually_given(serving_logged):
+    # A cap that does not fit is shortened before the run (the route's fit), and the line names the shortened cap.
+    server, wire, lines = serving_logged
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+    assert wire.max_new_asked == [OWNER_CELLS - 2]      # the two prompt cells come off the cap the route was asked for
+    assert any(f' of max {OWNER_CELLS - 2} tokens,' in line for line in lines)
+    assert not any(f'{MAX_OUTPUT_TOKENS}' in line for line in lines)
+
+
+def test_progress_phases_follow_thinking_then_answering(serving_logged):
+    server, wire, lines = serving_logged
+    wire.tokens = [11, 13, 14, 12]
+    wire.token_data.update({11: b'<th', 13: b'ink>deep thought</think>\n', 14: b'answer'})
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=256, reasoning_effort='low'))[0] == 200
+    phases = [line.split(':')[0].removeprefix('[strata] ') for line in lines if ' of max ' in line]
+    assert phases == ['thinking', 'thinking', 'answering', 'answering']
+    assert lines[-1] == '[strata] done: 4 tokens in 0 s (no speed) (stop, cancel=False)'
+
+
+def test_progress_phases_follow_a_tool_call_and_its_completion(serving_logged):
+    server, wire, lines = serving_logged
+    wire.tokens = [11, 13, 14, 12]
+    wire.token_data.update({11: b'<tool_ca', 13: b'll>\n<function=weather>\n<parameter=city>\n',
+                            14: b'Paris\n</parameter>\n</function>\n</tool_call>'})
+    tools = [{'type': 'function', 'function': {'name': 'weather', 'parameters': {
+        'type': 'object', 'properties': {'city': {'type': 'string'}}}}}]
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=256, tools=tools))[0] == 200
+    phases = [line.split(':')[0].removeprefix('[strata] ') for line in lines if ' of max ' in line]
+    # This route builds the parser without stream_tools, so a call is named by the parser's state while it is being
+    # written and the name is never invented from the request's tool list.  The completed call is reported by the
+    # run's final flush, after the last token's line, so it shows in the done line's finish rather than as a phase
+    # line of its own - upstream has the same shape for a call that lands on the last token (server.py:6773-6780).
+    assert phases == ['answering', 'writing a tool call', 'writing a tool call', 'writing a tool call']
+    assert lines[-1] == '[strata] done: 4 tokens in 0 s (no speed) (tool_calls, cancel=False)'
+
+
+def test_a_cancelled_run_logs_its_done_line(serving_logged):
+    server, wire, lines = serving_logged
+    wire.next_gate = threading.Event()
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    try:
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload(max_tokens=256, stream=True)),
+                     {'Authorization': 'Bearer secret'})
+        reply = conn.getresponse()
+        assert reply.status == 200 and wire.entered.wait(1)
+        sock = reply.fp.raw._sock
+        sock.shutdown(socket.SHUT_RDWR)
+        reply.close()
+        time.sleep(.12)                     # the bounded 50 ms watcher sees the EOF
+        wire.next_gate.set()
+        assert wire.cancelled.wait(1)
+    finally:
+        wire.next_gate.set()
+        conn.close()
+    assert any(line.startswith('[strata] done: ') and line.endswith('(cancel, cancel=True)') for line in lines), lines
+
+
+def test_progress_lines_come_once_per_second_on_the_serving_clock():
+    from server_parts.orin_shared_http import _Progress, _PROGRESS_EVERY_S
+    assert _PROGRESS_EVERY_S == 1.0                       # serve's own every=1.0 (server.py:6407)
+    steps = iter([0.0, 0.4, 0.9, 2.0, 2.2, 3.4, 4.6, 6.0])
+    lines = []
+    p = _Progress(12345, 512, out=lines.append, clock=lambda: next(steps))
+    p.tick(0)                                              # 0.4 s in: too early for a line
+    p.tick(0)                                              # 0.9 s in: still too early
+    assert lines == []
+    p.tick(0)                                              # 2.0 s in: the reading line, comma-grouped
+    assert lines == ['[strata] reading the prompt: 12,345 tokens, 2 s so far']
+    p.tick(0)                                              # 2.2 s in: under a second since the last line
+    assert len(lines) == 1
+    p.first()                                              # the first generated token, 3.4 s in
+    p.event('content')                                     # serve's mapping: the model is answering now
+    p.tick(7)                                              # 4.6 s in: 7 tokens over 1.2 s of decode
+    p.tick(9)                                              # 6.0 s in: 9 tokens over 2.6 s of decode
+    assert lines[1:] == ['[strata] answering: 7 of max 512 tokens, 5.8 tok/s, 5 s',
+                         '[strata] answering: 9 of max 512 tokens, 3.5 tok/s, 6 s']
+    assert all(not line.startswith('[strata] done:') for line in lines)
+
+
+def test_done_line_says_no_speed_for_a_span_the_floor_cannot_measure():
+    from server_parts.orin_shared_http import _Progress
+    lines = []
+    p = _Progress(10, 512, out=lines.append, clock=lambda: 5.0)
+    p.first()
+    p.done(1, 'stop', False)
+    assert lines == ['[strata] done: 1 tokens in 0 s (no speed) (stop, cancel=False)']
+    lines.clear()
+    p2 = _Progress(10, 512, out=lines.append, clock=iter([0.0, 1.0, 4.0]).__next__)
+    p2.first()                                             # the first token, 1 s in
+    p2.done(30, 'length', True)                            # 30 tokens, last one 4 s in: 30 over 3.0 s
+    assert lines == ['[strata] done: 30 tokens in 4 s (10.0 tok/s) (length, cancel=True)']
+
+
+def test_progress_phases_are_serve_event_mapping():
+    from server_parts.orin_shared_http import _Progress
+    lines = []
+    steps = iter([0.0, 1.2, 2.4, 3.6, 4.8, 6.0])           # every step is 1.2 s apart, decode included
+    p = _Progress(10, 512, every=0.0, out=lines.append, clock=steps.__next__)
+    p.first()                                              # a token is out, so a line names a phase
+    p.event('reasoning')
+    p.tick(1)
+    p.event('content')
+    p.tick(2)
+    p.event('tool_start', 'weather')                       # serve's named form, from the parser's streaming view
+    p.tick(3)
+    p.event('tool_call', 'weather')
+    p.tick(4)
+    assert lines == ['[strata] thinking: 1 of max 512 tokens, 0.8 tok/s, 2 s',
+                     '[strata] answering: 2 of max 512 tokens, 0.8 tok/s, 4 s',
+                     '[strata] writing a tool call: weather: 3 of max 512 tokens, 0.8 tok/s, 5 s',
+                     '[strata] tool call complete: 4 of max 512 tokens, 0.8 tok/s, 6 s']
+
+
+def test_progress_lines_never_carry_prompt_reply_or_keys(serving_logged):
+    server, wire, lines = serving_logged
+    assert request(server, 'POST', '/v1/chat/completions',
+                   payload(max_tokens=256, messages=[{'role': 'user', 'content': 'a secret question'}]))[0] == 200
+    joined = '\n'.join(lines)
+    assert 'secret' not in joined and 'hello' not in joined and 'hi' not in joined
+    assert all(line.startswith('[strata] ') for line in lines)

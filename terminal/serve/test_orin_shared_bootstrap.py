@@ -2,6 +2,7 @@
 import http.client
 import json
 from dataclasses import replace
+import io
 from pathlib import Path
 import select
 import subprocess
@@ -306,3 +307,75 @@ def test_sampling_switch_reaches_the_engine_and_a_named_request_reaches_it_on_th
             if server.poll() is None:
                 server.kill()
                 server.wait(timeout=3.)
+
+
+# The engine's stderr, moved through this process: one repeated line kept out, everything else written out as it is.
+
+_COMMIT_NOISE = ('strata: Orin serving commit 128 tokens\n'
+                 'strata: Orin serving commit 1 tokens\n'
+                 'strata: residency: 2 owners, 1,048,576 cells, --ple-io direct\n'
+                 'strata: Orin serving committed 4 tokens\n')      # a look-alike that is not the filtered line
+
+
+def _stderr_peer(text):
+    """A stand-in engine that writes the given text to its stderr, in a pipe this process owns, and exits.  The text
+    comes through stdin: a megabyte of it would not fit in an argument list."""
+    process = subprocess.Popen([sys.executable, '-c', 'import sys\nsys.stderr.buffer.write(sys.stdin.buffer.read())'],
+                               stdin=subprocess.PIPE, stderr=subprocess.PIPE)   # binary pipes, as the engine's are
+    process.stdin.write(text.encode())
+    process.stdin.close()
+    return process
+
+
+def test_engine_commit_lines_stay_out_of_the_service_log():
+    process = _stderr_peer(_COMMIT_NOISE)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(process, log_commits=False, sink=out)
+    process.wait(timeout=20)
+    drain.join(timeout=20)
+    assert not drain.is_alive() and process.returncode == 0
+    assert out.getvalue().splitlines() == ['strata: residency: 2 owners, 1,048,576 cells, --ple-io direct',
+                                           'strata: Orin serving committed 4 tokens']
+
+
+def test_engine_commit_lines_are_kept_when_the_operator_asks():
+    process = _stderr_peer(_COMMIT_NOISE)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(process, log_commits=True, sink=out)
+    process.wait(timeout=20)
+    drain.join(timeout=20)
+    assert out.getvalue().splitlines() == _COMMIT_NOISE.splitlines()
+
+
+def test_the_drain_reads_a_chatty_engine_so_the_engine_never_blocks():
+    # 60,000 lines is ~2 MB: more than a pipe holds.  Nothing but a reader on the other end lets the engine finish.
+    noise = 'strata: Orin serving commit 1 tokens\n' * 60000 + 'strata: last word before exit\n'
+    process = _stderr_peer(noise)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(process, log_commits=False, sink=out)
+    process.wait(timeout=30)
+    drain.join(timeout=30)
+    assert process.returncode == 0 and not drain.is_alive()
+    assert out.getvalue().splitlines() == ['strata: last word before exit']
+
+
+def test_commit_logging_is_opt_in_and_stays_out_of_the_engine_environment(monkeypatch):
+    for value, expected in (({}, False), ({'STRATA_ORIN_LOG_COMMITS': ''}, False),
+                            ({'STRATA_ORIN_LOG_COMMITS': '0'}, False),
+                            ({'STRATA_ORIN_LOG_COMMITS': 'no'}, False),
+                            ({'STRATA_ORIN_LOG_COMMITS': '1'}, True),
+                            ({'STRATA_ORIN_LOG_COMMITS': 'true'}, True),
+                            ({'STRATA_ORIN_LOG_COMMITS': ' YES '}, True)):
+        assert orin_shared_bootstrap.engine_log_commits(value) is expected
+    monkeypatch.setenv('STRATA_ORIN_LOG_COMMITS', '1')
+    assert orin_shared_bootstrap.engine_log_commits() is True          # read from the server's own environment
+    assert 'STRATA_ORIN_LOG_COMMITS' not in engine_environment(Path.cwd())   # the engine's env stays the closed one
+
+
+def test_the_serving_start_owns_the_engine_stderr_pipe():
+    # Inherited stderr is what buried the service log: the start must take the pipe and drain it, and wait for the
+    # last lines on the way out.
+    src = (Path(__file__).resolve().parent / 'server_parts' / 'orin_shared_bootstrap.py').read_text()
+    assert 'stderr=subprocess.PIPE' in src
+    assert 'forward_engine_stderr(process, log_commits=engine_log_commits(os.environ))' in src
+    assert 'stderr_drain.join(timeout=2.)' in src

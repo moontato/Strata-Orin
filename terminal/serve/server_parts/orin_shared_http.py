@@ -15,7 +15,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from .core import request_timings
+from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
 
 
@@ -45,6 +45,89 @@ def _fit_output(prompt_tokens, max_new):
     """
     room = OWNER_CELLS - prompt_tokens
     return min(max_new, room) if room >= 1 else None
+
+
+_PROGRESS_EVERY_S = 1.0        # serve's own cadence: Service._progress(last_print, every=1.0), server.py:6407
+
+
+class _Progress:
+    """The `[strata]` progress and completion lines a log dashboard reads, in serve's exact wording and shapes
+    (Service._progress at server.py:6407-6425 and the done line at server.py:7136-7138), built from what this lane's
+    wire reports: prompt cells from the render, one event per prefill chunk (S_POLL, orin_shared_wire.py:490-496) and
+    one per generated token (S_T), and the parser's view of what the model is writing.
+
+    Two shapes are deliberately not claimed here.  The engine reports no position while it reads the prompt - S_POLL
+    carries no numbers, only that a chunk landed - so the reading line is serve's fallback form, the prompt as read
+    (`{prompt_tokens:,}`, the `else` branch of server.py:6417-6418), not "N of M".  And the engine reports no decode
+    milliseconds on this wire, so the rate on every line is the route's own clock from the first generated token,
+    floored at RATE_MIN_SPAN_S exactly as serve floors it (server_parts/base.py:246).  Never a word of the prompt,
+    the reply, or a key appears in these lines: numbers and phase names only.
+    """
+
+    def __init__(self, prompt_tokens, max_new, *, every=_PROGRESS_EVERY_S, out=None, clock=time.time):
+        self.prompt_tokens, self.max_new, self.every, self.clock = prompt_tokens, max_new, every, clock
+        # `out` is called with one finished line at a time; left alone it prints to stdout as serve does.
+        self.out = out if out is not None else (lambda line: print(line, flush=True))
+        self.started = self.clock()
+        self.last_print = self.started
+        self.first_token = None
+        self.phase = 'reading the prompt'
+        self.phase_from_events = False
+
+    def event(self, kind, name=None):
+        """serve's mapping of parser events to the phase a line names (_note, server.py:6394-6404)."""
+        if kind == 'reasoning':
+            self.phase = 'thinking'
+        elif kind == 'content':
+            self.phase = 'answering'
+        elif kind == 'tool_start':
+            self.phase = f'writing a tool call: {name}'
+        elif kind == 'tool_call':
+            self.phase = 'tool call complete'
+        else:
+            return
+        self.phase_from_events = True
+
+    def state(self, state):
+        """Fallback phase from the parser's own state, used only while no event has named one.  This lane builds the
+        parser the way serve does except for stream_tools, and the streaming view (frontend.py:2470-2492) is what
+        emits tool_start with the call's name; without it a tool call is known only once it is complete, so the
+        phase here is the nameless form rather than a name invented from the request's tool list."""
+        if self.phase_from_events:
+            return
+        if state in ('reasoning', 'rcall'):
+            self.phase = 'thinking'
+        elif state == 'content':
+            self.phase = 'answering'
+        elif state in ('call', 'json', 'invoke'):
+            self.phase = 'writing a tool call'
+
+    def first(self):
+        if self.first_token is None:
+            self.first_token = self.clock()
+
+    def tick(self, generated):
+        now = self.clock()
+        if now - self.last_print < self.every:
+            return
+        el = now - self.started
+        if self.first_token is None:
+            self.out(f'[strata] reading the prompt: {self.prompt_tokens:,} tokens, {el:.0f} s so far')
+        else:
+            rate = generated / max(RATE_MIN_SPAN_S, now - self.first_token)
+            self.out(f'[strata] {self.phase}: {generated} of max {self.max_new} tokens, {rate:.1f} tok/s, '
+                     f'{el:.0f} s')
+        self.last_print = now
+
+    def done(self, generated, finish, cancelled):
+        now = self.clock()
+        el = now - self.started
+        # The engine's clock is not on this wire: answer_speed is handed no decode_ms, so it uses the route's span
+        # from the first token, and a span younger than RATE_MIN_SPAN_S says nothing ("no speed"), as serve says it.
+        rate = answer_speed({'generated': generated}, generated,
+                            (now - self.first_token) if self.first_token is not None else None)
+        rate_txt = f'{rate:.1f} tok/s' if rate is not None else 'no speed'
+        self.out(f'[strata] done: {generated} tokens in {el:.0f} s ({rate_txt}) ({finish}, cancel={cancelled})')
 
 
 # The content parts that carry a picture, in the three request shapes this server reads (OpenAI chat,
@@ -385,7 +468,8 @@ def _turn_digest(messages):
 
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
-                   continuation=None, picture_stager=None, sampling=False):
+                   continuation=None, picture_stager=None, sampling=False, progress_every_s=_PROGRESS_EVERY_S,
+                   progress_out=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
     """The caller owns a bounded listener, the resident Lifecycle, and readiness.
 
     `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
@@ -808,6 +892,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         raise Refused('invalid_request')  # internal guard: a composed prompt is a token list
                     submitted = composed
                     return composed
+            # serve's [strata] progress lines for this run: the clock starts here, where serve starts its status row
+            # (server.py:6683), one step before the engine call, so the queue and the prompt read are both in it.
+            progress = _Progress(len(prompt), max_new, every=progress_every_s, out=progress_out)
             try:
                 session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
                                         prepare=prepare, collect=lease is not None, images=images,
@@ -854,6 +941,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             def emit_events(events):
                 nonlocal finish
                 for parsed in events:
+                    progress.event(parsed.kind, getattr(parsed.call, 'name', None))
                     if parsed.kind in ('content', 'reasoning') and parsed.text:
                         field = 'content' if parsed.kind == 'content' else 'reasoning_content'
                         (answer if parsed.kind == 'content' else reasoning).append(parsed.text)
@@ -879,6 +967,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     lead = None
                 if parser is None:
                     if text:
+                        progress.event('content')
                         answer.append(text)
                         if stream:
                             chunk({'content': text})
@@ -917,8 +1006,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # in both spans, and the prompt's cached part is in neither: S_DONE says how much was reused.
                 t_start = session.started_at if session.started_at is not None else time.perf_counter()
                 t_first = None
+                written = 0
                 with session:
                     if cancel.is_set():
+                        progress.done(written, 'cancel', True)
                         return
                     if stream:
                         self._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
@@ -927,11 +1018,14 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     arrival = time.perf_counter()
                     while event.kind not in ('done', 'cancelled'):
                         if cancel.is_set():
+                            progress.done(written, 'cancel', True)
                             return
                         action = 'next'
                         if event.kind == 'token':
+                            written += 1
                             if t_first is None:
                                 t_first = arrival
+                                progress.first()
                             if event.token in end:
                                 action = 'finish'
                                 if finish != 'tool_calls':
@@ -941,18 +1035,28 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                     reasoning_tokens += (parser.state in ('reasoning', 'rcall')
                                                          or getattr(parser, 'reasoning_now', False))
                                 emit(decoder.decode(token_bytes(event.token), final=False))
+                                if parser is not None:
+                                    # serve names the phase from the events this token produced and from the state it
+                                    # is left in (_note then _progress, server.py:6773-6780), not from the state it
+                                    # was in before the token was read.
+                                    progress.state(parser.state)
                                 if stop_hit:
                                     action = 'finish'
                         elif event.kind != 'poll':
                             raise RuntimeError('unexpected lifecycle event')
+                        # One line per step at serve's cadence: for a prefill chunk (S_POLL) the reading line, for a
+                        # generated token the phase line - each naming what this step left the run at.
+                        progress.tick(written)
                         event = session.respond(action)
                         arrival = time.perf_counter()
                     if event.kind == 'cancelled' or cancel.is_set():
+                        progress.done(written, 'cancel', True)
                         return
                     if stop_hit:
                         parse_text('', final=True)
                     else:
                         emit(decoder.decode(b'', final=True), final=True)
+                progress.done(event.generated, finish, False)
                 if lease is not None and continuation is not None and not thinking and not tools and not stops:
                     # Thinking turns use a different template prefix. Do not publish continuation records for them;
                     # a later turn falls back to plain rendering and the engine's exact-prefix check.
