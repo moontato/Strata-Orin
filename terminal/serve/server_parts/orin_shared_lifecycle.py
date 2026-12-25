@@ -12,7 +12,7 @@ import queue
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, Refused, WireError, image_clause
 
@@ -24,6 +24,35 @@ class Closed(RuntimeError):
 _RETAINED_IDS = 4 * OWNER_CELLS  # four logical owners, four bytes per committed id
 _RETAINED_TEXT = 65536
 
+# The prefix cache's floor for "this prompt and this idle owner share enough cells to be worth trying": a number of
+# cells, not a number of turns, because what the engine reuses is cells.  The engine reads a prompt in 1024-cell
+# units (program/generate.cpp's --prefill 1024, and the adapter's chunk prefill at orin_shared_serve_cuda.hpp:146),
+# so a shared run shorter than that is a fraction of one read unit and the comparison is not worth its cost.  A run
+# whose committed cells the new prompt extends outright is always worth its owner, whatever its length.
+_PREFIX_MIN_CELLS = 64
+
+# A cell-by-cell comparison walks in blocks of the size the engine itself reads: two equal blocks are one C-level
+# compare, and a divergence is found inside the first block that differs, so the Python-level walk is bounded.
+_COMPARE_BLOCK = 1024
+
+
+def _common_prefix(a, b):
+    """How many cells `a` and `b` share from their first cell.  Neither list is read past the divergence."""
+    n = len(a) if len(a) < len(b) else len(b)
+    i = 0
+    while i + _COMPARE_BLOCK <= n and a[i:i + _COMPARE_BLOCK] == b[i:i + _COMPARE_BLOCK]:
+        i += _COMPARE_BLOCK
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _same_images(a, b):
+    """Whether two runs claim the same pictures: the same ids with the same grid, in the same order."""
+    if a is None or b is None:
+        return a is None and b is None
+    return len(a) == len(b) and all(tuple(x) == tuple(y) for x, y in zip(a, b))
+
 
 class _Record:
     """One lease's committed token ids, kept host-side for faithful continuation."""
@@ -34,6 +63,20 @@ class _Record:
         self.ids, self.prev_count, self.prev_sha, self.answer = ids, prev_count, prev_sha, answer
 
 
+class _CacheEntry:
+    """One stateless conversation this process keeps an engine owner for, and what it committed.
+
+    `ids` are the cells the engine confirmed for that owner (the prompt it read plus the tokens it wrote, the
+    `occupied` count its DONE frame named); `images` are the pictures that run claimed; `busy` is set while a run of
+    that owner is on the wire, so an owner in the middle of a request is never evicted from under it.
+    """
+
+    __slots__ = ('ids', 'images', 'busy')
+
+    def __init__(self, ids, images, busy):
+        self.ids, self.images, self.busy = ids, images, busy
+
+
 class _Task:
     def __init__(self, operation, deadline, cancel, handoff=False):
         self.operation, self.deadline, self.cancel = operation, deadline, cancel
@@ -42,18 +85,35 @@ class _Task:
 
 
 class Lifecycle:
-    def __init__(self, client, *, queue_limit=32, io_timeout=1.0):
+    def __init__(self, client, *, queue_limit=32, io_timeout=1.0, prefix_cache=False, prefix_min_cells=_PREFIX_MIN_CELLS):
+        """One wire client's owners, and the one worker every frame of theirs goes through.
+
+        `prefix_cache` (off, and the default is what every request has always been) lets a request that names no
+        `strata_lease` land on an engine owner this process kept for that conversation instead of on an owner created
+        for it and dropped the moment it ends.  It is bookkeeping on this side of the wire only: which idle owner a
+        stateless prompt is offered to.  Whether that owner can serve the prompt is the engine's own decision, made
+        by the same exact-prefix and checkpoint rules a named lease is judged by
+        (program/orin_shared_serve_cuda.hpp:695-720), and this class never invents, reorders or searches token ids to
+        make an owner fit - see `run`.
+        """
         if type(queue_limit) is not int or queue_limit < 1:
             raise ValueError('invalid queue limit')
         if not isinstance(io_timeout, (int, float)) or not math.isfinite(io_timeout) or io_timeout <= 0:
             raise ValueError('invalid io timeout')
+        if type(prefix_cache) is not bool:
+            raise ValueError('invalid prefix cache')
+        if type(prefix_min_cells) is not int or not 1 <= prefix_min_cells <= OWNER_CELLS:
+            raise ValueError('invalid prefix cache floor')
         self._client, self._io = client, io_timeout
         self._limit = queue_limit
+        self._prefix = prefix_cache
+        self._prefix_min = prefix_min_cells
         self._condition = threading.Condition()
         self._queue = deque()
         self._owners = {}
         self._records = {}
         self._epochs = {}
+        self._cache = OrderedDict()      # LRU: oldest first, an idle owner this process may take back
         self._closing = False
         self._failed = False
         self._close_error = None
@@ -134,6 +194,7 @@ class Lifecycle:
             self._owners.clear()
             self._records.clear()
             self._epochs.clear()
+            self._cache.clear()
             try:
                 if not self._failed:
                     self._client.quit(self._io)
@@ -153,9 +214,25 @@ class Lifecycle:
         except (KeyError, TypeError):
             raise ValueError('invalid lease') from None
 
+    def _explicit(self, lease):
+        """A lease this lifecycle handed to a caller, never one of the prefix cache's own owners.
+
+        The cache's keys are unguessable random tokens no caller ever sees, and they are not leases: they name an
+        owner this process chose for itself.  Every caller-facing entry point (create, reset, drop, retain,
+        retained_ids, and a `run` that names a lease) goes through here, so a cache key cannot be used as a lease,
+        and no lease-facing call can reach into the cache.  It answers the lease back, not the owner it names.
+        """
+        if self._prefix and lease in self._cache:
+            raise ValueError('invalid lease')
+        self._owner(lease)
+        return lease
+
     def retained_ids(self, lease):
-        """This lease's own committed ids, or None. A diagnostic view, never another lease's."""
+        """This lease's own committed ids, or None. A diagnostic view, never another lease's, and never a cached
+        stateless owner's: those are this process's bookkeeping, not a lease's history."""
         with self._condition:
+            if self._prefix and lease in self._cache:
+                return None
             record = self._records.get(lease)
             return None if record is None else list(record.ids)
 
@@ -163,6 +240,9 @@ class Lifecycle:
         """A read-only look at what this lifecycle is doing, for this process's own reporting (GET /metrics, GET /slots
         in server_parts/orin_shared_metrics.py): how many calls wait their turn, whether the worker is on one, and how
         many conversation owners are held against the four the engine has.  It starts nothing and changes nothing.
+
+        With the prefix cache on, `owners` counts the idle stateless owners too - they really do hold engine slots -
+        and nothing here names them: a count and a slot number are all that leaves this class.
         """
         with self._condition:
             return {'waiting': len(self._queue), 'worker_busy': self._active is not None,
@@ -202,9 +282,105 @@ class Lifecycle:
         with self._condition:
             self._records.pop(lease, None)
 
-    def _create(self):
+    # The prefix cache's own bookkeeping.  Every one of these runs on the worker, inside an operation, exactly where
+    # the same thread already mutates _owners, _records and _epochs - so no owner is chosen, evicted or dropped while
+    # another frame of the same client is in flight.
+
+    def _cache_mark(self, key, busy):
+        entry = self._cache.get(key)
+        if entry is not None:
+            entry.busy = busy
+
+    def _cache_match(self, prompt, images):
+        """The idle cached owner this prompt should be offered to, or None when none of them shares enough cells.
+
+        The choice is the deepest shared prefix, which is the most the engine could ever be asked to reuse; a tie
+        goes to the owner used most recently, and within that to one whose pictures this request claims identically.
+        An owner whose committed cells this prompt extends outright is always a candidate, however short it is.
+        Choosing an owner is not reuse: the engine's own prefix and checkpoint rules still decide, and a refusal
+        costs this process one fresh owner and one preflight, never a 409 to the client.
+        """
+        best, best_score = None, None
+        for key in reversed(tuple(self._cache)):
+            entry = self._cache[key]
+            if entry.busy or not entry.ids:
+                continue
+            shared = _common_prefix(entry.ids, prompt)
+            if shared < len(entry.ids) and shared < self._prefix_min:
+                continue
+            score = (shared, 1 if _same_images(entry.images, images) else 0)
+            if best_score is None or score > best_score:
+                best, best_score = key, score
+        return best
+
+    def _cache_obtain(self):
+        """A fresh owner for a stateless run: an engine slot if one is free, otherwise the one this cache's own
+        least-recently-used conversation gives back.  Owners held by a named lease are never taken for that: when all
+        four slots belong to leases, a stateless request is the 503 it has always been."""
+        while len(self._owners) >= 4:
+            if not self._cache_evict():
+                raise RuntimeError('no free slots')
+        key = self._create()
+        self._cache[key] = _CacheEntry(None, None, True)
+        return key
+
+    def _cache_evict(self):
+        """Take back the oldest idle cached owner.  True when one was taken, False when every cached owner is running
+        a request or the cache holds nothing."""
+        for key, entry in tuple(self._cache.items()):
+            if entry.busy:
+                continue
+            self._cache_release(key)
+            return True
+        return False
+
+    def _cache_release(self, key, *, dropped=False):
+        """Give an owner back: the engine slot first (unless the engine already took it back, which S_CANCELLED and
+        S_DONE's own cleanup do), then this process's bookkeeping for it."""
+        self._cache.pop(key, None)
+        wire = self._owners.get(key)
+        if wire is not None:
+            if dropped or getattr(wire, '_live', True):
+                self._client.drop(wire, self._io)
+            del self._owners[key]
+        self._records.pop(key, None)
+        self._epochs.pop(key, None)
+
+    def _cache_forget(self, key):
+        """An owner whose state this process cannot vouch for - a cancelled run, a run it never accepted - is not a
+        cache entry any more.  The engine freed the slot itself, so nothing is dropped on its behalf."""
+        self._cache.pop(key, None)
+        self._records.pop(key, None)
+        self._epochs.pop(key, None)
+
+    def _cache_finish(self, key, prompt_ids, images, event, tokens):
+        """A stateless run ended cleanly on this owner: remember what the engine committed there, so the next turn of
+        the same conversation can be offered the same owner.  An owner whose cells this process cannot name - the run
+        collected nothing, or committed something other than what this run saw - is given back instead."""
+        entry = self._cache.get(key)
+        if entry is None:
+            return
+        entry.busy = False
+        ids = None if prompt_ids is None or tokens is None else list(prompt_ids) + list(tokens)
+        occupied = getattr(event, 'occupied', None)
+        if ids is not None and occupied is not None and occupied != len(ids):
+            ids = None
+        if (ids is None or not ids or len(ids) > OWNER_CELLS
+                or min(ids) < 0 or max(ids) >= (1 << 31)):
+            self._cache_release(key)
+            return
+        used = sum(len(record.ids) for other, record in self._records.items() if other != key)
+        if used + len(ids) > _RETAINED_IDS:
+            self._cache_release(key)          # this host's bookkeeping budget is spent: the next turn starts fresh
+            return
+        entry.ids, entry.images = ids, list(images) if images is not None else None
+        self._cache.move_to_end(key)
+        self._records[key] = _Record(array('i', ids), 1, '', '')   # a prefix cache entry carries no answer text
+
+    def _create(self, *, make_room=False):
         if len(self._owners) >= 4:
-            raise RuntimeError('no free slots')
+            if not make_room or not self._prefix or not self._cache_evict():
+                raise RuntimeError('no free slots')
         lease = secrets.token_urlsafe(32)
         while lease in self._owners:
             lease = secrets.token_urlsafe(32)
@@ -212,25 +388,30 @@ class Lifecycle:
         return lease
 
     def create(self, *, timeout=5, cancel=None):
-        return self._submit(self._create, timeout, cancel)
+        """A lease a caller holds.  A named lease always gets one of the four slots: an idle owner the prefix cache
+        was keeping is taken back before this ever answers `no free slots`.
+        """
+        return self._submit(lambda: self._create(make_room=True), timeout, cancel)
 
     def drop(self, lease, *, timeout=5, cancel=None):
         def op():
-            wire = self._owner(lease)
+            key = self._explicit(lease)
+            wire = self._owner(key)
             self._client.drop(wire, self._io)
-            del self._owners[lease]
-            self._forget(lease)
-            self._epochs.pop(lease, None)
+            del self._owners[key]
+            self._forget(key)
+            self._epochs.pop(key, None)
         return self._submit(op, timeout, cancel)
 
     def reset(self, lease, *, timeout=5, cancel=None):
         def op():
-            wire = self._owner(lease)
+            key = self._explicit(lease)
+            wire = self._owner(key)
             self._client.drop(wire, self._io)
-            del self._owners[lease]
-            self._forget(lease)
-            self._epochs.pop(lease, None)
-            return self._create()
+            del self._owners[key]
+            self._forget(key)
+            self._epochs.pop(key, None)
+            return self._create(make_room=True)
         return self._submit(op, timeout, cancel)
 
     def retain(self, lease, *, epoch, ids, prev_count, prev_sha, answer, timeout=5):
@@ -243,7 +424,7 @@ class Lifecycle:
             raise ValueError('retained answer is too large')
 
         def op():
-            self._owner(lease)
+            self._explicit(lease)
             if self._epochs.get(lease) is not epoch or epoch is None:
                 return False
             if not len(ids) or len(ids) > OWNER_CELLS or any(
@@ -272,62 +453,108 @@ class Lifecycle:
         defaults); None - the path every request took before that frame existed - sends no sampling frame at all.
         Like the picture frame it is written on this worker, on the same held lock as the run itself, so no other
         owner's frame lands between them, and it configures this run and nothing after it.
+
+        `lease is None` is the stateless path every OpenAI client takes (no `strata_lease`, as `pi` and Open WebUI
+        send it).  With the prefix cache off - the default, and the path every request has always taken - the run owns
+        an engine slot for its own length and gives it back at its last event.  With the cache on it is offered an
+        idle owner this process kept for that conversation, or a fresh one when none of them shares enough cells.
+        What is submitted is the prompt this caller rendered: this class never composes a stateless prompt from a
+        cached owner's ids, searches for a tail that matches, or copies cells from another owner - re-sending a
+        cached owner's committed cells as this request's own prefix would be this process guessing at a conversation
+        the client never named, and the exact-prefix rule that makes reuse safe (orin_shared_serve_cuda.hpp:695-701)
+        is the engine's, not a guess here.  A cached owner is therefore only ever handed a prompt unchanged, and the
+        engine says whether its cells extend it - wholly, or from the deepest checkpoint that does when
+        `--orin-shared-checkpoints` is on (705-712).  When nothing extends it (an edited or trimmed history, thinking
+        stripped from the previous turn, a picture whose bytes changed, or checkpoints off) the owner is taken back,
+        a fresh one created, and the same prompt preflighted once more: a request that named no lease is never
+        answered 409 because of this process's own choice of owner.  A stateless run that ends cleanly is kept; one
+        that is cancelled is not.
         """
         session = _Session(self)
 
         def op(task):
             key = lease
-            ephemeral = key is None
-            try:
-                if ephemeral:
-                    key = self._create()
-                wire = self._owner(key)
-                if task.cancel is not None and task.cancel.is_set():
-                    raise TimeoutError('request cancelled before preflight')
-                chosen = prompt
-                if prepare is not None and not ephemeral:
-                    composed = prepare(self._records.get(key))
-                    if composed is not None:
-                        chosen = composed
-                if not isinstance(chosen, (list, tuple)) or not chosen:
-                    raise ValueError('invalid prompt token list')
-                # The prompt the engine reads is not always the one the request rendered: a lease re-sends its
-                # owner's committed ids, and that is longer.  Here is where its real length is known, so this is
-                # where the cap is shortened to the room that prompt leaves its owner - the same rule the route
-                # applies to what it rendered (`fit_max_tokens`, serve server.py:6195-6205).  A prompt that leaves no
-                # room is refused like one that fills its owner, never truncated.  The engine's own
-                # `prompt + max_new <= capacity` check stays the last word: this only keeps a cap that would fit an
-                # owner from being refused because a committed prefix was longer than the route could see.
-                room = OWNER_CELLS - len(chosen)
-                if room <= 0:
-                    raise Refused('capacity')
-                limit = max_new if max_new <= room else room
-                if images is not None:
-                    # Checked here, before anything reaches the wire: a malformed record is this process's mistake,
-                    # not something to hand to the engine and read back as a refusal.
-                    clause = image_clause(images)
-                    # Named before the run, on the same worker, so no other owner's frame lands between them.
-                    self._client.attach(wire, list(images), self._io)
-                if sampling is None:
-                    # The call every request has always made, spelled exactly as it was: a client whose run takes no
-                    # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
-                    cursor = self._client.run(wire, chosen, limit, self._io)
-                else:
-                    cursor = self._client.run(wire, chosen, limit, self._io, sampling=sampling)
-            except Refused as exc:
-                if exc.reason == 'stale':
-                    raise WireError('engine rejected a live lease') from exc
-                if ephemeral and key in self._owners:
-                    self._client.drop(self._owners[key], self._io)
-                    del self._owners[key]
-                raise
-            except WireError:
-                raise
-            except Exception:
-                if ephemeral and key in self._owners:
-                    self._client.drop(self._owners[key], self._io)
-                    del self._owners[key]
-                raise
+            cached = key is None and self._prefix
+            ephemeral = key is None and not cached
+            attempts = 0
+            while True:
+                attempts += 1
+                try:
+                    if key is None:
+                        if cached:
+                            key = self._cache_match(prompt, images)
+                            if key is None:
+                                key = self._cache_obtain()
+                            else:
+                                # Claimed for this run: an owner with a run on the wire is not this cache's to evict.
+                                self._cache_mark(key, True)
+                        else:
+                            key = self._create()
+                    else:
+                        key = self._explicit(key)
+                    wire = self._owner(key)
+                    if task.cancel is not None and task.cancel.is_set():
+                        raise TimeoutError('request cancelled before preflight')
+                    chosen = prompt
+                    if prepare is not None and key == lease:
+                        composed = prepare(self._records.get(key))
+                        if composed is not None:
+                            chosen = composed
+                    if not isinstance(chosen, (list, tuple)) or not chosen:
+                        raise ValueError('invalid prompt token list')
+                    # The prompt the engine reads is not always the one the request rendered: a lease re-sends its
+                    # owner's committed ids, and that is longer.  Here is where its real length is known, so this is
+                    # where the cap is shortened to the room that prompt leaves its owner - the same rule the route
+                    # applies to what it rendered (`fit_max_tokens`, serve server.py:6195-6205).  A prompt that leaves no
+                    # room is refused like one that fills its owner, never truncated.  The engine's own
+                    # `prompt + max_new <= capacity` check stays the last word: this only keeps a cap that would fit an
+                    # owner from being refused because a committed prefix was longer than the route could see.
+                    room = OWNER_CELLS - len(chosen)
+                    if room <= 0:
+                        raise Refused('capacity')
+                    limit = max_new if max_new <= room else room
+                    if images is not None:
+                        # Checked here, before anything reaches the wire: a malformed record is this process's mistake,
+                        # not something to hand to the engine and read back as a refusal.
+                        clause = image_clause(images)
+                        # Named before the run, on the same worker, so no other owner's frame lands between them.
+                        self._client.attach(wire, list(images), self._io)
+                    if sampling is None:
+                        # The call every request has always made, spelled exactly as it was: a client whose run takes no
+                        # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
+                        cursor = self._client.run(wire, chosen, limit, self._io)
+                    else:
+                        cursor = self._client.run(wire, chosen, limit, self._io, sampling=sampling)
+                except Refused as exc:
+                    if exc.reason == 'stale':
+                        raise WireError('engine rejected a live lease') from exc
+                    if cached and exc.reason == 'prefix' and attempts == 1:
+                        # This cached owner cannot serve this prompt - its committed cells do not extend it, and no
+                        # checkpoint of it does, or this lane has no checkpoints at all.  That is this process having
+                        # chosen the wrong owner for a prompt that named no lease, not the client holding a wrong
+                        # history: take this owner back and offer the same prompt once more on one that holds nothing.
+                        self._cache_release(key)
+                        key = None
+                        continue
+                    if ephemeral and key in self._owners:
+                        self._client.drop(self._owners[key], self._io)
+                        del self._owners[key]
+                    elif cached:
+                        self._cache_mark(key, False)   # refused preflight leaves that owner and its cells intact
+                    raise
+                except WireError:
+                    raise
+                except Exception:
+                    if ephemeral and key in self._owners:
+                        self._client.drop(self._owners[key], self._io)
+                        del self._owners[key]
+                    elif cached:
+                        self._cache_mark(key, False)
+                    raise
+                break
+            if cached:
+                session._cache_prompt = list(chosen)
+                session._cache_images = list(images) if images is not None else None
             if not ephemeral:
                 # Acceptance supersedes the old record even if its HTTP thread has
                 # not yet published it. Refused preflight leaves it intact.
@@ -339,8 +566,12 @@ class Lifecycle:
             # When this run's engine work began, as the wire saw it.  Read before the HTTP thread is handed the
             # session, so a caller can time the run without adding a round trip of its own.
             session.started_at = getattr(cursor, "started", None)
+            # How many cells the engine was asked to read: what this request rendered, or, on a named lease, the
+            # prompt that lease's committed ids composed.  The route reports this length, so "reading the prompt"
+            # never names a position in a prompt the engine was not given.
+            session.submitted_cells = len(chosen)
             task.reply.put((True, session))
-            session._serve(cursor, key, ephemeral, task.cancel, collect and not ephemeral)
+            session._serve(cursor, key, ephemeral, task.cancel, (collect or cached) and not ephemeral, cached)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -366,8 +597,13 @@ class Lifecycle:
                         raise ValueError('invalid sampled-MTP batch request')
                     key = item.get('lease')
                     is_ephemeral = key is None
+                    if not is_ephemeral:
+                        key = self._explicit(key)
                     if is_ephemeral:
-                        key = self._create()
+                        # A batch item that names no lease owns a slot for the length of the batch.  With the prefix
+                        # cache on, an idle cached conversation gives that slot back first: a batch is the caller's
+                        # explicit work and cached stateless owners are this process's own convenience.
+                        key = self._create(make_room=True)
                         ephemeral.append(key)
                     wire = self._owner(key)
                     if cancel is not None and cancel.is_set():
@@ -526,6 +762,9 @@ class _Session:
         self._key = None
         self.epoch = None
         self.started_at = None      # perf_counter of this run's acceptance frame, or None on a stand-in run
+        self.submitted_cells = None  # how many cells this run asked the engine to read
+        self._cache_prompt = None    # the ids a cached stateless run submitted, for the cache's own record
+        self._cache_images = None
         self._tokens = []
 
     def committed(self):
@@ -538,7 +777,9 @@ class _Session:
         Read-only, for this process's own reporting; it is never put in a response body."""
         return self._key
 
-    def _serve(self, cursor, key, ephemeral, cancel, collect=False):
+    def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False):
+        if cached:
+            self._cache_prompt = list(self._cache_prompt or [])
         pending = False
         deadline = time.monotonic() + self._lifecycle._io
         try:
@@ -580,12 +821,18 @@ class _Session:
                     self._lifecycle._forget(key)
                     self._lifecycle._epochs.pop(key, None)
                     self._tokens = None
+                    if cached:
+                        # A cancelled run committed an unknown amount: the engine took its slot back with S_CANCELLED
+                        # (orin_shared_wire.py:497-500), and what it wrote is not a prefix this cache could vouch for.
+                        self._lifecycle._cache_forget(key)
                 terminal = event.kind in ('done', 'cancelled')
                 if terminal and ephemeral and key in self._lifecycle._owners:
                     # No successful HTTP terminal until the temporary owner has
                     # actually been dropped. A failed drop poisons the lifecycle.
                     self._lifecycle._client.drop(self._lifecycle._owners[key], self._lifecycle._io)
                     del self._lifecycle._owners[key]
+                if terminal and cached and event.kind == 'done':
+                    self._lifecycle._cache_finish(key, self._cache_prompt, self._cache_images, event, self._tokens)
                 deadline = time.monotonic() + self._lifecycle._io
                 if not self._replies.full():
                     self._replies.put((True, event))

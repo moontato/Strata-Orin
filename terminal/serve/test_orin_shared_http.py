@@ -106,9 +106,9 @@ class FakeRun:
         return Event("token", token=token)
 
 
-def _serve(sampling_lane, prompt_of=None):
+def _serve(sampling_lane, prompt_of=None, prefix_cache=False):
     wire = FakeWire()
-    lifecycle = Lifecycle(wire, io_timeout=.5)
+    lifecycle = Lifecycle(wire, io_timeout=.5, prefix_cache=prefix_cache)
     def render_prompt(messages, *, enable_thinking=False, tools=None):
         wire.rendered_tools.append(tools)
         wire.render_modes.append(enable_thinking)
@@ -2216,3 +2216,106 @@ def test_a_finished_run_records_the_decode_span_it_measured():
         lifecycle.close()
         thread.join()
     handler.metrics.close()
+
+
+# The opt-in prefix cache for requests that name no strata_lease: what a stateless turn reuses, and what it can
+# never see.  FakeWire already holds the engine's own rule - a run is refused `prefix` unless its prompt extends what
+# that owner committed - so whether a cached owner can serve a turn is decided by the engine stand-in, not here.
+
+# Each of these conversations starts with 70 cells no other one uses, so the cache cannot confuse them; the turns
+# that share a conversation share those cells, and the one that does not shares only them.
+_OFFSETS = {'a': 1000, 'one': 2000, 'two': 3000, 'three': 4000, 'four': 5000}
+
+
+def _long_turns(messages):
+    """Renders the way a client re-sends a conversation: the same prefix every turn, plus what this turn adds."""
+    last = messages[-1]['content']
+    if last == 'b':
+        return [1000 + i for i in range(1, 71)] + [11, 12, 5]      # the answer came back: this turn extends its owner
+    if last == 'c':
+        return [1000 + i for i in range(1, 71)] + [21, 22]        # 70 shared cells, then a history that is not his
+    offset = _OFFSETS[last]
+    return [offset + i for i in range(1, 71)]
+
+
+@pytest.fixture
+def serving_prefix():
+    server, wire, lifecycle, thread = _serve(False, prompt_of=_long_turns, prefix_cache=True)
+    yield server, wire, lifecycle
+    server.shutdown()
+    server.server_close()
+    lifecycle.close()
+    thread.join()
+
+
+_TURN_1 = [{"role": "user", "content": "a"}]
+_TURN_2 = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "hello!"}, {"role": "user", "content": "b"}]
+_TRIMMED = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "edited"}, {"role": "user", "content": "c"}]
+
+
+def _chat(server, messages, max_tokens=2):
+    status, headers, raw = request(server, "POST", "/v1/chat/completions",
+                                   {"model": "test-model", "messages": messages, "max_tokens": max_tokens})
+    return status, json.loads(raw), raw
+
+
+def test_a_stateless_turn_reuses_the_owner_the_previous_stateless_turn_left_its_conversation_on(serving_prefix):
+    server, wire, lifecycle = serving_prefix
+    status, first, _ = _chat(server, _TURN_1)
+    assert status == 200 and first["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    assert first["usage"]["prompt_tokens"] == 70 and wire.next == 1 and wire.live == {1}   # held when the turn ends
+    status, second, _ = _chat(server, _TURN_2)
+    assert status == 200
+    # The engine's own reused field: every cell this owner had already committed, and no owner created for this turn.
+    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] == 72      # every cell that owner had committed
+    assert second["usage"]["prompt_tokens"] == 73 and wire.next == 1 and wire.live == {1}
+    assert wire.seen[-1] == tuple(1000 + i for i in range(1, 71)) + (11, 12, 5)   # what this caller rendered
+
+
+def test_a_stateless_turn_that_stops_short_of_the_cached_owner_gets_a_fresh_one_and_a_two_hundred(serving_prefix):
+    server, wire, lifecycle = serving_prefix
+    assert _chat(server, _TURN_1)[0] == 200                    # 70 cells read, 2 written
+    assert _chat(server, _TURN_2)[0] == 200                    # the owner holding them is reused
+    held = wire.next
+    status, body, _ = _chat(server, _TRIMMED)                  # 70 shared cells, then a history that is not his
+    assert status == 200 and body["usage"]["prompt_tokens"] == 72
+    assert wire.next == held + 1 and len(wire.live) == held    # a fresh owner took the place of the one that could not
+    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    assert body["choices"][0]["finish_reason"] == "stop"
+
+
+def test_the_prefix_cache_leaks_nothing_to_a_client_and_a_cache_key_is_not_a_lease(serving_prefix):
+    server, wire, lifecycle = serving_prefix
+    _, _, raw_first = _chat(server, _TURN_1)
+    _, _, raw_second = _chat(server, _TURN_2)
+    keys = [key.encode() for key in lifecycle._cache]
+    assert keys and all(key not in raw for key in keys for raw in (raw_first, raw_second))
+    status, headers, raw = request(server, "GET", "/slots")
+    assert status == 200 and all(key not in raw for key in keys) and b"strata_lease" not in raw
+    assert all(not any(key in bytes(v, "utf-8") for key in keys) for v in headers.values())
+    # A cache key is not a lease: naming one as a lease is the 404 an unknown lease always was, and the cached
+    # owner it names is still there to serve the next turn of its conversation.
+    status, _, _ = _chat(server, _TRIMMED)                     # the diverging turn replaces one owner with another
+    borrowed = next(iter(lifecycle._cache))
+    dropped = request(server, "POST", "/v1/orin/leases/drop", {"lease": borrowed})
+    assert dropped[0] == 404 and borrowed in lifecycle._cache  # refused as a lease, and still cached as an owner
+
+
+def test_a_named_lease_makes_room_for_itself_out_of_the_prefix_cache_before_it_ever_reports_no_slots(serving_prefix):
+    server, wire, lifecycle = serving_prefix
+    for content in ("one", "two", "three", "four"):
+        assert _chat(server, [{"role": "user", "content": content}], max_tokens=1)[0] == 200
+    assert len(lifecycle._cache) == 4 and len(wire.live) == 4  # four conversations, four owners, none running
+    status, _, raw = request(server, "POST", "/v1/orin/leases", {})
+    assert status == 201 and json.loads(raw).get("lease")
+    assert len(wire.live) == 4                                 # one cached owner left to make room for it
+    assert len(lifecycle._cache) == 3
+    assert _chat(server, _TRIMMED, max_tokens=1)[0] == 200     # and a stateless turn is still answered
+
+
+def test_without_the_prefix_cache_every_stateless_turn_still_owns_and_gives_back_its_slot(serving):
+    server, wire = serving
+    assert _chat(server, _TURN_1)[0] == 200
+    assert wire.live == set() and wire.next == 1
+    assert _chat(server, _TURN_2)[0] == 200
+    assert wire.live == set() and wire.next == 2

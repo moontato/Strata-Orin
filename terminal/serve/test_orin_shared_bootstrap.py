@@ -535,3 +535,163 @@ def test_a_progress_callback_that_raises_does_not_stop_the_drain():
     assert not drain.is_alive() and process.returncode == 0
     assert out.getvalue().splitlines() == ['strata: residency: 2 owners, 1,048,576 cells, --ple-io direct',
                                            'strata: Orin serving commit', 'strata: last word before exit']
+
+
+# --orin-shared-prefix-cache: a Python-side choice about which engine owner a request that names no lease is offered.
+# The engine is shown the frames it has always been shown, in the same order; only which owner those frames go to
+# has changed, and the engine's own prefix rule still decides whether reusing it was possible.
+
+PEER_PREFIX = '''#!/usr/bin/python3
+import os
+from pathlib import Path
+import sys
+assert sys.argv[1:3] == ['--serve', '--orin-shared-kv']
+# The switch is this server's own bookkeeping: the engine is started with the command it was always started with.
+assert '--orin-shared-prefix-cache' not in sys.argv, sys.argv
+
+def send(value):
+    print(value, flush=True)
+
+def read():
+    return sys.stdin.readline().rstrip('\\n')
+
+def need(value):
+    actual = read()
+    if actual != value:
+        raise RuntimeError(repr((actual, value)))
+
+BASE = [1000 + i for i in range(1, 71)]
+
+def new(generation):
+    # The engine answers S_NEW with the slot it chose; this is what its answer was, whatever slot that was.
+    line = read()
+    parts = line.split(' ')
+    if parts[0] != 'S_NEW' or len(parts) != 2:
+        raise RuntimeError(line)
+    send(line + ' %d' % generation)
+    return int(parts[1])
+
+def run(slot, generation, prompt, committed, max_new, tokens):
+    need('S_RUN %d %d %d %s' % (slot, generation, max_new, ','.join(map(str, prompt))))
+    if prompt[:len(committed)] != committed:
+        send('S_ERR prefix')
+        return None
+    reused = len(committed)
+    send('S_ACCEPT %d %d' % (slot, generation))
+    for _ in range(1 if reused == len(prompt) else 2):
+        send('S_POLL %d %d' % (slot, generation)); need('S_NEXT %d %d' % (slot, generation))
+    for token in tokens:
+        send('S_T %d %d %d' % (slot, generation, token)); need('S_NEXT %d %d' % (slot, generation))
+    send('S_DONE %d %d %d %d %d %d' % (slot, generation, len(prompt), reused, len(tokens),
+                                       len(prompt) + len(tokens)))
+    return prompt + tokens
+
+send('S_READY 1 4 1048576 262144')
+# A stateless turn: 70 cells read, 2 written, and no S_DROP after it - this server kept the owner it made.
+first = new(1)
+held = run(first, 1, BASE, [], 2, [11, 12])
+# The next turn of that conversation arrives on the same slot and the same generation, and the engine says it already
+# holds every cell of it but the last one.  Nothing was dropped to make that happen.
+held = run(first, 1, held + [5], held, 1, [11])
+# A turn whose history stops short of what that owner committed: the engine refuses it.  The client is expected to take
+# that owner back and run the same prompt once more on a fresh one, without the client ever seeing the refusal.
+trimmed = BASE + [21, 22]
+assert run(first, 1, trimmed, held, 2, [11, 12]) is None
+need('S_DROP %d 1' % first); send('S_DROP %d 1' % first)
+again = new(2)
+if run(again, 2, trimmed, [], 2, [11, 12]) != trimmed + [11, 12]:
+    raise RuntimeError('the retry did not run the refused prompt, unchanged')
+need('S_QUIT')
+Path(os.environ['HOME'], 'prefix-confirmed').write_text('prefix')
+send('S_BYE')
+'''
+
+BOOT_PREFIX = """
+import sys
+from serve.server_parts import orin_shared_bootstrap as boot
+_BASE = [1000 + i for i in range(1, 71)]
+
+
+def render(messages, **kwargs):
+    last = messages[-1]['content']
+    if last == 'b':
+        return _BASE + [11, 12, 5]
+    if last == 'c':
+        return _BASE + [21, 22]
+    return list(_BASE)
+
+
+boot.text_binding = lambda assets: (4096, render, lambda token: b"x", set(), None)
+raise SystemExit(boot.main(sys.argv[1:]))
+"""
+
+
+def test_the_prefix_cache_is_opt_in_and_changes_nothing_the_engine_is_told(tmp_path):
+    base = _assets(tmp_path)
+    assert base.prefix_cache is False
+    greedy = base.command()
+    assert greedy == replace(base, prefix_cache=True).command()        # no engine flag for a Python-side choice
+    assert '--orin-shared-prefix-cache' not in greedy and '--orin-shared-checkpoints' not in greedy
+    with pytest.raises(ValueError):
+        replace(base, prefix_cache='yes')
+
+
+def test_a_cached_owner_serves_the_next_stateless_turn_and_a_refusal_never_reaches_the_client(tmp_path, monkeypatch):
+    """Three stateless HTTP turns, the exact frames the engine sees, and a refusal the client never learns about."""
+    monkeypatch.delenv('STRATA_API_KEY', raising=False)
+    engine = tmp_path / 'engine'
+    engine.write_text(PEER_PREFIX)
+    engine.chmod(0o755)
+    pack = tmp_path / 'pack'
+    pack.mkdir()
+    names = ['native', 'ple', 'expert-profile', 'chat-template']
+    for name in names:
+        (tmp_path / name).touch()
+    command = [sys.executable, '-c', BOOT_PREFIX, '--engine', str(engine), '--pack', str(pack),
+               '--home', str(tmp_path), '--model', 'fake', '--port', '0', '--orin-shared-prefix-cache',
+               *(part for name in names for part in ('--' + name, str(tmp_path / name)))]
+    terminal = Path(__file__).resolve().parents[1]
+    with subprocess.Popen(command, cwd=terminal, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
+        try:
+            poll = select.poll()
+            poll.register(server.stdout, select.POLLIN)
+            assert poll.poll(5000), 'bootstrap did not return readiness'
+            ready = server.stdout.readline()
+            assert 'ready at http://127.0.0.1:' in ready
+            port = int(ready.rsplit(':', 1)[1])
+            said = server.stdout.readline()
+            assert 'prefix cache on' in said, said
+            assert 'no checkpoint chain' in server.stdout.readline()   # and it says what that means for reuse
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.)
+
+            def chat(messages, max_tokens):
+                body = json.dumps({'messages': messages, 'max_tokens': max_tokens})
+                conn.request('POST', '/v1/chat/completions', body, {'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                answer = json.loads(response.read())
+                assert response.status == 200, answer
+                return answer
+
+            first = chat([{'role': 'user', 'content': 'a'}], 2)
+            assert first['usage']['prompt_tokens'] == 70
+            assert first['usage']['prompt_tokens_details']['cached_tokens'] == 0
+            second = chat([{'role': 'user', 'content': 'a'}, {'role': 'assistant', 'content': 'hello!'},
+                           {'role': 'user', 'content': 'b'}], 1)
+            # S_DONE's reused field, read straight through to the client: the cells that owner already held.
+            assert second['usage']['prompt_tokens'] == 73
+            assert second['usage']['prompt_tokens_details']['cached_tokens'] == 72
+            third = chat([{'role': 'user', 'content': 'a'}, {'role': 'assistant', 'content': 'edited'},
+                          {'role': 'user', 'content': 'c'}], 2)
+            assert third['usage']['prompt_tokens'] == 72
+            assert third['usage']['prompt_tokens_details']['cached_tokens'] == 0      # answered on a fresh owner
+            conn.close()
+            server.terminate()
+            _, error = server.communicate(timeout=8.)
+            assert server.returncode == 0, error
+            # The peer stopped only after it saw the order it expected: an owner kept, that owner reused with nothing
+            # dropped in between, a refusal, that owner's S_DROP, and the refused prompt run again on a fresh owner.
+            assert (tmp_path / 'prefix-confirmed').read_text() == 'prefix'
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait(timeout=3.)

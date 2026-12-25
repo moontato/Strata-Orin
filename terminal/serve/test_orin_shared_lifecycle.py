@@ -1,4 +1,5 @@
 """Host-only lifecycle tests; the fake is not an engine or wire integration test."""
+from array import array
 import threading
 import time
 
@@ -536,3 +537,217 @@ def test_the_sampled_mtp_batch_lane_applies_the_same_room_to_every_item():
                                   'prepare': lambda record: list(range(OWNER_CELLS))}], timeout=1)
         assert caught.value.reason == 'capacity' and f.asked == []
 
+
+
+# The opt-in prefix cache for requests that name no lease.  The stand-in below names its slot and generation the way
+# orin_shared_wire._Lease does, so the cache's owners show up in the same views a live engine's do.
+
+_IMAGE_ID = '0123456789abcdef'          # orin_shared_wire.IMAGE_ID_LENGTH hex characters, as an image id must be
+
+
+class StandIn:
+    def __init__(self, slot, generation):
+        self.slot, self.generation, self._live = slot, generation, True
+
+
+class CachedRun(FakeRun):
+    def respond(self, action, timeout):
+        if action == 'cancel':
+            self.lease._live = False        # S_CANCELLED takes the lease back (orin_shared_wire.py:497-500)
+        return super().respond(action, timeout)
+
+
+class Cached(Fake):
+    def __init__(self):
+        super().__init__()
+        self.runs = []                      # (owner, prompt) for every run this lifecycle asked for
+        self.attachments = []               # what each run named on the wire in front of itself
+        self.refuse = []                    # prompts this engine refuses as `prefix`, each refused once
+
+    def new(self, timeout):
+        self.record('new')
+        self.next_id += 1
+        wire = StandIn(self.next_id, self.next_id)
+        self.slots.add(wire)
+        return wire
+
+    def drop(self, lease, timeout):
+        self.record('drop')
+        lease._live = False
+        self.slots.remove(lease)
+
+    def attach(self, lease, images, timeout):
+        self.record('attach')
+        self.attachments.append((lease, list(images)))
+
+    def run(self, lease, prompt, max_new, timeout):
+        self.record('run')
+        self.runs.append((lease, tuple(prompt)))
+        if tuple(prompt) in self.refuse:
+            self.refuse.remove(tuple(prompt))
+            raise Refused('prefix')
+        return CachedRun(self, lease)
+
+
+def _turn(lifecycle, prompt, max_new=1, images=None):
+    with lifecycle.run(None, prompt, max_new, images=images) as run:
+        run.event()
+        run.respond('next')        # one generated token: the stand-in's 7
+        run.respond('finish')      # S_DONE
+    return run
+
+
+def test_without_the_prefix_cache_a_stateless_run_holds_a_slot_only_for_its_own_length():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        _turn(lifecycle, [1, 2, 3])
+        assert [name for name, _ in f.calls] == ['new', 'run', 'event', 'next', 'finish', 'drop']
+        assert not f.slots and lifecycle.queue_view()['owners'] == 0 and not lifecycle.slot_view()
+
+
+def test_the_prefix_cache_hands_the_next_turn_to_the_owner_that_already_holds_that_conversation():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        first = _turn(lifecycle, list(range(1, 71)))
+        owner = f.runs[0][0]                                  # the engine's owner, not this run's lease
+        assert len(f.slots) == 1 and 'drop' not in [name for name, _ in f.calls]
+        assert lifecycle.queue_view()['owners'] == 1
+        assert lifecycle.slot_view() == {1: {'held': True, 'generation': 1, 'committed_cells': 71}}
+        assert lifecycle.slot_of(first.lease) == 1
+
+        _turn(lifecycle, list(range(1, 71)) + [7, 8])       # the next turn of the same conversation
+        assert f.runs[1][0] is owner                        # the same engine owner, no drop between the turns
+        assert lifecycle.slot_of(first.lease) == owner.slot
+        assert f.runs[1][1] == tuple(range(1, 71)) + (7, 8)  # the prompt this caller rendered, unchanged
+        assert lifecycle.slot_view() == {1: {'held': True, 'generation': 1, 'committed_cells': 73}}  # 72 read, 1 written
+
+        # The cache's key is not a lease: it is never a lease-facing handle, and no lease call reaches into it.
+        assert first.lease is not None and first.lease not in f.slots   # the lease is this process's, not a slot
+        assert lifecycle.retained_ids(first.lease) is None
+        with pytest.raises(ValueError):
+            lifecycle.drop(first.lease)
+        with pytest.raises(ValueError):
+            lifecycle.retain(first.lease, epoch=first.epoch, ids=array('i', [1]), prev_count=1, prev_sha='x',
+                             answer='')
+        with pytest.raises(ValueError):
+            lifecycle.run(first.lease, [1], 1)
+
+
+def test_the_cache_offers_a_prompt_to_the_owner_sharing_the_most_cells_with_it():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 80)                     # conversation A: 81 committed cells
+        _turn(lifecycle, [2] * 80)                     # conversation B
+        _turn(lifecycle, [3] * 80)                     # conversation C
+        owners = [lease for lease, _ in f.runs]
+        _turn(lifecycle, [2] * 80 + [7] + [9] * 10)    # extends B's own committed cells
+        assert f.runs[-1][0] is owners[1] and len(f.slots) == 3
+        _turn(lifecycle, [1] * 80 + [7, 8])            # extends A's
+        assert f.runs[-1][0] is owners[0]
+        _turn(lifecycle, [3] * 80 + [7, 7, 7])         # ... and C's
+        assert f.runs[-1][0] is owners[2]
+
+
+def test_a_shared_run_below_the_floor_starts_a_fresh_owner_and_the_floor_is_configurable():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        first = _turn(lifecycle, [1] * 80)
+        _turn(lifecycle, [1] * 20 + [5] * 20)          # 20 shared cells: under the 64-cell floor
+        assert f.runs[-1][0] is not f.runs[0][0] and len(f.slots) == 2
+        _turn(lifecycle, [3, 4])                       # 4 committed cells
+        _turn(lifecycle, [3, 4, 7, 9])                 # ... extended outright: its own owner, whatever its length
+        assert f.runs[-1][0] is f.runs[2][0] and len(f.slots) == 3
+
+    g = Cached()
+    with Lifecycle(g, io_timeout=1, prefix_cache=True, prefix_min_cells=8) as shallow:
+        _turn(shallow, [1] * 80)
+        _turn(shallow, [1] * 20 + [5] * 20)            # the same 20-cell share, on a shallower floor
+        assert g.runs[1][0] is g.runs[0][0] and len(g.slots) == 1
+
+
+def test_the_fifth_conversation_takes_back_the_oldest_cached_owner_and_a_named_lease_beats_any_of_them():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 70)
+        for token in (2, 3, 4):
+            _turn(lifecycle, [token] * 70)
+        owners = [lease for lease, _ in f.runs]
+        assert len(owners) == 4 and len(f.slots) == 4 and len(lifecycle._cache) == 4
+        _turn(lifecycle, [5] * 70)                     # no match among them: the LRU conversation gives its owner back
+        assert 'drop' in [name for name, _ in f.calls] and len(f.slots) == 4
+        assert owners[0] not in f.slots and owners[1] in f.slots    # the oldest conversation gave its owner back
+
+        lease = lifecycle.create()                     # an explicit lease never waits behind a cached conversation
+        assert len(f.slots) == 4
+        lifecycle.drop(lease)
+        assert len(f.slots) == 3
+
+
+def test_a_named_lease_also_makes_room_on_reset_and_never_fails_while_a_cached_owner_is_idle():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 70)
+        for token in (2, 3, 4):
+            _turn(lifecycle, [token] * 70)
+        oldest = f.runs[0][0]
+        held = lifecycle.create()                      # would be 'no free slots' with the cache off
+        assert oldest not in f.slots and len(f.slots) == 4
+        replaced = lifecycle.reset(held)
+        assert len(f.slots) == 4 and replaced != held
+        lifecycle.drop(replaced)
+        assert len(f.slots) == 3
+
+
+def test_a_cancelled_stateless_run_leaves_nothing_cached():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        session = lifecycle.run(None, [1] * 70, 1)
+        session.event()
+        session.respond('cancel')
+        assert not lifecycle._cache and len(f.slots) == 0 and lifecycle.queue_view()['owners'] == 0
+        assert 'drop' not in [name for name, _ in f.calls]    # S_CANCELLED already took the slot back
+        _turn(lifecycle, [1] * 70)
+        assert f.runs[-1][0] in f.slots and len(f.slots) == 1
+
+
+def test_a_cached_owner_cannot_serve_a_prompt_that_stops_short_of_its_cells_and_the_client_never_sees_that():
+    f = Cached()
+    divergence = [1] * 70 + [4242, 4243]
+    f.refuse = [tuple(divergence)]                     # the engine: no committed prefix and no checkpoint covers this
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 70)
+        cached = f.runs[0][0]
+        before = len(f.calls)
+        run = _turn(lifecycle, divergence)
+        assert [name for name, _ in f.calls[before:]] == ['run', 'drop', 'new', 'run', 'event', 'next', 'finish']
+        assert f.runs[-1][0] is not cached and f.runs[-1][0] in f.slots   # a fresh owner, and the run was accepted
+        assert cached not in f.slots and len(f.slots) == 1          # the owner that could not serve it is gone
+        assert f.runs[-1][1] == tuple(divergence)                    # retried with the same prompt, unchanged
+
+
+def test_a_refusal_that_is_not_about_the_prefix_keeps_the_cached_owner_and_its_cells():
+    f = Cached()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 70)
+        cached = f.runs[0][0]
+        cells = lifecycle.slot_view()[cached.slot]['committed_cells']
+        with pytest.raises(Refused) as caught:
+            lifecycle.run(None, list(range(OWNER_CELLS)), 1)        # a prompt that fills its owner
+        assert caught.value.reason == 'capacity'
+        assert cached in f.slots and lifecycle.slot_view()[cached.slot]['committed_cells'] == cells
+        _turn(lifecycle, [1] * 70 + [9])                             # and that owner is still there to be reused
+        assert f.runs[-1][0] is cached
+
+
+def test_a_cached_run_that_carries_pictures_names_them_again_on_the_owner_it_retries_on():
+    f = Cached()
+    prompt = [1] * 70 + [2] * 10
+    f.refuse = [tuple(prompt)]
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        _turn(lifecycle, [1] * 70, images=[(_IMAGE_ID, 4, 4)])
+        assert f.attachments[0][1] == [(_IMAGE_ID, 4, 4)]
+        run = _turn(lifecycle, prompt, images=[(_IMAGE_ID, 4, 4)])
+        # Named on the owner it was offered, named again on the refused one, named again on the fresh one it ran on.
+        assert [attachment[0] for attachment in f.attachments] == [f.runs[0][0], f.runs[1][0], f.runs[2][0]]
+        assert f.runs[1][0] is f.runs[0][0] and f.runs[2][0] is not f.runs[0][0]
+        assert all(attachment[1] == [(_IMAGE_ID, 4, 4)] for attachment in f.attachments)

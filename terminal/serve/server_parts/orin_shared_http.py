@@ -1049,6 +1049,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             # Which of the engine's four slots this run is on (the lease itself never leaves this process, and a host
             # stand-in whose leases name no slot reports nothing).
             row['slot'] = lifecycle.slot_of(session.lease) if hasattr(lifecycle, 'slot_of') else None
+            # How many cells the engine was asked to read: what this request rendered, or the longer prompt a named
+            # lease's committed ids composed on the worker.  "reading the prompt: N of M" and GET /metrics' prompt
+            # total are only honest against the length the engine was given.
+            if getattr(session, 'submitted_cells', None):
+                metrics.note_prompt_total(row, session.submitted_cells)
             common = {'id': ident, 'created': created, 'model': model}
             from serve.frontend import OutputParser
             # recover=True matches serve's own default ("tool_call_recovery" is on since 0.2.8, see

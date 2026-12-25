@@ -40,6 +40,11 @@ class Assets:
     # --orin-shared-sampling: the engine takes each run's sampling from that run's S_CFG frame.  Off (the default)
     # and the engine has no sampling path: every run draws greedy, exactly as before this switch existed.
     sampling: bool = False
+    # --orin-shared-prefix-cache: a request that names no strata_lease is offered an engine owner this server kept
+    # for that conversation instead of one created for it and dropped when it ends.  Off (the default) and every
+    # stateless request owns a slot for its own length and gives it back, exactly as it always did.  It changes no
+    # engine flag: the reuse decision, and every rule about which cells may be reused, stays the engine's.
+    prefix_cache: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.checkpoints, bool) or
@@ -47,7 +52,7 @@ class Assets:
                 not isinstance(self.checkpoint_min_target, int) or
                 not 1 <= self.checkpoint_interval <= 262144 or not 2 <= self.checkpoint_slots <= 4 or
                 not 1 <= self.checkpoint_min_target <= 262144 or type(self.mtp_batch) is not bool or
-                type(self.sampling) is not bool):
+                type(self.sampling) is not bool or type(self.prefix_cache) is not bool):
             raise ValueError('invalid Orin serving configuration')
         if self.sampling and self.mtp_batch:
             # The sampled-MTP lane names sampling per owner on S_BATCH; it has no S_CFG reader.
@@ -515,6 +520,10 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--orin-shared-sampling', action='store_true',
                         help='let a request name its own sampling (temperature, top_p, top_k, min_p, penalties, seed); '
                              'without it every request draws greedy')
+    parser.add_argument('--orin-shared-prefix-cache', action='store_true',
+                        help='keep an engine owner for a conversation between the stateless requests that name no '
+                             'strata_lease, so the next turn of it can reuse what that owner already committed; '
+                             'without it every such request owns its slot for its own length and gives it back')
     args = parser.parse_args(argv)
     if args.orin_shared_mtp_batch and args.orin_shared_checkpoints:
         parser.error('sampled-MTP batch mode does not support adaptive checkpoints')
@@ -543,7 +552,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     assets = Assets(args.engine, args.pack, args.native, args.ple, args.expert_profile, args.chat_template,
                     args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
                     args.orin_shared_mtp_batch, args.mtp_runtime, args.orin_shared_picture_dir,
-                    args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling)
+                    args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling,
+                    prefix_cache=args.orin_shared_prefix_cache)
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = vision = stderr_drain = handler = None
@@ -610,7 +620,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         client.ready(timeout=1200.)
         if stop.is_set():
             raise InterruptedError
-        lifecycle = Lifecycle(client, queue_limit=16, io_timeout=120.)
+        lifecycle = Lifecycle(client, queue_limit=16, io_timeout=120., prefix_cache=assets.prefix_cache)
 
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
@@ -626,6 +636,15 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                 print('[strata] Orin shared serving sampling lane open: a request that names temperature, top_p, '
                       'top_k, min_p, min_keep, a penalty or a seed hands them to the engine on that run\'s frame, '
                       'and a request that names none draws greedy', flush=True)
+            if assets.prefix_cache:
+                print('[strata] Orin shared serving prefix cache on: a request that names no strata_lease is offered '
+                      'the idle owner this server last saw a matching conversation on, an owner whose committed cells '
+                      'the prompt cannot extend is dropped and the same prompt retried on a fresh one, and a named '
+                      'lease always takes an owner back from the cache first', flush=True)
+                if not assets.checkpoints:
+                    print('[strata] Orin shared serving prefix cache has no checkpoint chain behind it: reuse is the '
+                          'exact one a prompt extends outright, and every trimmed or edited history costs a fresh '
+                          'owner and a full prompt read (--orin-shared-checkpoints)', flush=True)
             if lifecycle_event is not None:
                 try:
                     lifecycle_event('ready', {'host': host, 'port': port, 'model': args.model})
