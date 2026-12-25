@@ -494,6 +494,10 @@ def test_text_binding_supplies_the_renderer_used_by_picture_staging(tmp_path):
     template = Path(__file__).resolve().parent.parent / 'tests/data/qwen4/chat_template.jinja'
     with patch.object(Tokenizer, 'from_gguf', return_value=tokenizer):
         binding = text_binding(SimpleNamespace(native=tmp_path / 'stand-in.gguf', chat_template=template))
+    # the ninth entry is the loaded template itself: its text and capability flags are what GET /props reports, the
+    # way serve reports them from the template it loaded (server.py:10276-10277)
+    assert len(binding) == 9 and binding[8] is not None
+    assert binding[8].source == template.read_text() and binding[8]._is_qwen4 is True
     assert isinstance(binding[1]([{'role': 'user', 'content': 'hello'}]), list)
     rendered, plain = binding[7]([{'role': 'user', 'content': 'hello'}])
     assert isinstance(rendered, str) and isinstance(plain, (tuple, list))

@@ -30,6 +30,16 @@ class _Lease:
         self._owner, self._slot, self._generation = owner, slot, generation
         self._live = True
 
+    @property
+    def slot(self):
+        """Which of the engine's four slots this batch lease holds (read-only, for this process's own reporting)."""
+        return self._slot
+
+    @property
+    def generation(self):
+        """The engine's generation number for this lease."""
+        return self._generation
+
 
 class _Cursor:
     def __init__(self, run, slot, generation):

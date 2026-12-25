@@ -209,6 +209,19 @@ def test_bootstrap_owned_child_and_loopback_http(tmp_path, monkeypatch, host, wi
                 assert b'"content":"hello"' in output and output.endswith(b'data: [DONE]\n\n')
             finally:
                 conn.close()
+            # the read routes a dashboard needs, on the same listener, answered by this start's own record
+            # (the route's JSON is compact, separators=(',',':'), and these markers are read from that shape)
+            for path, marker in (('/metrics', b'"requests":1'), ('/metrics/prometheus', b'llamacpp:'),
+                                 ('/status', b'"busy"'), ('/props', b'"default_generation_settings"'),
+                                 ('/slots', b'"n_ctx"'), ('/api/health', b'"status":"ok"'),
+                                 ('/v1/status', b'"concurrency"'), ('/v1/telemetry', b'"orin-shared-v1"')):
+                probe = http.client.HTTPConnection(expected_host, port, timeout=3.)
+                probe.request('GET', path, None, {'Authorization': 'Bearer test-only'})
+                reply = probe.getresponse()
+                body = reply.read()
+                probe.close()
+                assert reply.status == 200, (path, reply.status, body[:200])
+                assert marker in body, (path, body[:200])
             server.terminate()  # send only to the owned server, not the child/group
             _, error = server.communicate(timeout=5.)
             assert server.returncode == 0, error
@@ -379,3 +392,38 @@ def test_the_serving_start_owns_the_engine_stderr_pipe():
     assert 'stderr=subprocess.PIPE' in src
     assert 'forward_engine_stderr(process, log_commits=engine_log_commits(os.environ))' in src
     assert 'stderr_drain.join(timeout=2.)' in src
+
+def test_hardware_telemetry_and_cors_are_opt_in_and_stay_out_of_the_engine_environment(monkeypatch):
+    for value, expected in (({}, False), ({'STRATA_ORIN_TELEMETRY': ''}, False),
+                            ({'STRATA_ORIN_TELEMETRY': '0'}, False),
+                            ({'STRATA_ORIN_TELEMETRY': 'no'}, False),
+                            ({'STRATA_ORIN_TELEMETRY': '1'}, True),
+                            ({'STRATA_ORIN_TELEMETRY': 'true'}, True),
+                            ({'STRATA_ORIN_TELEMETRY': ' ON '}, True)):
+        assert orin_shared_bootstrap.serving_telemetry(value) is expected
+    monkeypatch.setenv('STRATA_ORIN_TELEMETRY', '1')
+    assert orin_shared_bootstrap.serving_telemetry() is True              # the server's own environment
+    assert 'STRATA_ORIN_TELEMETRY' not in engine_environment(Path.cwd())  # the engine's env stays the closed one
+
+    assert orin_shared_bootstrap.serving_cors_origins({}) == ()           # nothing listed: no CORS header, ever
+    assert orin_shared_bootstrap.serving_cors_origins({'STRATA_ORIN_CORS_ORIGINS': ''}) == ()
+    assert orin_shared_bootstrap.serving_cors_origins(
+        {'STRATA_ORIN_CORS_ORIGINS': ' https://a.example ,https://b.example '}) == ('https://a.example',
+                                                                                     'https://b.example')
+    assert orin_shared_bootstrap.serving_cors_origins({'STRATA_ORIN_CORS_ORIGINS': '*'}) == ('*',)
+    assert 'STRATA_ORIN_CORS_ORIGINS' not in engine_environment(Path.cwd())
+
+
+def test_the_serving_start_builds_its_own_record_and_stops_it_on_the_way_out():
+    # The read routes answer from a record this start owns; a sampler thread left running keeps the process alive.
+    src = (Path(__file__).resolve().parent / 'server_parts' / 'orin_shared_bootstrap.py').read_text()
+    assert 'telemetry=serving_telemetry(os.environ)' in src
+    assert 'cors_origins=serving_cors_origins(os.environ)' in src
+    assert "chat_template=getattr(template, 'source', None)" in src
+    assert "family='qwen4' if getattr(template, '_is_qwen4', False) else None" in src
+    http = (Path(__file__).resolve().parent / 'server_parts' / 'orin_shared_http.py').read_text()
+    assert 'metrics=None, cors_origins=(), chat_template=None, chat_template_caps=None,' in http
+    assert 'Handler.metrics = metrics' in http
+    assert "record = getattr(handler, 'metrics', None)" in src
+    assert 'record.close()' in src
+    assert 'process = client = lifecycle = vision = stderr_drain = handler = None' in src

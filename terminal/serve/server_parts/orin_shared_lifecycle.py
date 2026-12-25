@@ -159,6 +159,41 @@ class Lifecycle:
             record = self._records.get(lease)
             return None if record is None else list(record.ids)
 
+    def queue_view(self):
+        """A read-only look at what this lifecycle is doing, for this process's own reporting (GET /metrics, GET /slots
+        in server_parts/orin_shared_metrics.py): how many calls wait their turn, whether the worker is on one, and how
+        many conversation owners are held against the four the engine has.  It starts nothing and changes nothing.
+        """
+        with self._condition:
+            return {'waiting': len(self._queue), 'worker_busy': self._active is not None,
+                    'owners': len(self._owners), 'owner_limit': 4,
+                    'closed': bool(self._closing or self._failed)}
+
+    def slot_view(self):
+        """One row per engine slot that holds a conversation owner: the engine's generation number for it and how many
+        cells this lifecycle has recorded for it (None mid-run, because acceptance drops the old record and the new
+        one arrives with the run's DONE).  A lease whose client names no slot - a host stand-in - is left out rather
+        than guessed at; an empty slot is simply absent from the mapping.
+        """
+        with self._condition:
+            rows = {}
+            for lease, wire in self._owners.items():
+                slot = getattr(wire, 'slot', None)
+                if type(slot) is not int or not 0 <= slot < 4:
+                    continue
+                record = self._records.get(lease)
+                rows[slot] = {'held': True, 'generation': getattr(wire, 'generation', None),
+                              'committed_cells': None if record is None else len(record.ids)}
+            return rows
+
+    def slot_of(self, lease):
+        """Which of the engine's four slots this lease's conversation sits on, or None.  The lease itself is a
+        capability this process keeps to itself; only the slot number leaves it."""
+        with self._condition:
+            wire = self._owners.get(lease)
+            slot = getattr(wire, 'slot', None) if wire is not None else None
+            return slot if type(slot) is int else None
+
     def _remember(self, lease, record):
         with self._condition:
             self._records[lease] = record
@@ -476,6 +511,12 @@ class _Session:
     def committed(self):
         """The token ids this run committed, or None when they were not collected."""
         return self._tokens if self._accepted else None
+
+    @property
+    def lease(self):
+        """The lease this run is on - the caller's, or this run's own temporary owner - or None before acceptance.
+        Read-only, for this process's own reporting; it is never put in a response body."""
+        return self._key
 
     def _serve(self, cursor, key, ephemeral, cancel, collect=False):
         pending = False

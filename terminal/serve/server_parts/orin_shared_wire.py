@@ -141,6 +141,17 @@ class _Lease:
         self._owner, self._slot, self._generation = owner, slot, generation
         self._live = True
 
+    @property
+    def slot(self):
+        """Which of the engine's four slots this conversation owns.  Read-only, for this process's own reporting
+        (server_parts/orin_shared_lifecycle.slot_view); the frames keep using the private fields."""
+        return self._slot
+
+    @property
+    def generation(self):
+        """The engine's generation number for this lease - the one its S_RUN, S_DONE and S_DROP frames carry."""
+        return self._generation
+
 
 class Client:
     """Own a Popen with binary stdin/stdout pipes. Close it even on abandonment."""

@@ -130,6 +130,24 @@ def engine_log_commits(env=None):
     return str(raw.get('STRATA_ORIN_LOG_COMMITS', '')).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def serving_telemetry(env=None):
+    """STRATA_ORIN_TELEMETRY=1 (or true/yes/on) samples the machine - GPU busy, GPU and system memory, temperature,
+    power, CPU - for GET /metrics and /v1/status, with serve's own sampler on its own thread (serve/telemetry.py).
+    Off unless named: a route that was never asked about the machine reports nothing about it, and no sampler thread
+    starts.  Read from the server's own environment, never passed to the engine."""
+    raw = os.environ if env is None else env
+    return str(raw.get('STRATA_ORIN_TELEMETRY', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def serving_cors_origins(env=None):
+    """STRATA_ORIN_CORS_ORIGINS="https://one.example,https://two.example" lists the browser origins allowed to read
+    this API, as serve's --cors-origin does (server.py:7880-7893); "*" allows every origin.  Unset is nothing: no CORS
+    header is sent for any path, so a page on another machine keeps out of the API.  A cross-origin binding is the
+    operator's choice and the route still needs its key - CORS is not an authentication path."""
+    raw = os.environ if env is None else env
+    return tuple(part.strip() for part in str(raw.get('STRATA_ORIN_CORS_ORIGINS', '')).split(',') if part.strip())
+
+
 def forward_engine_stderr(process, *, log_commits=False, sink=None):
     """Move the engine's stderr to this process's own output line by line, unchanged - except for one class of line:
     the per-commit line the C++ serving loop writes for every block it commits (`strata: Orin serving commit 128
@@ -313,9 +331,11 @@ def text_binding(assets):
 
     render_text, render_prompt = make_renderers(tokenizer, template, tags)
     compose = continuation_composer(tokenizer, render_text, end_ids)
-    # Keep the first seven entries unchanged. Picture staging also needs the un-tokenized renderer, not
-    # render_prompt (which returns token IDs); both must share this tokenizer, template and literal-tag view.
-    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose, tokenizer, tags, render_text
+    # Keep the first eight entries in the order every caller already reads them.  Picture staging also needs the
+    # un-tokenized renderer, not render_prompt (which returns token IDs); both must share this tokenizer, template
+    # and literal-tag view.  The ninth is the loaded template itself, which is what /props reports from.
+    return len(tokenizer.tokens), render_prompt, tokenizer.token_bytes, end_ids, compose, tokenizer, tags, \
+        render_text, template
 
 
 def picture_stager_from_binding(binding, vision, root: Path):
@@ -482,7 +502,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                     args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling)
     stop = threading.Event()
     previous = {}
-    process = client = lifecycle = vision = stderr_drain = None
+    process = client = lifecycle = vision = stderr_drain = handler = None
     picture_root = assets.picture_dir
     result = 1
 
@@ -498,6 +518,9 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         env = engine_environment(args.home, args.library_dir)
         binding = text_binding(assets)
         vocab, render, token_bytes, end_ids, compose = binding[:5]
+        # The template this server renders with: /props reports its text and capability flags, and a Qwen4 template is
+        # what lets /api/health name the family (serve's own rule reads the same flag, server.py:10276-10277).
+        template = binding[8] if len(binding) > 8 else None
         stage_pictures = None
         if picture_root is not None:
             picture_root.mkdir(parents=True, exist_ok=True)
@@ -529,7 +552,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
                                  continuation=compose, picture_stager=stage_pictures, sampling=assets.sampling,
-                                 body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024))
+                                 body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024),
+                                 chat_template=getattr(template, 'source', None),
+                                 chat_template_caps=getattr(template, 'caps', None),
+                                 family='qwen4' if getattr(template, '_is_qwen4', False) else None,
+                                 cors_origins=serving_cors_origins(os.environ),
+                                 telemetry=serving_telemetry(os.environ))
         with OrinListener(args.port, handler, host=args.host) as listener:
             host, port = listener.server_address[:2]
             print(f'[strata] Orin shared serving ready at http://{host}:{port}', flush=True)
@@ -567,6 +595,11 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             result = 1
             print('[strata] Orin shared client cleanup was not confirmed', file=sys.stderr, flush=True)
         finally:
+            # GET /metrics' machine sampler (STRATA_ORIN_TELEMETRY) runs on its own thread; it is stopped with this
+            # process rather than left holding the exit.
+            record = getattr(handler, 'metrics', None)
+            if record is not None:
+                record.close()
             if stderr_drain is not None:
                 # The drain ends when the engine's stderr reaches EOF, which the close above causes.  Waiting a moment
                 # lets the last lines out through this process; a drain still running after that is a daemon thread

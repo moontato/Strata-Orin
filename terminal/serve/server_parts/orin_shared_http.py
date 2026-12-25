@@ -14,8 +14,10 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
+from .orin_shared_metrics import OrinMetrics
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
 
 
@@ -64,10 +66,14 @@ class _Progress:
     the reply, or a key appears in these lines: numbers and phase names only.
     """
 
-    def __init__(self, prompt_tokens, max_new, *, every=_PROGRESS_EVERY_S, out=None, clock=time.time):
+    def __init__(self, prompt_tokens, max_new, *, every=_PROGRESS_EVERY_S, out=None, clock=time.time,
+                 row=None, metrics=None):
         self.prompt_tokens, self.max_new, self.every, self.clock = prompt_tokens, max_new, every, clock
         # `out` is called with one finished line at a time; left alone it prints to stdout as serve does.
         self.out = out if out is not None else (lambda line: print(line, flush=True))
+        # `row`/`metrics` keep this run's live record (server_parts/orin_shared_metrics.py) in step with the lines:
+        # one row is what the lines, GET /metrics and the finished-request history all read, so they cannot drift.
+        self.row, self.metrics = row, metrics
         self.started = self.clock()
         self.last_print = self.started
         self.first_token = None
@@ -105,8 +111,13 @@ class _Progress:
     def first(self):
         if self.first_token is None:
             self.first_token = self.clock()
+            if self.metrics is not None and self.row is not None:
+                self.metrics.first_token(self.row)
 
     def tick(self, generated):
+        # The row and its rate sample move on every step; only the printed line obeys the 1 s cadence.
+        if self.metrics is not None and self.row is not None:
+            self.metrics.step(self.row, phase=self.phase, generated=generated)
         now = self.clock()
         if now - self.last_print < self.every:
             return
@@ -469,7 +480,8 @@ def _turn_digest(messages):
 def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), api_key=None,
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
                    continuation=None, picture_stager=None, sampling=False, progress_every_s=_PROGRESS_EVERY_S,
-                   progress_out=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
+                   progress_out=None, metrics=None, cors_origins=(), chat_template=None, chat_template_caps=None,
+                   telemetry=False, family=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
     """The caller owns a bounded listener, the resident Lifecycle, and readiness.
 
     `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
@@ -479,11 +491,30 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     `sampling` says the engine was started with --orin-shared-sampling, so a run may be given its own S_CFG frame.
     Left False (the default), every sampling control in a request is validated and then ignored and no frame is sent:
     the greedy route the board measured.
+
+    `metrics` is this process's own record of its runs (server_parts/orin_shared_metrics.py); left alone one is built
+    from this route's own facts - the model, the owner's capacity and answer cap, whether a picture lane is wired,
+    whether the engine is up, and the lifecycle's read-only queue and slot views.  It is what GET /metrics,
+    /metrics/prometheus, /status, /v1/status, /v1/telemetry, /props, /slots and /api/health answer from, and every
+    chat run writes its row into it.  `telemetry=True` additionally samples the machine with serve's own sampler
+    (serve/telemetry.py) on its own thread - off by default, so a route that was never asked for hardware reports
+    nothing about the machine.  `cors_origins` behaves as serve's does (server.py:7880-7893): headers only for a /v1/*
+    path and an origin on the list, nothing otherwise.  `chat_template` and `chat_template_caps` are the loaded
+    template's own text and capability flags, reported by /props when the caller has them; they are not invented here.
+    `family` is the model family as the caller knows it (the bootstrap reads it from the template it loaded) and
+    /api/health reports it; unknown is null.
     """
     if not isinstance(model, str) or not model:
         raise ValueError('model required')
     secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
+    origins = tuple(cors_origins or ())
     end = frozenset(eos_ids)
+    metrics = metrics or OrinMetrics(
+        model=model, context=OWNER_CELLS, output_cap=_MAX_OUTPUT, ready=ready,
+        vision=lambda: picture_stager is not None,
+        queue_view=getattr(lifecycle, 'queue_view', None), slot_view=getattr(lifecycle, 'slot_view', None),
+        chat_template=chat_template, chat_template_caps=chat_template_caps, telemetry=telemetry, family=family)
+    metrics.api_key = bool(api_key)
 
     def accepts_keyword(callback, keyword):
         if callback is None:
@@ -518,9 +549,37 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             self.send_response(status)
             self.send_header('Content-Type', mime)
             self.send_header('Connection', 'close')
+            self._cors()
             for key, val in headers:
                 self.send_header(key, val)
             self.end_headers()
+
+        def _cors(self):
+            """serve's rule, unchanged (server.py:7880-7887): CORS headers only for an API path (/v1/*) and only for an
+            origin the config lists - nothing otherwise, so a browser keeps every other page away from the API.
+            """
+            if not origins or not urlsplit(self.path).path.startswith('/v1/'):
+                return
+            origin = (self.headers.get('Origin') or '').rstrip('/')
+            if '*' in origins:
+                allow = '*'
+            elif origin and origin in origins:
+                allow = origin
+                self.send_header('Vary', 'Origin')
+            else:
+                return
+            self.send_header('Access-Control-Allow-Origin', allow)
+            self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+            asked = self.headers.get('Access-Control-Request-Headers')
+            self.send_header('Access-Control-Allow-Headers',
+                             asked or 'Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta')
+            self.send_header('Access-Control-Max-Age', '600')
+
+        def _text(self, status, body: str):
+            data = body.encode()
+            from serve.prometheus import CONTENT_TYPE
+            self._start(status, CONTENT_TYPE, [('Content-Length', str(len(data)))])
+            self.wfile.write(data)
 
         def _json(self, status, value):
             data = json.dumps(value, separators=(',', ':')).encode()
@@ -564,17 +623,68 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             self._error(401, 'Unauthorized', 'authentication_error')
             return False
 
+        def do_OPTIONS(self):
+            # a CORS preflight: no credentials come with it, so no API key, and it carries no data (server.py:7888)
+            self._started = self.close_connection = True
+            self.send_response(204)
+            self._cors()
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
         def do_GET(self):
             try:
-                if not self._authorized():
-                    return
-                if self.path in ('/health', '/ready', '/v1/health'):
+                path = urlsplit(self.path).path.rstrip('/') or '/'
+                if path in ('/health', '/ready', '/v1/health'):
+                    if not self._authorized():
+                        return
                     available = ready()
                     self._json(200 if available else 503, {'status': 'ready' if available else 'unavailable'})
-                elif self.path == '/v1/models':
-                    data = [{'id': model, 'object': 'model', 'owned_by': 'strata',
-                             'context_length': OWNER_CELLS, 'limit': {'context': OWNER_CELLS, 'output': _MAX_OUTPUT}}]
-                    self._json(200, {'object': 'list', 'data': data if ready() else []})
+                    return
+                # Every read route below is gated on the key, including /api/health: serve answers /health to anyone
+                # (server.py:8266), this lane answers nothing to an unauthenticated reader, and says so here rather
+                # than quietly following serve.
+                if not self._authorized():
+                    return
+                if path == '/api/health':
+                    self._json(200, metrics.health())
+                elif path == '/metrics':
+                    from serve import prometheus
+                    if prometheus.wants_prometheus(self.headers.get('Accept', ''), urlsplit(self.path).query):
+                        self._text(200, prometheus.render(metrics.metrics(), metrics.latencies()))
+                    else:
+                        # the last 12 finished requests; `?requests=all` every one kept (serve.py:8047-8048, #35)
+                        self._json(200, metrics.metrics(all_requests='requests=all' in self.path))
+                elif path == '/metrics/prometheus':
+                    self._text(200, metrics.prometheus())
+                elif path == '/status':
+                    self._json(200, metrics.status_view())
+                elif path == '/v1/status':
+                    self._json(200, metrics.v1_status())
+                elif path == '/v1/telemetry':
+                    self._json(200, metrics.telemetry_view())
+                elif path == '/props':
+                    asked = (parse_qs(urlsplit(self.path).query).get('model') or [model])[0]
+                    props = metrics.props(asked)
+                    if props is None:
+                        self._error(404, 'model not found')
+                    else:
+                        self._json(200, props)
+                elif path == '/slots':
+                    self._json(200, metrics.slots() if ready() else [])
+                elif path in ('/v1/models', '/models') or path.startswith(('/v1/models/', '/models/')):
+                    data = metrics.models() if ready() else []
+                    if path in ('/v1/models', '/models'):
+                        self._json(200, {'object': 'list', 'data': data})
+                    else:                   # OpenAI's model retrieve (serve.py:8330-8341, #5460)
+                        head = '/v1/models/' if path.startswith('/v1/models/') else '/models/'
+                        want = unquote(path[len(head):])
+                        item = next((m for m in data if m['id'] == want), None)
+                        if item is None:
+                            self._json(404, {'error': {'message': f"The model '{want}' does not exist",
+                                                       'type': 'invalid_request_error', 'param': 'model',
+                                                       'code': 'model_not_found'}})
+                        else:
+                            self._json(200, item)
                 else:
                     self._error(404, 'Not found')
             except OSError:
@@ -893,23 +1003,34 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     submitted = composed
                     return composed
             # serve's [strata] progress lines for this run: the clock starts here, where serve starts its status row
-            # (server.py:6683), one step before the engine call, so the queue and the prompt read are both in it.
-            progress = _Progress(len(prompt), max_new, every=progress_every_s, out=progress_out)
+            # (server.py:6683), one step before the engine call, so the queue and the prompt read are both in it.  The
+            # row is the same record GET /metrics reads live and later reads as one finished request.
+            row = metrics.begin(prompt_tokens=len(prompt), max_new=max_new)
+            progress = _Progress(len(prompt), max_new, every=progress_every_s, out=progress_out,
+                                 row=row, metrics=metrics)
             try:
                 session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
                                         prepare=prepare, collect=lease is not None, images=images,
                                         sampling=wanted)
             except Refused as exc:
+                # A run the engine never accepted: not a finished request, and not in the totals.
+                metrics.abandon(row)
                 if exc.reason == 'capacity':
                     return self._error(413, 'Request exceeds available context capacity')
                 if exc.reason == 'prefix':
                     return self._error(409, 'Prompt does not extend the committed lease history')
                 return self._error(400, 'Request refused by engine')
             except ValueError:
+                metrics.abandon(row)
                 return self._error(404, 'Invalid lease')
             except (RuntimeError, TimeoutError):
+                metrics.abandon(row)
                 return self._error(503, 'Engine unavailable', 'server_error')
             ident, created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
+            row['id'] = ident
+            # Which of the engine's four slots this run is on (the lease itself never leaves this process, and a host
+            # stand-in whose leases name no slot reports nothing).
+            row['slot'] = lifecycle.slot_of(session.lease) if hasattr(lifecycle, 'slot_of') else None
             common = {'id': ident, 'created': created, 'model': model}
             from serve.frontend import OutputParser
             # recover=True matches serve's own default ("tool_call_recovery" is on since 0.2.8, see
@@ -1009,7 +1130,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 written = 0
                 with session:
                     if cancel.is_set():
-                        progress.done(written, 'cancel', True)
+                        progress.done(row['generated'], 'cancel', True)
+                        metrics.finish(row, finish='cancel', generated=row['generated'])
                         return
                     if stream:
                         self._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
@@ -1018,7 +1140,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     arrival = time.perf_counter()
                     while event.kind not in ('done', 'cancelled'):
                         if cancel.is_set():
-                            progress.done(written, 'cancel', True)
+                            progress.done(row['generated'], 'cancel', True)
+                            metrics.finish(row, finish='cancel', generated=row['generated'])
                             return
                         action = 'next'
                         if event.kind == 'token':
@@ -1050,7 +1173,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         event = session.respond(action)
                         arrival = time.perf_counter()
                     if event.kind == 'cancelled' or cancel.is_set():
-                        progress.done(written, 'cancel', True)
+                        progress.done(row['generated'], 'cancel', True)
+                        metrics.finish(row, finish='cancel', generated=row['generated'])
                         return
                     if stop_hit:
                         parse_text('', final=True)
@@ -1084,6 +1208,18 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     'decode_ms': (arrival - t_first) * 1000.0,
                     'reused': event.reused, 'prompt_read': event.prompt - (event.reused or 0),
                     'generated': event.generated, 'finish': finish}) if t_first is not None else None
+                # This run's record: the cells the engine read and already held, the tokens it wrote, the tokens it
+                # wrote while thinking, the two spans the route's own clock measured, and what the parser had to read
+                # as text (parser.unread) or repair (parser.notes), which is what serve adds to its totals
+                # (server.py:7205, 7215).  Written before the reply leaves, so a client that drops the connection
+                # mid-write still leaves a finished request behind.
+                metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
+                               generated=event.generated, reasoning_tokens=reasoning_tokens,
+                               prompt_ms=None if timings is None else timings.get('prompt_ms'),
+                               decode_ms=None if timings is None else timings.get('decode_ms'),
+                               first_engine_token_s=None if t_first is None else t_first - t_start, timings=timings,
+                               unread=getattr(parser, 'unread', 0) or 0,
+                               args_repaired=len(getattr(parser, 'notes', None) or ()))
                 if stream:
                     last = {**common, 'object': 'chat.completion.chunk',
                             'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}],
@@ -1108,13 +1244,19 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         body['timings'] = timings     # openai_api.openai_collect answers with it the same way
                     self._json(200, body)
             except OSError:
+                # The reply stopped reaching the client.  The run itself ended when the session was left, which is a
+                # cancel; if the record was already written (a failure after the last byte) nothing is added.
+                metrics.finish(row, finish='cancel', generated=row['generated'])
                 self.close_connection = True
             except (RuntimeError, TimeoutError, ValueError):
                 if cancel.is_set():
+                    metrics.finish(row, finish='cancel', generated=row['generated'])
                     return
+                metrics.finish(row, finish='error', generated=row['generated'])
                 if stream and self._started:
                     self._sse_json({'error': {'message': 'Generation failed', 'type': 'server_error'}})
                 elif not self._started:
                     self._error(503, 'Generation failed', 'server_error')
 
+    Handler.metrics = metrics        # the caller's way to stop what this record keeps running (the machine sampler)
     return Handler

@@ -147,10 +147,12 @@ def serving_sampling():
     thread.join()
 
 
-def request(server, method, path, value=None, auth=True):
+def request(server, method, path, value=None, auth=True, headers=None):
     conn = http.client.HTTPConnection(*server.server_address, timeout=4)
     body = json.dumps(value).encode() if value is not None else None
-    headers = {"Content-Type": "application/json"}
+    headers = dict(headers) if headers else {"Content-Type": "application/json"}
+    if 'Content-Type' not in headers:
+        headers.setdefault("Content-Type", "application/json")
     if body is not None:
         headers["Content-Length"] = str(len(body))
     if auth:
@@ -1569,3 +1571,354 @@ def test_progress_lines_never_carry_prompt_reply_or_keys(serving_logged):
     joined = '\n'.join(lines)
     assert 'secret' not in joined and 'hello' not in joined and 'hi' not in joined
     assert all(line.startswith('[strata] ') for line in lines)
+
+
+# --------------------------------------------------------------------------------- the read routes (dashboard parity)
+
+def _read_route(*, cors_origins=(), api_key='secret', chat_template='template {{ . }}'):
+    """The route with its record wired the way the bootstrap wires it, on a stand-in wire."""
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1, 2],
+                             token_bytes=lambda token: wire.token_data[token], eos_ids={12}, api_key=api_key,
+                             request_timeout=2, body_limit=4096, cors_origins=cors_origins, family='qwen4',
+                             chat_template=chat_template, chat_template_caps={'tools': True})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, wire, lifecycle, handler, thread
+
+
+@pytest.fixture
+def reading():
+    server, wire, lifecycle, handler, thread = _read_route()
+    yield server, wire, handler.metrics
+    server.shutdown()
+    server.server_close()
+    lifecycle.close()
+    thread.join()
+    handler.metrics.close()
+
+
+def get(server, path, auth=True, **headers):
+    return request(server, 'GET', path, auth=auth, headers=headers)
+
+
+def json_get(server, path, **headers):
+    status, raw_headers, raw = get(server, path, **headers)
+    return status, json.loads(raw)
+
+
+def test_metrics_answer_from_the_route_s_own_record(reading):
+    server, wire, metrics = reading
+    from server_parts.orin_shared_metrics import SLOT_LIMIT
+    before = metrics.metrics()
+    assert before['live']['state'] == 'idle' and before['requests'] == []
+    assert set(before) == {'engine', 'live', 'requests', 'conversation_cache', 'requests_kept', 'totals',
+                           'hardware', 'hardware_static', 'history', 'time'}
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=8))[0] == 200
+
+    status, body = json_get(server, '/metrics')
+    assert status == 200
+    assert body['engine'] == {'model': 'test-model', 'max_context': OWNER_CELLS, 'images': False, 'loaded': True,
+                              'gen': None, 'prefill_position': False, 'output_cap': MAX_OUTPUT_TOKENS,
+                              'owners_held': 0, 'owners_limit': SLOT_LIMIT}
+    totals = body['totals']
+    assert totals['requests'] == 1 and totals['prompt_tokens'] == 2 and totals['output_tokens'] == 2
+    assert totals['reused'] == 0 and totals['drafts_offered'] == 0 and totals['drafts_accepted'] == 0
+    # both spans are this process's own clock, in milliseconds; on a stand-in wire the tokens land in the same
+    # instant a real engine would take milliseconds over, so only their sum is a fact here
+    assert totals['prompt_ms'] >= 0 and totals['decode_ms'] >= 0 and totals['prompt_ms'] + totals['decode_ms'] > 0
+    one = body['requests'][0]
+    assert one['finish'] == 'stop' and one['reasoning_tokens'] == 0 and one['prompt_read'] == 2
+    assert one['first_engine_token_s'] is not None and one['id'].startswith('chatcmpl-')
+    assert one['decode_tok_s'] is None      # 2 tokens with no measurable decode span: no rate is claimed
+    assert one['drafts_offered'] is None
+    assert body['conversation_cache'] == {'enabled': False, 'budget_mib': None, 'slots': None, 'requests': 1,
+                                          'requests_reused': 0, 'reused_tokens': 0, 'prompt_tokens': 2,
+                                          'last_reused': 0, 'last_prompt': 2}
+    assert body['hardware'] == {} and body['hardware_static'] == {} and body['history'] == {}
+    assert body['requests_kept'] == 1 and body['live']['phase'] is None
+
+
+def test_metrics_report_the_run_while_it_is_on_the_wire(reading):
+    server, wire, metrics = reading
+    wire.next_gate = threading.Event()
+    done = threading.Thread(target=lambda: request(server, 'POST', '/v1/chat/completions', payload(stream=True)),
+                            daemon=True)
+    done.start()
+    try:
+        assert wire.entered.wait(2)                       # one token out, the run held on the wire
+        status, body = json_get(server, '/metrics')
+        live = body['live']
+        assert status == 200 and live['state'] == 'generating' and live['running'] == 1
+        assert live['phase'] == 'answering' and live['generated'] == 1 and live['prompt_tokens'] == 2
+        assert live['max_tokens'] == 256 and live['queued'] == 0          # the request's own cap
+        assert live['prompt_read'] is None and live['prefill_tok_s_mean'] is None
+        assert live['reused'] is None                     # DONE has not arrived yet
+        assert [row['state'] for row in live['slots']] == ['idle'] * 4   # stand-in leases name no slot
+        assert all(row['held'] is False for row in live['slots'])
+        assert live['outside_slots'] == 0
+        _, status_body = json_get(server, '/status')
+        assert status_body['busy'] is True and status_body['phase'] == 'answering' and status_body['generated'] == 1
+        assert 'started' not in status_body and 'first_token' not in status_body
+        _, v1 = json_get(server, '/v1/status')
+        assert v1['activity']['in_flight'] == 1 and v1['loaded'] is True
+    finally:
+        wire.next_gate.set()
+    done.join(4)
+    assert metrics.metrics()['live']['state'] == 'idle'
+    assert metrics.metrics()['totals']['requests'] == 1
+
+
+def test_metrics_text_and_prometheus_routes_serve_s_own_formats(reading):
+    from serve import prometheus
+    server, wire, metrics = reading
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=8))[0] == 200
+    status, headers, raw = get(server, '/metrics', **{'Accept': 'text/plain'})
+    text = raw.decode()
+    assert status == 200 and headers['Content-Type'] == prometheus.CONTENT_TYPE
+    assert text.startswith('# HELP vllm:num_requests_running')
+    assert 'vllm:request_success_total{model_name="test-model"} 1' in text
+    assert 'vllm:e2e_request_latency_seconds_count{model_name="test-model"} 1' in text
+    assert 'strata:totals_prompt_seconds_total{model_name="test-model"}' in text
+    assert 'strata:live_state{model_name="test-model",state="idle"} 1' in text
+    status, headers, raw = get(server, '/metrics?format=prometheus')
+    assert status == 200 and headers['Content-Type'] == prometheus.CONTENT_TYPE
+    assert raw.decode().startswith('# HELP vllm:num_requests_running')
+    status, headers, raw = get(server, '/metrics')       # the Monitor tab's JSON is unchanged
+    assert status == 200 and headers['Content-Type'] == 'application/json'
+    assert json.loads(raw)['totals']['requests'] == 1
+    status, headers, raw = get(server, '/metrics?requests=all')
+    assert len(json.loads(raw)['requests']) == 1
+    status, headers, raw = get(server, '/metrics/prometheus')
+    text = raw.decode()
+    assert status == 200 and headers['Content-Type'] == prometheus.CONTENT_TYPE
+    assert 'llamacpp:prompt_tokens_total 2' in text and 'llamacpp:tokens_predicted_total 2' in text
+    assert 'llamacpp:requests_processing 0' in text and 'llamacpp:requests_deferred 0' in text
+    assert 'strata:requests_total 1' in text and 'strata:drafts_offered_total 0' in text
+    assert 'strata:conversation_cache' not in text       # no cache log to poll on this lane
+    # the two throughput gauges are averages over the window between two scrapes
+    assert 'llamacpp:prompt_tokens_seconds' in text
+    assert 'llamacpp:prompt_tokens_seconds 0' in get(server, '/metrics/prometheus')[2].decode()
+
+
+def test_status_v1_status_and_telemetry_routes(reading):
+    server, wire, metrics = reading
+    status, body = json_get(server, '/status')
+    assert status == 200 and body == {'busy': False, 'queued': 0}
+    status, body = json_get(server, '/v1/status')
+    assert status == 200
+    assert body['service'] == 'strata' and body['model'] == 'test-model' and body['loaded'] is True
+    assert body['auto_load'] is False and body['vram'] == {'elastic': False}
+    assert body['concurrency'] == {'serving': 1, 'requested': 1, 'owners': 4, 'owners_held': 0}
+    assert body['dialects'] == ['/v1/chat/completions']
+    assert body['structured_output'] == {'formats': [], 'method': 'none', 'constrained_decoding': False,
+                                         'stream_buffered': True}
+    assert body['vision'] == {'enabled': False, 'available': False, 'error': None}
+    assert body['machine']['gpu'] is None and body['machine']['ram'] is None
+    assert body['last_timings'] is None and body['activity']['last_request_at'] is None
+    status, body = json_get(server, '/v1/telemetry')
+    assert status == 200 and body['schema_version'] == 1 and body['source'] == 'orin-shared-v1'
+    assert body['work']['slots_requested'] == 4 and body['work']['max_queue'] is None
+    assert body['model']['id'] == 'test-model' and body['model']['context'] == OWNER_CELLS
+    assert body['rates']['prefill_tok_s'] is None
+    assert body['instance']['server'] == 'strata'
+
+
+def test_props_slots_health_and_model_routes(reading):
+    from server_parts.orin_shared_wire import SAMPLING_DEFAULTS
+    server, wire, metrics = reading
+    status, props = json_get(server, '/props')
+    assert status == 200
+    assert props['default_generation_settings']['n_ctx'] == OWNER_CELLS
+    params = props['default_generation_settings']['params']
+    assert params['temperature'] == SAMPLING_DEFAULTS['temperature'] and params['top_k'] == 0
+    assert params['repeat_penalty'] == SAMPLING_DEFAULTS['penalty_repeat']
+    assert params['penalty_last_n'] == SAMPLING_DEFAULTS['penalty_last_n']
+    assert params['n_predict'] == MAX_OUTPUT_TOKENS
+    assert props['total_slots'] == 4 and props['model_alias'] == 'test-model'
+    assert props['chat_template'] == 'template {{ . }}' and props['chat_template_caps'] == {'tools': True}
+    assert props['modalities'] == {'vision': False} and props['models_autoload'] is False
+    assert props['is_sleeping'] is False and 'build_info' not in props
+    assert get(server, '/props?model=other-model')[0] == 404
+    assert get(server, '/props?model=test-model')[0] == 200
+
+    status, slots = json_get(server, '/slots')
+    assert status == 200 and [row['id'] for row in slots] == [0, 1, 2, 3]
+    assert all(row['n_ctx'] == OWNER_CELLS and row['is_processing'] is False and row['n_prompt_tokens'] == 0
+               and row['held'] is False and row['generation'] is None for row in slots)
+
+    status, health = json_get(server, '/api/health')
+    assert status == 200 and health == {'status': 'ok', 'max_context': OWNER_CELLS, 'model': 'test-model',
+                                        'family': 'qwen4', 'images': False, 'api_key': True,
+                                        'image_generation': False, 'loaded': True, 'service': 'strata'}
+    status, health = json_get(server, '/health')
+    assert status == 200 and health == {'status': 'ready'}
+
+    for path in ('/v1/models', '/models'):
+        status, body = json_get(server, path)
+        assert status == 200 and body['object'] == 'list' and len(body['data']) == 1
+        model = body['data'][0]
+        assert model['id'] == 'test-model' and model['max_model_len'] == OWNER_CELLS
+        assert model['limit'] == {'context': OWNER_CELLS, 'output': MAX_OUTPUT_TOKENS}
+        assert model['meta']['llamaswap']['max_output_tokens'] == MAX_OUTPUT_TOKENS
+        assert model['status'] == {'value': 'loaded'}
+    status, model = json_get(server, '/v1/models/test-model')
+    assert status == 200 and model['id'] == 'test-model'
+    status, model = json_get(server, '/models/test-model')
+    assert status == 200 and model['id'] == 'test-model'
+    status, body = json_get(server, '/v1/models/nope')
+    assert status == 404 and body['error']['code'] == 'model_not_found' and body['error']['param'] == 'model'
+
+
+def test_every_read_route_is_gated_on_the_key(reading):
+    server, wire, metrics = reading
+    for path in ('/metrics', '/metrics/prometheus', '/status', '/v1/status', '/v1/telemetry', '/props', '/slots',
+                 '/api/health', '/models', '/v1/models', '/v1/models/test-model', '/health', '/ready', '/v1/health'):
+        assert get(server, path, auth=False)[0] == 401, path
+    # a CORS preflight carries no credentials (server.py:7888), so it is answered without a key - and with no data
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    conn.request('OPTIONS', '/v1/chat/completions', None, {'Origin': 'https://ui.example'})
+    reply = conn.getresponse()
+    body = reply.read()
+    conn.close()
+    assert reply.status == 204 and body == b'' and reply.headers['Content-Length'] == '0'
+    assert 'Access-Control-Allow-Origin' not in reply.headers       # nothing listed, nothing allowed
+
+
+def test_cors_headers_follow_serve_s_rule_only_for_a_listed_origin_on_an_api_path():
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda m: [1, 2],
+                             token_bytes=lambda token: b'x', eos_ids={12}, api_key='secret', request_timeout=2,
+                             cors_origins=('https://ui.example',))
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, _ = get(server, '/v1/models', **{'Origin': 'https://ui.example'})
+        assert status == 200 and headers['Access-Control-Allow-Origin'] == 'https://ui.example'
+        assert headers['Vary'] == 'Origin' and headers['Access-Control-Max-Age'] == '600'
+        assert headers['Access-Control-Allow-Methods'] == 'GET, POST, OPTIONS'
+        assert 'Authorization' in headers['Access-Control-Allow-Headers']
+        # an origin that is not listed gets no CORS header, and a non-API path never gets one
+        assert 'Access-Control-Allow-Origin' not in get(server, '/v1/models',
+                                                        **{'Origin': 'https://other.example'})[1]
+        assert 'Access-Control-Allow-Origin' not in get(server, '/props', **{'Origin': 'https://ui.example'})[1]
+        conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+        conn.request('OPTIONS', '/v1/chat/completions', None, {'Origin': 'https://ui.example',
+                                                               'Access-Control-Request-Headers': 'X-Test'})
+        reply = conn.getresponse()
+        reply.read()
+        assert reply.status == 204 and reply.headers['Access-Control-Allow-Origin'] == 'https://ui.example'
+        assert reply.headers['Access-Control-Allow-Headers'] == 'X-Test'
+        conn.close()
+        # a POST reply carries the same headers, and a chat request still needs its key
+        status, headers, _ = request(server, 'POST', '/v1/chat/completions', payload(),
+                                     headers={'Origin': 'https://ui.example'})
+        assert status == 200 and headers['Access-Control-Allow-Origin'] == 'https://ui.example'
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_a_refused_run_is_not_a_finished_request_and_a_cancelled_one_is(reading):
+    server, wire, metrics = reading
+    wire.capacity_refusal = True
+    assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 413
+    wire.capacity_refusal = False
+    totals = metrics.metrics()['totals']
+    assert totals['requests'] == 0 and totals['refusals'] == 1 and totals['prompt_tokens'] == 0
+    assert metrics.metrics()['requests'] == [] and metrics.metrics()['live']['state'] == 'idle'
+    # A request the route turned away before it asked for a run leaves no record either.
+    assert request(server, 'POST', '/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}],
+                                                            'response_format': {'type': 'json_object'}})[0] == 400
+    assert metrics.metrics()['totals']['requests'] == 0 and metrics.metrics()['live']['state'] == 'idle'
+
+    # A run the client dropped: the watcher cancels it and the record says so, once.
+    wire.next_gate = threading.Event()
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    try:
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload(stream=True)),
+                     {'Authorization': 'Bearer secret'})
+        reply = conn.getresponse()
+        assert reply.status == 200 and wire.entered.wait(2)
+        reply.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        reply.close()
+        time.sleep(.12)                      # the 50 ms watcher sees the EOF
+        wire.next_gate.set()
+        assert wire.cancelled.wait(2)
+    finally:
+        wire.next_gate.set()
+        conn.close()
+    history = metrics.metrics()['requests']
+    assert len(history) == 1 and history[0]['finish'] == 'cancel'
+    totals = metrics.metrics()['totals']
+    assert totals['cancels'] == 1 and totals['requests'] == 1 and totals['prompt_tokens'] == 2
+    assert metrics.metrics()['live']['state'] == 'idle' and not wire.live
+
+
+def test_the_record_and_the_progress_lines_describe_the_same_run(reading, tmp_path):
+    lines = []
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda m: [1, 2],
+                             token_bytes=lambda token: wire.token_data[token], eos_ids={12}, api_key='secret',
+                             request_timeout=2, progress_every_s=0.0, progress_out=lines.append)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=8))[0] == 200
+        record = handler.metrics.metrics()['requests'][0]
+        assert record['finish'] == 'stop' and record['output_tokens'] == 2 and record['prompt_tokens'] == 2
+        assert record['finish'] in lines[-1]                                  # the done line names the same finish
+        assert record['reasoning_tokens'] == 0 and record['reused'] == 0
+        assert handler.metrics.metrics()['totals']['requests'] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_a_closed_engine_is_reported_by_the_read_routes():
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda m: [1, 2],
+                             token_bytes=lambda token: b'x', eos_ids={12}, api_key='secret', request_timeout=2,
+                             ready=lambda: False)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert get(server, '/health')[0] == 503 and get(server, '/ready')[0] == 503
+        assert json_get(server, '/v1/models')[1]['data'] == [] and json_get(server, '/models')[1]['data'] == []
+        assert get(server, '/slots')[2] == b'[]'
+        assert json_get(server, '/v1/status')[1]['loaded'] is False
+        assert json_get(server, '/api/health')[1]['loaded'] is False
+        assert json_get(server, '/metrics')[1]['live']['state'] == 'unloaded'
+        assert json_get(server, '/metrics')[1]['engine']['loaded'] is False
+        assert json_get(server, '/props')[1]['is_sleeping'] is True
+        assert 'strata:model_loaded 0' in get(server, '/metrics/prometheus')[2].decode()
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_query_strings_do_not_change_which_route_answers(reading):
+    server, wire, metrics = reading
+    assert get(server, '/v1/models?x=1')[0] == 200
+    assert get(server, '/metrics?x=1')[0] == 200
+    assert get(server, '/v1/models/')[0] == 200
+    assert json_get(server, '/v1/models/test-model?x=1')[1]['id'] == 'test-model'
+    assert get(server, '/nope?x=1')[0] == 404
+    assert get(server, '/metrics/prometheus?x=1')[0] == 200
