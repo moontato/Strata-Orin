@@ -50,6 +50,10 @@ inline bool launch_arguments(int argc, char* const* argv, CheckpointLaunch* chec
         {"--temperature", "0"}, {"--pcie-mode", "direct"}, {"--pcie-frac", "1"}, {"--adapt-swaps", "0"},
         {"--suffix-draft", "0"}, {"--lookup-chain", "0"}, {"--vram-reserve-mib", "8192"},
         {"--prompt-cache", "0"}, {"--conversation-cache-mib", "0"}, {"--conversation-cache-slots", "0"},
+        // The n-gram table is read from SSD, named explicitly rather than left to the default: an explicit --ple-io
+        // wins over the auto residency policy (src/program/generate.cpp:7092 `!o.ple_io_explicit`), so nothing locks
+        // the table into RAM on a lane whose resident INT8 KV pool is 1,048,576 cells.
+        {"--ple-io", "direct"},
     };
     std::array<bool, sizeof(profile) / sizeof(profile[0])> seen{};
     CheckpointLaunch parsed;

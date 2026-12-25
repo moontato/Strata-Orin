@@ -187,7 +187,9 @@ static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         void* state_base = qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest);
         const QsaState* rope = j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0];
-        const uint64_t layer_bytes = 2ull * 524288 * g.n_head_kv * g.head_dim * 33 / 32;
+        // The payload is one layer's stride per QSA layer, and the stride is the same figure the payload total below
+        // is built from, over the same cell count the pool hands out.
+        const uint64_t layer_bytes = 2ull * strata::core::kOrinSharedKvCells * g.n_head_kv * g.head_dim * 33 / 32;
         const uint64_t initialized = shared_q8
             ? qsa_shared_q8_state_init(g, max_cells, state_base, s.qsa_states[s.qsa_ord0 + j], rope,
                                        static_cast<uint8_t*>(shared_q8) + (uint64_t) j * layer_bytes)
@@ -260,7 +262,8 @@ bool orin_shared_compatible(const ModelGeometry& g, int64_t max_cells, int64_t k
 }  // namespace
 
 uint64_t orin_shared_q8_payload_bytes(const ModelGeometry& g) {
-    return orin_q4_lite(g) ? 5536481280ull : 0;
+    // cells x the per-cell figure the pool was measured with, in include/strata/core/orin_shared_q8.hpp
+    return orin_q4_lite(g) ? strata::core::kOrinSharedQ8PayloadBytes : 0;
 }
 uint64_t session_shared_q8_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
     if (!orin_shared_compatible(g, max_cells, k)) return 0;

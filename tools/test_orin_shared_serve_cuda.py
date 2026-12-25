@@ -335,7 +335,7 @@ int main(int argc, char** argv) {
                                      "S_FINISH 1 1\nS_QUIT\n");
         std::ostringstream greedy_out;
         assert(pump(greedy_in, greedy_out, a, logical, 100, 512) == Status::quit);
-        assert(greedy_out.str() == "S_READY 1 4 524288 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\n"
+        assert(greedy_out.str() == "S_READY 1 4 1048576 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\n"
                                    "S_POLL 1 1\nS_T 1 1 4\nS_DONE 1 1 2 0 1 3\nS_BYE\n");
         assert(installed.size() == 1 && installed[0].slot == 1 && installed[0].prompt_cells == 2 &&
                installed[0].greedy && installed[0].penalty_last_n == 0);
@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
         assert(pump(sampled_in, sampled_out, a, logical, 100, 512) == Status::quit);
         // One extra frame: the S_CFG reply.  The two runs around it answer with the frames they always did - the
         // second run of the same lease is greedy again because the frame configured the first run only.
-        assert(sampled_out.str() == "S_READY 1 4 524288 262144\nS_NEW 2 1\nS_CFG 2 1\nS_ACCEPT 2 1\nS_POLL 2 1\n"
+        assert(sampled_out.str() == "S_READY 1 4 1048576 262144\nS_NEW 2 1\nS_CFG 2 1\nS_ACCEPT 2 1\nS_POLL 2 1\n"
                                     "S_POLL 2 1\nS_POLL 2 1\nS_T 2 1 5\nS_DONE 2 1 2 0 1 3\nS_ACCEPT 2 1\n"
                                     "S_POLL 2 1\nS_T 2 1 8\nS_DONE 2 1 3 3 1 4\nS_BYE\n");
         // The frame carries no prompt; each run's admission carries its own.
@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
         std::istringstream penalty_in("S_NEW 3\nS_CFG 3 1 7 0 40 1 0 1 64 1.3 0 0\nS_QUIT\n");
         std::ostringstream penalty_out;
         assert(pump(penalty_in, penalty_out, a, logical, 100, 512) == Status::quit);
-        assert(penalty_out.str() == "S_READY 1 4 524288 262144\nS_NEW 3 1\nS_ERR invalid_request\nS_BYE\n");
+        assert(penalty_out.str() == "S_READY 1 4 1048576 262144\nS_NEW 3 1\nS_ERR invalid_request\nS_BYE\n");
         assert(installed.size() == 4);
         return 0;
     }

@@ -30,7 +30,7 @@ def need(value):
     if actual != value:
         raise RuntimeError(repr((actual, value)))
 
-send('S_READY 1 4 524288 262144')
+send('S_READY 1 4 1048576 262144')
 need('S_NEW 0'); send('S_NEW 0 1')
 need('S_RUN 0 1 2 4,5'); send('S_ACCEPT 0 1')
 for _ in range(3):
@@ -241,7 +241,7 @@ def run(slot, generation):
     send('S_T %d %d 7' % (slot, generation)); need('S_FINISH %d %d' % (slot, generation))
     send('S_DONE %d %d 2 0 2 4' % (slot, generation))
 
-send('S_READY 1 4 524288 262144')
+send('S_READY 1 4 1048576 262144')
 # A request that names temperature and a seed: the frame names them in the engine's own order, before that run.
 need('S_NEW 0'); send('S_NEW 0 1')
 need('S_CFG 0 1 7 0.7 0 1 0 1 0 1 0 0'); send('S_CFG 0 1')

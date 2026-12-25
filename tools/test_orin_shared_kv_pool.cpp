@@ -27,9 +27,9 @@ static void finish(Pool& p, Ticket t) {
 }
 static void defaults_and_geometry() {
     Pool p;
-    assert(p.geometry().physical == 524288 && p.geometry().per_slot == 262144 && p.geometry().block == 4);
-    assert(p.physical_page_count() == 131072 && p.usable_physical_cells() == 524288);
-    assert(p.free_pages() == 131072 && p.allocated_pages() == 0);
+    assert(p.geometry().physical == 1048576 && p.geometry().per_slot == 262144 && p.geometry().block == 4);
+    assert(p.physical_page_count() == 262144 && p.usable_physical_cells() == 1048576);
+    assert(p.free_pages() == 262144 && p.allocated_pages() == 0);
     bool threw = false;
     try { Pool bad({10, 11, 2}); } catch (const std::invalid_argument&) { threw = true; }
     assert(threw);
@@ -78,17 +78,20 @@ static void transactions() {
     assert(!p.fence_success(stale));
 }
 static void production_and_no_allocations() {
-    Pool p; Ticket t; Handle h[3];
+    // The geometry the serving lane starts with: four leases of 262144 cells over exactly 1048576 physical cells.
+    Pool p; Ticket t; Handle h[Pool::slot_count];
     count_allocations = true;
-    assert(p.acquire(0, 262144, t, h[0]));
-    assert(p.pending_pages(t) == 65536); finish(p, t);
-    assert(p.acquire(1, 262144, t, h[1])); finish(p, t);
-    assert(p.free_pages() == 0 && p.allocated_pages() == 131072);
-    assert(!p.acquire(2, 1, t, h[2]));
+    for (uint32_t slot = 0; slot < Pool::slot_count; ++slot) {
+        assert(p.acquire(slot, 262144, t, h[slot]));
+        assert(p.pending_pages(t) == 65536); finish(p, t);
+    }
+    assert(p.free_pages() == 0 && p.allocated_pages() == 262144);
+    assert(!p.grow(h[0], 4, t));   // an owner cannot take a cell another owner holds, and the refusal takes nothing
+    assert(p.committed_pages(h[0]) == 65536 && p.free_pages() == 0);
     assert(p.release(h[0], t)); finish(p, t);
-    assert(p.acquire(2, 1, t, h[2])); assert(p.rollback(t));
-    assert(p.reset(h[1], t, h[0])); finish(p, t);
-    assert(p.free_pages() == 131072);
+    assert(p.acquire(0, 1, t, h[0])); assert(p.rollback(t));
+    for (uint32_t slot = 1; slot < Pool::slot_count; ++slot) { assert(p.reset(h[slot], t, h[slot])); finish(p, t); }
+    assert(p.free_pages() == 262144);
     count_allocations = false;
     assert(allocations == 0);
 }

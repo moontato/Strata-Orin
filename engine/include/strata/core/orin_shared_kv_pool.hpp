@@ -16,7 +16,11 @@ namespace strata::core {
 class OrinSharedKvPool {
 public:
     static constexpr uint32_t slot_count = 4;
-    static constexpr uint32_t physical_cells = 524288;
+    // Four leases of 262,144 cells each, and nothing shared between them: the pool holds exactly what the four
+    // owners can be given, so no lease is ever handed a cell another lease holds.  1,048,576 cells is 262,144
+    // physical pages of block_cells=4, and the resident KV payload is sized from the same number
+    // (strata/core/orin_shared_q8.hpp).
+    static constexpr uint32_t physical_cells = 1048576;
     static constexpr uint32_t conversation_cells = 262144;
     static constexpr uint32_t block_cells = 4;
     struct Geometry { uint32_t physical = physical_cells, per_slot = conversation_cells, block = block_cells; };

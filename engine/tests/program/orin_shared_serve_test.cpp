@@ -79,7 +79,7 @@ void partial_prefill_natural_ack_and_quit() {
     std::istringstream input("S_NEW 1\nS_RUN 1 1 2 10,11\nS_NEXT 1 1\nS_NEXT 1 1\nS_NEXT 1 1\nS_NEXT 1 1\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\nS_T 1 1 30\nS_T 1 1 31\nS_DONE 1 1 2 1 2 4\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\nS_T 1 1 30\nS_T 1 1 31\nS_DONE 1 1 2 1 2 4\nS_BYE\n");
     check(fake.prefilled == 1 && fake.decoded == 2 && fake.shutdown);
     check(fake.current[1] == 1 && fake.current[0] == 0);
 }
@@ -89,7 +89,7 @@ void capacity_rejects_prompt_plus_requested_before_backend_work() {
     std::istringstream input("S_NEW 0\nS_RUN 0 1 2 1,2,3\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 4, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR capacity\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_ERR capacity\nS_BYE\n");
     check(fake.events.size() == 1 && fake.events[0] == "create:0");
 }
 
@@ -99,7 +99,7 @@ void exact_reuse_and_early_finish_reports_occupancy() {
     std::istringstream input("S_NEW 3\nS_RUN 3 1 3 10,11\nS_NEXT 3 1\nS_FINISH 3 1\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 3 1\nS_ACCEPT 3 1\nS_POLL 3 1\nS_T 3 1 30\nS_DONE 3 1 2 2 1 3\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 3 1\nS_ACCEPT 3 1\nS_POLL 3 1\nS_T 3 1 30\nS_DONE 3 1 2 2 1 3\nS_BYE\n");
     check(fake.prefilled == 0 && fake.decoded == 1 && fake.current[3] == 1);
 }
 
@@ -120,7 +120,7 @@ void final_token_cancel_continues_to_next_lifecycle_frame() {
     std::istringstream input("S_NEW 0\nS_RUN 0 1 1 10\nS_NEXT 0 1\nS_NEXT 0 1\nS_CANCEL 0 1\nS_NEW 0\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\nS_CANCELLED 0 1\nS_NEW 0 2\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\nS_CANCELLED 0 1\nS_NEW 0 2\nS_BYE\n");
     check(fake.cancel_cleared && fake.current[0] == 2 && output.str().find("S_DONE") == std::string::npos);
 }
 
@@ -148,7 +148,7 @@ void reused_prefix_cannot_exceed_prompt() {
     std::istringstream input("S_NEW 0\nS_RUN 0 1 1 10,11\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR prefix\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_ERR prefix\nS_BYE\n");
     check(fake.prefilled == 0 && fake.decoded == 0);
 }
 
@@ -186,7 +186,7 @@ void picture_frame_on_a_text_only_backend_is_a_named_refusal() {
     std::istringstream input("S_NEW 0\nS_IMG 0 1 0\nS_IMG 0 1 1 0123456789abcdef:4:6\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ERR invalid_request\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ERR invalid_request\nS_BYE\n");
     check(fake.prefilled == 0 && fake.decoded == 0);
 }
 
@@ -236,7 +236,7 @@ void sampling_frame_on_a_backend_without_sampling_is_a_named_refusal() {
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
     check(output.str() ==
-          "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
+          "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_ERR invalid_request\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
           "S_DONE 0 1 1 0 1 2\nS_BYE\n");
     check(fake.prefilled == 1 && fake.decoded == 1);   // the refusal did not disturb the greedy run that followed
 }
@@ -263,7 +263,7 @@ void sampling_frame_reaches_a_backend_that_has_it() {
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
     check(output.str() ==
-          "S_READY 1 4 524288 262144\nS_NEW 0 1\nS_CFG 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
+          "S_READY 1 4 1048576 262144\nS_NEW 0 1\nS_CFG 0 1\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\nS_T 0 1 30\n"
           "S_DONE 0 1 1 0 1 2\nS_CFG 0 1\nS_ERR stale\nS_BYE\n");
     check(fake.seen.size() == 2);
     check(fake.seen[0].seed == 7 && fake.seen[0].temperature == 0.7f && fake.seen[0].top_k == 40 &&
@@ -279,7 +279,7 @@ void sampling_frame_before_a_live_lease_is_refused_as_stale() {
     std::istringstream input("S_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3\nS_QUIT\n");
     std::ostringstream output;
     check(pump(input, output, fake, 8, 100, 256) == Status::quit);
-    check(output.str() == "S_READY 1 4 524288 262144\nS_ERR stale\nS_BYE\n");
+    check(output.str() == "S_READY 1 4 1048576 262144\nS_ERR stale\nS_BYE\n");
     check(fake.seen.empty() && fake.prefilled == 0 && fake.decoded == 0);
 }
 }

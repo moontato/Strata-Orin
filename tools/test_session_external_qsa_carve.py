@@ -138,9 +138,9 @@ int main() {
   lite.ssm_v_heads=32; lite.ssm_conv_channels=8192; lite.ssm_value_dim=4096;
   lite.hc_lr=256; lite.n_expert=256; lite.n_expert_used=8; lite.n_ff=512;
   lite.n_ff_shexp=512; lite.n_mtp_layers=0; // prepared trunk has no in-file MTP tail
-  assert(orin_shared_q8_payload_bytes(lite)==5536481280ull);
+  assert(orin_shared_q8_payload_bytes(lite)==11072962560ull);
   auto tail=lite; tail.n_mtp_layers=1;
-  assert(orin_shared_q8_payload_bytes(tail)==5536481280ull);
+  assert(orin_shared_q8_payload_bytes(tail)==11072962560ull);
   auto bad_shape=lite; bad_shape.n_head_kv++;
   assert(!orin_shared_q8_payload_bytes(bad_shape));
   assert(!session_shared_q8_bytes(bad_shape,100,8));
@@ -159,7 +159,7 @@ int main() {
 #endif
   void* private_base=nullptr; assert(posix_memalign(&private_base,256,size)==0);
   // Simulated non-dereferenced device range, separated from the host arena.
-  OrinSharedQ8Backing backing{reinterpret_cast<void*>(uintptr_t(0x1000000000ull)),5536481280ull};
+  OrinSharedQ8Backing backing{reinterpret_cast<void*>(uintptr_t(0x1000000000ull)),11072962560ull};
   SessionState shared;
   assert(!session_init_shared_q8(lite,100,8,private_base,size-1,backing,shared));
   auto short_backing=backing; --short_backing.bytes;
@@ -168,12 +168,12 @@ int main() {
   assert(!session_init_shared_q8(lite,100,8,private_base,size,misaligned,shared));
   auto wrapping=backing; wrapping.base=reinterpret_cast<void*>(~uintptr_t(255));
   assert(!session_init_shared_q8(lite,100,8,private_base,size,wrapping,shared));
-  OrinSharedQ8Backing overlap{private_base,5536481280ull};
+  OrinSharedQ8Backing overlap{private_base,11072962560ull};
   assert(!session_init_shared_q8(lite,100,8,private_base,size,overlap,shared));
   qsa_calls=0; auto used=session_init_shared_q8(lite,100,8,private_base,size,backing,shared);
   assert(used && used<=size && shared.qsa_alloc==10);
   for (int i=0;i<10;++i)
-    assert(shared.qsa_states[i].payload==(char*)backing.base+uint64_t(i)*553648128ull);
+    assert(shared.qsa_states[i].payload==(char*)backing.base+uint64_t(i)*1107296256ull);
   assert(!session_init_shared_q8(lite,100,8,private_base,size,backing,shared));
   void* private_more[3]{}; SessionState slots[3];
   for (int slot=0; slot<3; ++slot) {

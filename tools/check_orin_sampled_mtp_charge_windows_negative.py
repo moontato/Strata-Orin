@@ -14,7 +14,7 @@ Mutations, each one something a board run would pay for:
   4  the backend work that finishes after the MTP allocations left uncharged
   5  the private window's boundary never assigned, so the charge spans the MTP allocations
   6  the conserved backend allowance widened from 4 x 256 MiB to 8 x 256 MiB
-  7  the shared pool's physical capacity widened from 524288 cells
+  7  the shared pool's physical capacity widened from 1048576 cells
   8  the total spend guard against execution_budget dropped for the host
   9  execution_budget no longer pricing the conserved backend allowance
  10  the owner-private MTP states left uncharged altogether
@@ -69,11 +69,11 @@ MUTATIONS = [
      "inline constexpr uint64_t kTotalBackendAllowance = 4 * kBackendAllowance;",
      "inline constexpr uint64_t kTotalBackendAllowance = 8 * kBackendAllowance;",
      "the conserved pool must stay 4 x 256 MiB"),
-    ("the shared pool widened to 589824 physical cells",
+    ("the shared pool widened to 1114112 physical cells",
      POOL_REL,
-     "static constexpr uint32_t physical_cells = 524288;",
-     "static constexpr uint32_t physical_cells = 589824;",
-     "524288 physical cells"),
+     "static constexpr uint32_t physical_cells = 1048576;",
+     "static constexpr uint32_t physical_cells = 1114112;",
+     "1048576 physical cells"),
     ("the host total spend guard dropped",
      GENERATE_REL,
      "        if (!two::within_spend(start.ram_available,after.ram_available,execution_budget) ||",

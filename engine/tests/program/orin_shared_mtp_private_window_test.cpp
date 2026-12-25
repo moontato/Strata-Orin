@@ -44,12 +44,15 @@ uint64_t drop(uint64_t before, uint64_t after) { return before > after ? before 
 
 void guards_that_must_not_move() {
     // The conserved backend allowance and the shared pool's capacity are guards, not tuning knobs: this fix is a
-    // window correction, not a wider allowance or a bigger pool.
+    // window correction, not a wider allowance.  The pool's cell count is pinned here at the value the source carries
+    // today; it was 524288 when the board readings below (kMtpHostDrop and friends) were taken, and it was widened to
+    // 1048576 - four leases of 262144 cells, nothing shared - by a later commit that those readings do not cover.
+    // Re-running this replay on a board with the wider pool is owed before any of its numbers are quoted again.
     check(two::kBackendAllowance == (256ull << 20));
     check(two::kTotalBackendAllowance == 4ull * two::kBackendAllowance);
     check(two::BackendSpend{}.remaining == two::kTotalBackendAllowance);
     check(kv::OrinSharedKvPool::slot_count == 4u);
-    check(kv::OrinSharedKvPool::physical_cells == 524288u);
+    check(kv::OrinSharedKvPool::physical_cells == 1048576u);
     check(kv::OrinSharedKvPool::conversation_cells == 262144u);
     check(kv::OrinSharedKvPool::block_cells == 4u);
 }

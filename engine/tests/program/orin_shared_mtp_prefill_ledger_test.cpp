@@ -268,29 +268,27 @@ void fixed_order() {
 
 void ledger_constants() {
     Pool pool;
-    check(pool.physical_page_count() == Pool::physical_cells / Pool::block_cells, "524288 physical cells stay 131072 pages");
+    check(pool.physical_page_count() == Pool::physical_cells / Pool::block_cells,
+          "1048576 physical cells are 262144 pages");
     check(Pool::conversation_cells == 262144 && Pool::block_cells == 4, "per-owner capacity and block size unchanged");
     check(pool.free_pages() == pool.physical_page_count(), "the pool starts whole");
-    Pool::Ticket ticket;
-    Pool::Handle first;
-    if (!pool.acquire(0, 0, ticket, first)) throw std::runtime_error("acquire refused");
-    { Transaction tx(pool, ticket); tx.finish(); }
-    if (!pool.grow(first, Pool::conversation_cells, ticket)) throw std::runtime_error("grow refused");
-    { Transaction tx(pool, ticket); tx.finish(); }
-    Pool::Ticket fresh;
-    Pool::Handle second;
-    if (!pool.acquire(1, 0, fresh, second)) throw std::runtime_error("acquire refused");
-    { Transaction tx(pool, fresh); tx.finish(); }
-    // Two owners at the full conversation length are exactly what 524288 physical cells buys: 65536 pages each.
-    if (!pool.grow(second, Pool::conversation_cells, ticket)) throw std::runtime_error("grow refused");
-    { Transaction tx(pool, ticket); tx.finish(); }
-    check(pool.free_pages() == 0, "two owners at 262144 cells take the whole pool");
-    Pool::Handle third;
-    if (!pool.acquire(2, 0, fresh, third)) throw std::runtime_error("acquire refused");
-    { Transaction tx(pool, fresh); tx.finish(); }
+    // Four owners at the full conversation length are exactly what 1048576 physical cells buys: 262144 pages,
+    // 65536 per owner, nothing left over.  The pool is sized to what the four leases can be given, which is the
+    // point of it: no lease is handed a cell another lease holds.
+    Pool::Handle owners[Pool::slot_count];
+    for (uint32_t slot = 0; slot < Pool::slot_count; ++slot) {
+        Pool::Ticket fresh; Pool::Handle handle;
+        if (!pool.acquire(slot, 0, fresh, handle)) throw std::runtime_error("acquire refused");
+        { Transaction tx(pool, fresh); tx.finish(); }
+        Pool::Ticket grow_ticket;
+        if (!pool.grow(handle, Pool::conversation_cells, grow_ticket)) throw std::runtime_error("grow refused");
+        { Transaction tx(pool, grow_ticket); tx.finish(); }
+        owners[slot] = handle;
+    }
+    check(pool.free_pages() == 0, "four owners at 262144 cells take the whole pool exactly");
     Pool::Ticket too_far;
-    check(!pool.grow(third, 4, too_far), "a third owner cannot be given cells the pool no longer has");
-    check(pool.committed_pages(third) == 0 && pool.free_pages() == 0,
+    check(!pool.grow(owners[0], 4, too_far), "an owner cannot be given a cell the pool no longer has");
+    check(pool.committed_pages(owners[0]) == Pool::conversation_cells / Pool::block_cells && pool.free_pages() == 0,
           "a refused grow leaves the ledger where it was and takes no page");
 }
 

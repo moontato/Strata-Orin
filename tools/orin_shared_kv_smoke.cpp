@@ -32,7 +32,7 @@ constexpr auto Io = strata::orin_kv_smoke::slot_layout(MapPages, kStepCount, Lay
 constexpr size_t IoAlign = strata::orin_kv_smoke::kIoAlignment;
 constexpr size_t IoBytes = Pool::slot_count * Io.stride;
 constexpr uint8_t Touch = 0xa5;
-static_assert(Layers == 10 && Values == 512 && Geo.head_dim == 256 && Payload == 5536481280ull);
+static_assert(Layers == 10 && Values == 512 && Geo.head_dim == 256 && Payload == 11072962560ull);
 static_assert(Codes % 256 == 0 && Scales % 256 == 0 && MapPages * Pool::block_cells == Pool::conversation_cells);
 static_assert(IoAlign >= alignof(ushort4) && IoAlign >= alignof(uint4));
 static_assert((Values * sizeof(uint16_t)) % IoAlign == 0 && (Values * sizeof(float)) % IoAlign == 0);
@@ -145,18 +145,19 @@ public:
     }
 
     void exercise() {
-        // First reserve 64K each; then extend every owner from a separated range to 128K.
-        // This deliberately makes each final logical map non-identity and discontinuous.
-        constexpr uint32_t base = 65536, half = 131072, full = Pool::conversation_cells;
+        // First reserve 128K each; then extend every owner from a separated range to its full 256K.
+        // Four owners at their full length are exactly what the 1048576-cell pool holds.  This deliberately
+        // makes each final logical map non-identity and discontinuous.
+        constexpr uint32_t base = 131072, full = Pool::conversation_cells;
         for (uint32_t i = 0; i < Pool::slot_count; ++i) {
             acquire(i, base);
             write_check(i, base - 1, i + 1);
         }
         for (uint32_t i = 0; i < Pool::slot_count; ++i) {
-            grow(i, half);
+            grow(i, full);
             read_check(i, base - 1, i + 1);
             write_check(i, base, i + 9);
-            write_check(i, half - 1, i + 17);
+            write_check(i, full - 1, i + 17);
             uint32_t last_old = 0, first_new = 0;
             check(pool_.page(handles_[i], base/Pool::block_cells-1, last_old) &&
                   pool_.page(handles_[i], base/Pool::block_cells, first_new) && first_new != last_old + 1,
@@ -164,39 +165,49 @@ public:
         }
         check(pool_.free_pages() == 0, "four-slot assignment did not fill pool");
         Pool::Ticket bad;
-        check(!pool_.grow(handles_[0], half + Pool::block_cells, bad) &&
+        // Each owner is already at the length its lease may reach, and the pool has no page left: neither ask
+        // is admitted, and a refused ask takes nothing from the ledger.
+        check(!pool_.grow(handles_[0], full + Pool::block_cells, bad) &&
               !pool_.grow(handles_[2], full + 1, bad), "over-capacity reservation was accepted");
-        for (uint32_t i = 0; i < Pool::slot_count; ++i) read_check(i, half - 1, i + 17);
-        std::printf("CAPACITY slots=4 assigned=131072,131072,131072,131072 free_pages=0 denied_overcommit=1\n");
+        check(pool_.free_pages() == 0 && pool_.committed_pages(handles_[0]) == full / Pool::block_cells,
+              "a refused reservation took a page it should not have");
+        for (uint32_t i = 0; i < Pool::slot_count; ++i) read_check(i, full - 1, i + 17);
+        std::printf("CAPACITY slots=4 assigned=262144,262144,262144,262144 free_pages=0 denied_overcommit=1\n");
         memory("four assigned");
 
+        // A 1048576-cell pool is full only when all four leases hold their full 262144 cells, so the pages two
+        // releases hand back go to fresh generations on those same slots - and the two leases that were never
+        // touched stay addressable while that happens.
         const auto old1 = handles_[1], old3 = handles_[3];
         release(1); release(3);
         check(!pool_.valid(old1) && !pool_.valid(old3), "released generations are still valid");
-        grow(0, full); grow(2, full);
-        check(pool_.free_pages() == 0, "two max-length slots did not fill pool");
+        acquire(1, full); acquire(3, full);
+        check(pool_.free_pages() == 0, "four max-length leases did not fill pool");
         write_check(0, full - 1, 30); write_check(2, full - 1, 31);
-        read_check(0, half - 1, 17); read_check(2, half - 1, 19);
+        read_check(0, base - 1, 1); read_check(2, base - 1, 3);
+        read_check(0, full - 1, 17); read_check(2, full - 1, 19);
         read_check(0, full - 1, 30); read_check(2, full - 1, 31);
-        std::printf("CAPACITY slots=4 assigned=262144,0,262144,0 free_pages=0\n");
-        memory("two full assignments");
+        std::printf("CAPACITY slots=4 assigned=262144,262144,262144,262144 free_pages=0\n");
+        memory("four assignments refilled");
 
         // Redistribute physically released pages to a new generation and prove the
         // two surviving slots are still addressable before touching the recycled cells.
+        // The lease being released here is replaced by its own next generation, which is the one handed the pages
+        // it gave back: the old handle must not see them and the new one must.
         const auto old0 = handles_[0];
         const uint32_t released_page = physical(0, full - 1);
         release(0);
-        acquire(1, full);
+        acquire(0, full);
         check(!pool_.valid(old0) && !pool_.valid(old1) && pool_.free_pages() == 0, "unsafe reuse");
         uint32_t recycled_position = full;
         for (uint32_t i = 0; i < MapPages; ++i) {
             uint32_t page = 0;
-            check(pool_.page(handles_[1], i, page), "missing recycled page");
+            check(pool_.page(handles_[0], i, page), "missing recycled page");
             if (page == released_page) { recycled_position = i * Pool::block_cells + (full - 1) % Pool::block_cells; break; }
         }
         check(recycled_position < full, "test did not hand released owner pages back to a new generation");
-        write_check(1, recycled_position, 32);
-        read_check(2, half - 1, 19); read_check(2, full - 1, 31);
+        write_check(0, recycled_position, 32);
+        read_check(2, full - 1, 19); read_check(2, full - 1, 31);
         Pool::Ticket reset;
         Pool::Handle future;
         const auto former = handles_[1];
@@ -211,7 +222,7 @@ public:
         write_check(1, Pool::block_cells - 1, 34);
         read_check(1, 0, 33);
         read_check(2, full - 1, 31);
-        release(1); release(2);
+        release(0); release(1); release(2); release(3);
         check(pool_.free_pages() == pool_.physical_page_count() && captures_ == 2 * Pool::slot_count,
               "pool not empty or a graph was recaptured");
     }
@@ -372,7 +383,7 @@ int main() {
     try {
         Probe p;
         p.open(); p.exercise(); p.close();
-        std::printf("DYNAMIC_KV_SMOKE_OK checks=%u physical_cells=524288 graph_recaptures=0 clean=1 scope=kv_primitive_only\n", p.checks());
+        std::printf("DYNAMIC_KV_SMOKE_OK checks=%u physical_cells=1048576 graph_recaptures=0 clean=1 scope=kv_primitive_only\n", p.checks());
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "shared KV smoke refused: %s\n", e.what());

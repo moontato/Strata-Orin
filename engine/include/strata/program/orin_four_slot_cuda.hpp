@@ -38,7 +38,7 @@ struct Storage {
     bool init(const core::ModelGeometry& g, int64_t cells, int64_t k, SessionState& main) {
         backing.bytes = core::orin_shared_q8_payload_bytes(g);
         arena_bytes = core::session_shared_q8_bytes(g, cells, k);
-        if (backing.bytes != 5536481280ull || arena_bytes == 0 ||
+        if (backing.bytes != core::kOrinSharedQ8PayloadBytes || arena_bytes == 0 ||
             cudaMalloc(&backing.base, backing.bytes) != cudaSuccess) {
             std::fprintf(stderr, "strata: four-slot shared payload allocation refused\n");
             return false;

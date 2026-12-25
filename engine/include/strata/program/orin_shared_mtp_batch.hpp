@@ -208,7 +208,12 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend, uint32_
     };
     if (!capacity || capacity > 262144 || vocab <= 0 || line_limit == 0)
         return refuse("pump: handshake capacity, vocabulary or line bound");
-    if (!write_line(output, "S_READY 2 4 524288 262144")) return refuse("pump: ready frame write");
+    // The same handshake the serial lane sends, with the protocol number this lane's owner uses: the geometry is the
+    // ledger's, not a copy of it.
+    const std::string ready = "S_READY 2 " + std::to_string(core::OrinSharedKvPool::slot_count) + " " +
+                              std::to_string(core::OrinSharedKvPool::physical_cells) + " " +
+                              std::to_string(core::OrinSharedKvPool::conversation_cells);
+    if (!write_line(output, ready)) return refuse("pump: ready frame write");
     std::string line;
     bool active = false, prefilling = false;
     std::array<bool, 4> live{};

@@ -102,7 +102,7 @@ int main() {
         std::string output;
         run(backend, refusal, status, output, 4);
         check(refusal.boundary == nullptr, "a healthy run names no boundary");
-        check(output.find("S_READY 2 4 524288 262144") == 0, "the handshake names the four-slot geometry");
+        check(output.find("S_READY 2 4 1048576 262144") == 0, "the handshake names the four-slot geometry");
         check(output.find("S_ACCEPT_BATCH 1 0:7:3:0") != std::string::npos, "the batch is accepted");
         check(output.find("S_PREFILLED_BATCH") != std::string::npos, "the prompt completion frame is emitted");
         check(backend.prefill_units == 1, "one prompt unit fills the accepted prompt");

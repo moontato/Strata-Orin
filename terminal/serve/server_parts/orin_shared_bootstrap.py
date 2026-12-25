@@ -85,7 +85,10 @@ class Assets:
                    '--spec', '2', '--prefill', '1024', '--temperature', '0', '--pcie-mode', 'direct',
                    '--pcie-frac', '1', '--adapt-swaps', '0', '--suffix-draft', '0', '--lookup-chain', '0',
                    '--vram-reserve-mib', '8192', '--prompt-cache', '0', '--conversation-cache-mib', '0',
-                   '--conversation-cache-slots', '0']
+                   '--conversation-cache-slots', '0',
+                   # Named, not left to the default: an explicit --ple-io wins over the engine's auto residency
+                   # policy, so the n-gram table is never locked into RAM beside a 1,048,576-cell KV pool.
+                   '--ple-io', 'direct']
         if self.checkpoints:
             command += ['--orin-shared-checkpoints', '--checkpoint-policy', 'adaptive',
                         '--orin-checkpoint-interval', str(self.checkpoint_interval),

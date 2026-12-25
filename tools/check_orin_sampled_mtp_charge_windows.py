@@ -14,7 +14,7 @@ remaining 1,073,741,824).  The rules below are read out of the source, on a mach
      pre-execution read and the private phase's end is left uncharged;
   4  the non-sampled-MTP path charges the private phase exactly as the qualified probe always did;
   5  the total spend guard against execution_budget is still there for both host and device;
-  6  the conserved backend allowance (4 x 256 MiB) and the shared pool's capacity (4 slots, 524288 physical cells,
+  6  the conserved backend allowance (4 x 256 MiB) and the shared pool's capacity (4 slots, 1048576 physical cells,
      262144 cells per conversation, 4 cells per block) are unchanged - this is a window correction, not a wider budget;
   7  every read a charge uses is taken before that charge, and no charge label repeats;
   8  the private phase is priced exactly as the qualified probe priced it, and the C++ test that replays the board's
@@ -114,7 +114,7 @@ def main():
     require(guards, "inline constexpr uint64_t kTotalBackendAllowance = 4 * kBackendAllowance;", "the conserved pool must stay 4 x 256 MiB")
     pool = POOL.read_text(encoding="utf-8")
     for needle, why in (("slot_count = 4;", "four slots"),
-                        ("physical_cells = 524288;", "524288 physical cells"),
+                        ("physical_cells = 1048576;", "1048576 physical cells"),
                         ("conversation_cells = 262144;", "262144 cells per conversation"),
                         ("block_cells = 4;", "4 cells per block")):
         require(pool, needle, f"the shared pool's capacity must stay at {why}")
@@ -166,7 +166,7 @@ def main():
         return 1
     print(f"check_orin_sampled_mtp_charge_windows: {len(labels)} phases charged, each over the reads that bracket it; "
           "the private phase cannot re-measure the owner-private MTP states; the backend tail is priced; the totals "
-          "guard, the private phase's price, the 4 x 256 MiB allowance and the 524288-cell pool are unchanged; the "
+          "guard, the private phase's price, the 4 x 256 MiB allowance and the 1048576-cell pool are unchanged; the "
           "replay test is registered with ctest")
     return 0
 

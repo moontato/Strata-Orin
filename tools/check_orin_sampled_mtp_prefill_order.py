@@ -38,7 +38,7 @@ The rules below are read out of the source, on a machine with no CUDA toolkit an
      count did not change and there was no suffix to clear; the guard in `orin_four_slot_cuda.hpp` is untouched, the
      adapter simply no longer asks it for a suffix that does not exist, and every contraction boundary reports cells,
      pages, pages to release and how full the last page is;
-  8  the capacity constants the guards depend on are unchanged (524288 physical cells, 262144 per owner, 4 cells per
+  8  the capacity constants the guards depend on are unchanged (1048576 physical cells, 262144 per owner, 4 cells per
      block), `engine/tests/program/orin_shared_mtp_prefill_ledger_test.cpp` replays both prompt orders on the real pool
      - the defective one, which is the board's refusal, and the qualified one - and
      `engine/tests/program/orin_shared_mtp_suffix_test.cpp` replays the suffix rules, every 4-cell alignment of a
@@ -317,7 +317,7 @@ def main():
         fail("restore_ledgers must report the cells and pages it was taking back")
 
     # 8: the capacity contract and the host replays.
-    require(pool, "static constexpr uint32_t physical_cells = 524288;", "the shared pool's capacity is a guard, not a "
+    require(pool, "static constexpr uint32_t physical_cells = 1048576;", "the shared pool's capacity is a guard, not a "
                                                                         "knob", where=POOL_REL)
     require(pool, "static constexpr uint32_t conversation_cells = 262144;", "the per-owner length stays 262144",
             where=POOL_REL)

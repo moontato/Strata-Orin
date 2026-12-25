@@ -24,8 +24,8 @@ if mode == 'ready_timeout':
     time.sleep(5); sys.exit()
 if mode == 'ready_eof': sys.exit()
 if mode == 'bad_ready':
-    send('S_READY 1 4 524288 0262144'); sys.exit()
-send('S_READY 1 4 524288 262144')
+    send('S_READY 1 4 1048576 0262144'); sys.exit()
+send('S_READY 1 4 1048576 262144')
 get('S_NEW 0')
 if mode == 'bad_new':
     send('S_NEW 0 01'); sys.exit()

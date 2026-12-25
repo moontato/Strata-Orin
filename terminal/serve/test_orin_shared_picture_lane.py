@@ -47,7 +47,7 @@ _SCRIPT = r'''
 import json, sys
 def out(text):
     sys.stdout.write(text + '\n'); sys.stdout.flush()
-out('S_READY 1 4 524288 262144')
+out('S_READY 1 4 1048576 262144')
 frames = []
 answer = json.loads(sys.argv[1])
 while True:

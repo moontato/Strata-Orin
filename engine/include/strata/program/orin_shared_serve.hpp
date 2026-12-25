@@ -1,6 +1,7 @@
 // Host-only serialized protocol core for the shared Orin serving adapter.
 #pragma once
 
+#include "strata/core/orin_shared_kv_pool.hpp"   // the handshake names the same geometry the backend's ledger is built from
 #include "strata/program/orin_four_slot_probe.hpp"
 #include "strata/program/orin_shared_vision.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -233,7 +234,12 @@ inline bool read_bounded(std::istream& input, std::string& line, size_t limit) {
 template<class Backend>
 Status pump(std::istream& input, std::ostream& output, Backend& backend,
            uint32_t capacity, int64_t vocab, size_t line_limit) {
-    if (!write_line(output, "S_READY 1 4 524288 262144")) return Status::fatal;
+    // S_READY <protocol> <owners> <physical cells> <cells per owner>, read straight off the ledger the backend hands
+    // out: a client sizes its own request bounds from these and the Python side compares them field for field.
+    const std::string ready = "S_READY 1 " + std::to_string(core::OrinSharedKvPool::slot_count) + " " +
+                              std::to_string(core::OrinSharedKvPool::physical_cells) + " " +
+                              std::to_string(core::OrinSharedKvPool::conversation_cells);
+    if (!write_line(output, ready)) return Status::fatal;
     std::string line;
     std::string control_line;
     for (;;) {

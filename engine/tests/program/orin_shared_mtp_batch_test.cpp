@@ -252,7 +252,7 @@ void batch_protocol_prefills_then_emits_only_verified_owner_tokens() {
     std::ostringstream output;
     check(pump(input, output, fake, 64, 1000, 4096) == Status::quit);
     const std::string expected =
-          "S_READY 2 4 524288 262144\n"
+          "S_READY 2 4 1048576 262144\n"
           "S_NEW 0 1\nS_NEW 1 1\n"
           "S_ACCEPT_BATCH 2 0:1:2:1 1:1:1:0\n"
           "S_POLL_BATCH\nS_POLL_BATCH\nS_PREFILLED_BATCH\nS_POLL_BATCH\n"

@@ -42,9 +42,11 @@ struct Views {
     std::array<strata::core::SessionState*, 4> view{};
 };
 
-static constexpr uint64_t kCode = 524288ull * 2 * 256;              // K or V codes for one layer
+static constexpr uint64_t kCode = (uint64_t) Pool::physical_cells * 2ull * 256;   // K codes for one layer: the whole
+                                                                                   // pool, 2 KV heads, 256-wide heads
 static constexpr uint64_t kScale = kCode / 64 * 2;                 // one FP16 scale per 64 values
-static constexpr uint64_t kLayer = 2 * kCode + 2 * kScale;         // 553,648,128
+static constexpr uint64_t kLayer = 2 * kCode + 2 * kScale;         // 1,107,296,256 for a 1048576-cell pool
+static constexpr uint64_t kPayload = 10ull * kLayer;               // 10 QSA layers: 11,072,962,560
 static constexpr uintptr_t kBase = 0x100000000000ull;              // a fake device address
 
 static void build(Views& v, uintptr_t base, uint64_t payload_bytes, const std::string_view mode) {
@@ -74,7 +76,7 @@ static void build(Views& v, uintptr_t base, uint64_t payload_bytes, const std::s
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "ok";
-    const uint64_t payload = mode == "payload" ? 5536481280ull - 4096 : 5536481280ull;
+    const uint64_t payload = mode == "payload" ? kPayload - 4096 : kPayload;
     const int64_t cells = mode == "capacity" ? Pool::conversation_cells - 4 : Pool::conversation_cells;
     Views v; build(v, kBase, payload, mode);
     strata::core::OrinSharedQ8Backing backing{reinterpret_cast<void*>(kBase), payload};
@@ -85,8 +87,8 @@ int main(int argc, char** argv) {
     if (mode == "ok") {
         if (why) { std::cerr << "unexpected refusal: " << why << '\n'; return 1; }
         assert(!why);
-        assert(r.payload_bytes == 5536481280ull && r.arrays == 40 && r.layers == 10 && r.maps == 4);
-        assert(r.logical_pages == 65536 && r.physical_slots == 131072 && r.physical_slots != r.logical_pages);
+        assert(r.payload_bytes == kPayload && r.arrays == 40 && r.layers == 10 && r.maps == 4);
+        assert(r.logical_pages == 65536 && r.physical_slots == 262144 && r.physical_slots != r.logical_pages);
         std::cout << "binding ok payload=" << r.payload_bytes << " arrays=" << r.arrays
                   << " logical_pages=" << r.logical_pages << " physical_slots=" << r.physical_slots << '\n';
         return 0;
@@ -114,7 +116,7 @@ def main():
             result = subprocess.run([binary, mode], capture_output=True, text=True, timeout=10)
             assert result.returncode == 0, (mode, result.stdout, result.stderr)
             if mode == 'ok':
-                assert 'logical_pages=65536 physical_slots=131072' in result.stdout, result.stdout
+                assert 'logical_pages=65536 physical_slots=262144' in result.stdout, result.stdout
             else:
                 assert result.stdout.startswith('refused: '), (mode, result.stdout)
     print('four-slot shared binding host stand-in: one accepted binding and seven refusals, as the probe states them')

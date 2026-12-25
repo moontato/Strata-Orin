@@ -14,6 +14,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/kv_backing.hpp"   // the K/V sizes a start is priced with are the sizes the pools below are built from
+#include "strata/core/orin_shared_q8.hpp"   // the shared pool's cell count, in the same units the slots below are counted in
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/fuse_decode.hpp"
@@ -902,7 +903,7 @@ static uint64_t qsa_state_bytes_impl(const ModelGeometry& g, int64_t max_cells, 
     KvPlan p;
     if (shared) {
         p.pages = (max_cells + s.page_size - 1) / s.page_size;
-        p.slots = 524288 / s.page_size;
+        p.slots = (int64_t) strata::core::kOrinSharedKvCells / s.page_size;   // the whole shared pool, as slots
         p.pooled_rows = max_cells / s.idx_block + 2;
     } else p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -935,7 +936,7 @@ static uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* 
     KvPlan p;
     if (shared_payload) {
         p.pages = (max_cells + s.page_size - 1) / s.page_size;
-        p.slots = 524288 / s.page_size;
+        p.slots = (int64_t) strata::core::kOrinSharedKvCells / s.page_size;   // the whole shared pool, as slots
         p.pooled_rows = max_cells / s.idx_block + 2;
     } else p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;

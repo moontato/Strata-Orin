@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     std::printf("library stdout\n");
     std::fprintf(stderr, "ordinary stderr\n");
     std::ostream wire(&output);
-    wire << "S_READY 1 4 524288 262144\n" << std::flush;
+    wire << "S_READY 1 4 1048576 262144\n" << std::flush;
     return wire ? 0 : 4;
 }
 '''
@@ -31,6 +31,7 @@ ARGS = [
     '--spec', '2', '--prefill', '1024', '--temperature', '0', '--pcie-mode', 'direct', '--pcie-frac', '1',
     '--adapt-swaps', '0', '--suffix-draft', '0', '--lookup-chain', '0', '--vram-reserve-mib', '8192',
     '--prompt-cache', '0', '--conversation-cache-mib', '0', '--conversation-cache-slots', '0',
+    '--ple-io', 'direct',
 ]
 
 
@@ -88,18 +89,49 @@ def check_sampling_gate(engine):
     assert 'if (o.orin_shared_sampling && !o.orin_shared_kv)' in source
 
 
+def check_pool_and_ple_io(engine):
+    """The closed profile names --ple-io direct, and the engine lets an explicit --ple-io outrank its auto policy."""
+    launch = (engine / 'include/strata/program/orin_shared_serve_launch.hpp').read_text()
+    assert '{"--ple-io", "direct"},' in launch
+    assert ARGS[ARGS.index('--ple-io') + 1] == 'direct'
+    # The Python side names it too, so the launched engine is not left with the default that the policy may override.
+    bootstrap = Path(__file__).resolve().parents[1] / 'terminal/serve/server_parts/orin_shared_bootstrap.py'
+    boot = bootstrap.read_text()
+    assert "'--ple-io', 'direct'" in boot
+    # generate.cpp: the auto residency policy is entered only when --ple-io was not given, and the slow-direct
+    # fallback switches mode only when it was not given either.
+    source = (engine / 'src/program/generate.cpp').read_text()
+    explicit = source.index('o.ple_io = next("--ple-io"); o.ple_io_explicit = true;')
+    policy = source.index('if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {', explicit)
+    fallback = source.index('bool auto_mmap = !o.ple_io_explicit;', policy)
+    assert explicit < policy < fallback
+    pool = (engine / 'include/strata/core/orin_shared_kv_pool.hpp').read_text()
+    assert 'static constexpr uint32_t physical_cells = 1048576;' in pool
+    assert 'static constexpr uint32_t conversation_cells = 262144;' in pool
+    q8 = (engine / 'include/strata/core/orin_shared_q8.hpp').read_text()
+    assert 'constexpr uint64_t kOrinSharedKvCells = OrinSharedKvPool::physical_cells;' in q8
+    assert 'constexpr uint64_t kOrinSharedQ8PayloadBytes = kOrinSharedKvCells * kOrinSharedKvBytesPerCell;' in q8
+    # The cells the KV slots are counted from and the cells the payload is sized from are the same constant.
+    layer = (engine / 'src/core/layer.cpp').read_text()
+    assert layer.count('p.slots = (int64_t) strata::core::kOrinSharedKvCells / s.page_size;') == 2
+    session = (engine / 'src/core/session.cpp').read_text()
+    assert '2ull * strata::core::kOrinSharedKvCells * g.n_head_kv * g.head_dim * 33 / 32' in session
+    assert 'return orin_q4_lite(g) ? strata::core::kOrinSharedQ8PayloadBytes : 0;' in session
+
+
 def main():
     engine = Path(__file__).resolve().parents[1] / 'engine'
     check_graph_witness_scope(engine)
     check_prompt_tail_shape(engine)
     check_sampling_gate(engine)
+    check_pool_and_ple_io(engine)
     with tempfile.TemporaryDirectory(prefix='orin-serve-launch-') as scratch:
         source, binary = (Path(scratch) / name for name in ('probe.cpp', 'probe'))
         source.write_text(TEST)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                         '-I', engine / 'include', source, '-o', binary], check=True, timeout=30)
         good = subprocess.run([binary, *ARGS], capture_output=True, check=True, timeout=5)
-        assert good.stdout == b'S_READY 1 4 524288 262144\n', good.stdout
+        assert good.stdout == b'S_READY 1 4 1048576 262144\n', good.stdout
         assert set(good.stderr.splitlines()) == {b'library stdout', b'ordinary stderr'}, good.stderr
         checkpoint_good = ARGS + ['--orin-shared-checkpoints', '--checkpoint-policy', 'adaptive',
                                   '--orin-checkpoint-interval', '4096', '--orin-checkpoint-slots', '3',
@@ -175,8 +207,9 @@ def main():
                     ['1' if i == ARGS.index('--prompt-cache') + 1 else v for i, v in enumerate(ARGS)]]:
             result = subprocess.run([binary, *bad], capture_output=True, timeout=5)
             assert result.returncode == 2 and not result.stdout and not result.stderr, result
-    print('Orin serving launch profile, picture-directory opt-in, sampling-switch opt-in, prompt-tail isolation '
-          'and opt-in graph-witness fence ordering passed')
+    print('Orin serving launch profile (closed profile pins --ple-io direct over the engine\'s auto PLE residency '
+          'policy), 1048576-cell shared pool sized from one constant, picture-directory opt-in, sampling-switch '
+          'opt-in, prompt-tail isolation and opt-in graph-witness fence ordering passed')
 
 
 if __name__ == '__main__':

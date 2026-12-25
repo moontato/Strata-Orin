@@ -17,7 +17,9 @@ import time
 from dataclasses import dataclass
 
 
-PHYSICAL_CELLS = 524288
+# The geometry the engine names in its S_READY frame and the ledger behind it are built from: four owners of
+# 262,144 cells each over a pool of 1,048,576 physical cells, nothing shared between the owners.
+PHYSICAL_CELLS = 1048576
 OWNER_CELLS = 262144
 _MAX_FRAME = 128
 _ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))

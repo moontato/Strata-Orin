@@ -22,7 +22,7 @@ active = {}
 prefilled = False
 def emit(line):
     print(line, flush=True)
-emit('S_READY 2 4 524288 262144')
+emit('S_READY 2 4 1048576 262144')
 for line in sys.stdin:
     fields = line.rstrip('\n').split(' ')
     if fields[0] == 'S_NEW':
