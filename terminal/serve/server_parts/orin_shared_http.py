@@ -16,19 +16,21 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 
 from .core import request_timings
-from .orin_shared_wire import OWNER_CELLS, SAMPLING_DEFAULTS, Refused
+from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
 
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
             'stream_options', 'user', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty',
             'repeat_penalty', 'repetition_penalty', 'min_keep', 'penalty_last_n', 'seed', 'stop', 'n',
             'reasoning_effort', 'metadata', 'options', 'chat_id',
-            'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls'}
+            'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
+            'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
+            'verbosity'}
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
                        'frequency_penalty', 'presence_penalty'}
-_MAX_OUTPUT = 8192
+_MAX_OUTPUT = MAX_OUTPUT_TOKENS
 
 
 # The content parts that carry a picture, in the three request shapes this server reads (OpenAI chat,
@@ -177,6 +179,20 @@ def _valid_stop(value):
         isinstance(value, list) and all(isinstance(item, str) and bool(item) for item in value))
 
 
+# The fields a modern OpenAI SDK or coding agent puts on every request and this route can honour by doing nothing.
+# They label or group a request for the provider's own cache, routing and policy machinery.  The route reads each one
+# as far as its type and then drops it - it does not act on any of them - exactly as it already drops `user`,
+# `chat_id`, `session_id`, `message_id` and `metadata`.  They are type-checked because a value that means something
+# somewhere else (`store: "false"`, `verbosity: 3`) has to be refused rather than read as something else.  What this
+# lane genuinely cannot do stays refused: `response_format`, `logprobs`, `top_logprobs`, `logit_bias`, and any name
+# not in _ALLOWED.
+_BOOL_OR_NONE = ('store',)
+_STR_OR_NONE = ('service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'verbosity')
+# `include_obfuscation` is the SDK-side scrambling of the final usage chunk; this lane's usage chunk has never been
+# obfuscated and is not now, so the field is accepted and ignored.  `include_usage` keeps the meaning it has here.
+_STREAM_OPTIONS = {'include_usage', 'include_obfuscation'}
+
+
 def _unsupported_chat_fields(body):
     bad = set(body) - _ALLOWED
 
@@ -206,6 +222,12 @@ def _unsupported_chat_fields(body):
     for name in ('user', 'chat_id', 'session_id', 'message_id'):
         if name in body and body[name] is not None and not isinstance(body[name], str):
             bad.add(name)
+    for name in _BOOL_OR_NONE:
+        if name in body and body[name] is not None and type(body[name]) is not bool:
+            bad.add(name)
+    for name in _STR_OR_NONE:
+        if name in body and body[name] is not None and not isinstance(body[name], str):
+            bad.add(name)
     if body.get('metadata') is not None and not isinstance(body['metadata'], dict):
         bad.add('metadata')
     if body.get('n') is not None and (type(body['n']) is not int or body['n'] != 1):
@@ -226,10 +248,13 @@ def _unsupported_chat_fields(body):
         if not isinstance(stream_options, dict):
             bad.add('stream_options')
         else:
-            bad.update('stream_options.' + name for name in set(stream_options) - {'include_usage'})
+            bad.update('stream_options.' + name for name in set(stream_options) - _STREAM_OPTIONS)
             if ('include_usage' in stream_options and type(stream_options['include_usage']) is not bool) or (
                     stream_options.get('include_usage') is True and body.get('stream') is not True):
                 bad.add('stream_options.include_usage')
+            if ('include_obfuscation' in stream_options and stream_options['include_obfuscation'] is not None and
+                    type(stream_options['include_obfuscation']) is not bool):
+                bad.add('stream_options.include_obfuscation')
     options = body.get('options')
     if options is not None:
         if not isinstance(options, dict):

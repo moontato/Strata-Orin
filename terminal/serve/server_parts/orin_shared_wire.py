@@ -21,6 +21,13 @@ from dataclasses import dataclass
 # 262,144 cells each over a pool of 1,048,576 physical cells, nothing shared between the owners.
 PHYSICAL_CELLS = 1048576
 OWNER_CELLS = 262144
+# The longest reply this serving stack asks one owner to write.  The wire itself bounds a run by the owner's
+# capacity, not by this number - Client.run below refuses prompt + max_new > OWNER_CELLS, and the engine checks the
+# same rule (program/orin_shared_serve.hpp:308 and program/orin_shared_mtp_batch.hpp:248, whose handshake refuses a
+# capacity above 262144) - so any max_new up to the owner's capacity would travel.  This is the serving stack's own
+# ceiling: 64 Ki tokens is a quarter of one owner's cells, so one request cannot fill a whole lease, and it is the
+# length each owner's event queue is sized for on the sampled-MTP batch lane (orin_shared_mtp_wire._Cursor).
+MAX_OUTPUT_TOKENS = 65536
 _MAX_FRAME = 128
 _ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))
 

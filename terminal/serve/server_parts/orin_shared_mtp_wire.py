@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .orin_shared_wire import OWNER_CELLS, PHYSICAL_CELLS, Refused, WireError
+from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, PHYSICAL_CELLS, Refused, WireError
 
 _MAX_FRAME = 128
 _MAX_INPUT = 4 * OWNER_CELLS * 12 + 4096
@@ -34,9 +34,9 @@ class _Lease:
 class _Cursor:
     def __init__(self, run, slot, generation):
         self._run, self._slot, self._generation = run, slot, generation
-        # HTTP currently caps each output at 8192 tokens. Holding one full
-        # batch keeps a slow owner from blocking another owner's event stream.
-        self._events = queue.Queue(maxsize=8194)
+        # One slot for every token this run may write, plus two: a full reply from one owner cannot block another
+        # owner's event stream (the ceiling is MAX_OUTPUT_TOKENS, orin_shared_wire).
+        self._events = queue.Queue(maxsize=MAX_OUTPUT_TOKENS + 2)
         self._cancel = threading.Event()
         self._terminal = False
         self._call_lock = threading.Lock()

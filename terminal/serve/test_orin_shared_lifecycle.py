@@ -5,7 +5,7 @@ import time
 import pytest
 
 from server_parts.orin_shared_lifecycle import Lifecycle, Closed
-from server_parts.orin_shared_wire import Event, Refused, WireError
+from server_parts.orin_shared_wire import Event, MAX_OUTPUT_TOKENS, OWNER_CELLS, Refused, WireError
 
 
 class Fake:
@@ -396,3 +396,39 @@ def test_a_run_that_keeps_no_clock_leaves_the_session_without_one():
         session = lifecycle.run(None, [1, 2], 1, timeout=.5)
         assert session.started_at is None
         assert session.event().kind == 'poll'
+
+
+def test_the_batch_output_limit_is_the_shared_ceiling_and_refuses_before_the_wire():
+    """The sampled-MTP batch path and the serial route stop at the same number, and a run past it is refused by the
+    lifecycle rather than sent to the engine and thrown away there."""
+    class Cursor:
+        def __init__(self, prompt):
+            self._prompt, self._terminal = prompt, False
+
+        def event(self, io_timeout):
+            return Event('poll')
+
+        def respond(self, action, io_timeout):
+            self._terminal = True
+            if action == 'cancel':
+                return Event('cancelled')
+            return Event('done', prompt=len(self._prompt), reused=0, generated=0, occupied=len(self._prompt))
+
+    class Batch(Fake):
+        def __init__(self):
+            super().__init__()
+            self.asked = 0
+
+        def run_batch(self, requests, io_timeout):
+            self.asked += 1
+            return {request['lease']: Cursor(request['prompt']) for request in requests}
+
+    assert MAX_OUTPUT_TOKENS == 65536 and MAX_OUTPUT_TOKENS * 4 == OWNER_CELLS
+    f = Batch()
+    with Lifecycle(f, io_timeout=.5) as lifecycle:
+        for maximum in (MAX_OUTPUT_TOKENS + 1, 0, -1, '65536', None):
+            with pytest.raises(ValueError):
+                lifecycle.run_batch([{'prompt': [1, 2], 'max_new': maximum}], timeout=.5)
+        assert f.asked == 0                      # every one of them was refused before the wire was asked
+        results = lifecycle.run_batch([{'prompt': [1, 2], 'max_new': MAX_OUTPUT_TOKENS}], timeout=.5)
+        assert f.asked == 1 and results[0]['prompt'] == 2 and results[0]['generated'] == 0

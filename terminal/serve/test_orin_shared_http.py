@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from server_parts.orin_shared_http import _normalize_messages, _turn_digest, create_handler
+from server_parts.orin_shared_http import (_MAX_OUTPUT, _normalize_messages, _turn_digest,
+                                   _unsupported_chat_fields, create_handler)
 from server_parts.orin_shared_lifecycle import Lifecycle
-from server_parts.orin_shared_wire import Event, Refused
+from server_parts.orin_shared_wire import Event, MAX_OUTPUT_TOKENS, OWNER_CELLS, Refused
 
 
 class FakeWire:
@@ -1160,3 +1161,141 @@ def test_stream_carries_the_timings_and_the_details_whether_usage_is_split_out(s
     else:
         assert finish[0]['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
         assert finish[0]['usage']['completion_tokens_details'] == {'reasoning_tokens': 0}
+
+
+# What a modern OpenAI SDK or coding agent puts on every request.  Each of these is type-checked here and then
+# dropped, like `user`, `chat_id`, `session_id`, `message_id` and `metadata` already are: none of them changes what
+# is rendered, sampled, or written by this lane.
+_SDK_METADATA = {'store': False, 'service_tier': 'default', 'prompt_cache_key': 'pi-session-7',
+                 'prompt_cache_retention': '24h', 'safety_identifier': 'user-42', 'verbosity': 'medium'}
+
+
+def test_sdk_metadata_is_accepted_and_changes_nothing(serving):
+    server, wire = serving
+    plain = json.loads(request(server, 'POST', '/v1/chat/completions', payload())[2])
+    tagged = json.loads(request(server, 'POST', '/v1/chat/completions', payload(**_SDK_METADATA))[2])
+    for answer in (plain, tagged):
+        answer.pop('id'), answer.pop('created'), answer.pop('timings', None)
+    assert plain == tagged
+    assert wire.seen == [(1, 2), (1, 2)]      # the same prompt reached the engine either way
+
+
+def test_every_accepted_spelling_of_the_sdk_metadata_is_answered(serving):
+    server, _ = serving
+    spellings = [{name: None for name in _SDK_METADATA}, dict(_SDK_METADATA)]
+    spellings += [{name: value} for name, value in _SDK_METADATA.items()]
+    for body in spellings:
+        assert request(server, 'POST', '/v1/chat/completions', payload(**body))[0] == 200, body
+
+
+# The refusals are checked at the gate itself, which is where the type rule lives, and one of them is then followed
+# through the HTTP handler to the status a client actually sees.
+@pytest.mark.parametrize('name,value', [('store', 'false'), ('store', 1), ('store', 0), ('service_tier', 5),
+                                        ('service_tier', ['default']), ('prompt_cache_key', {'k': 'v'}),
+                                        ('prompt_cache_key', 7), ('prompt_cache_retention', 1),
+                                        ('safety_identifier', ['user']), ('verbosity', 3), ('verbosity', ['low'])])
+def test_sdk_metadata_of_the_wrong_type_is_named_as_unsupported(name, value):
+    assert _unsupported_chat_fields(payload(**{name: value})) == {name}
+
+
+def test_sdk_metadata_of_the_wrong_type_returns_http_400(serving):
+    server, _ = serving
+    assert request(server, 'POST', '/v1/chat/completions', payload(store='false'))[0] == 400
+    assert request(server, 'POST', '/v1/chat/completions', payload(verbosity=3))[0] == 400
+
+
+def test_the_fields_this_lane_cannot_do_are_still_refused(serving):
+    """This lane has no reading for these: no constrained decoding, no per-token log probabilities, no logits bias.
+    `max_output_tokens` is named on purpose - serve's own route takes it as the Responses-style spelling of the output
+    cap (server.py:9165, serve/responses.py:635) and this lane answers it 400, which is a difference to change by a
+    decision rather than by accident."""
+    server, _ = serving
+    for name, value in (('response_format', {'type': 'json_object'}), ('logprobs', True), ('top_logprobs', 2),
+                        ('logit_bias', {'12': -1}), ('frequency_penalty', 'high'), ('max_output_tokens', 64)):
+        assert request(server, 'POST', '/v1/chat/completions', payload(**{name: value}))[0] == 400, name
+
+
+def test_stream_options_takes_include_obfuscation_and_still_refuses_the_rest(serving):
+    server, _ = serving
+    ok = [payload(stream=True, stream_options={'include_usage': True, 'include_obfuscation': False}),
+          payload(stream=True, stream_options={'include_obfuscation': True}),
+          payload(stream=True, stream_options={'include_obfuscation': None}),
+          payload(stream=True, stream_options={})]
+    bad = [payload(stream=True, stream_options={'include_obfuscation': 'yes'}),
+           payload(stream=True, stream_options={'include_obfuscation': 1}),
+           payload(stream=True, stream_options={'include_obfuscated': True}),
+           payload(stream=True, stream_options={'include_obfuscation': True, 'include_usage': 'yes'}),
+           payload(stream_options={'include_usage': True})]      # include_usage still needs stream: true
+    for body in ok:
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 200, body
+    for body in bad:
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 400, body
+
+
+def test_a_developer_message_reaches_the_template_as_the_system_message(serving):
+    server, wire = serving
+    for role in ('developer', 'system'):
+        status, _ = request(server, 'POST', '/v1/chat/completions',
+                            {'messages': [{'role': role, 'content': 'Be terse.'}, {'role': 'user', 'content': 'hi'}]})[:2]
+        assert status == 200
+    # Both spellings reach the renderer as the same canonical message, so a lease's history cannot tell them apart.
+    assert wire.rendered_messages == [[{'role': 'system', 'content': 'Be terse.'}, {'role': 'user', 'content': 'hi'}],
+                                      [{'role': 'system', 'content': 'Be terse.'}, {'role': 'user', 'content': 'hi'}]]
+    assert wire.seen == [(1, 2), (1, 2)]
+
+
+def test_tool_definitions_carry_strict_to_the_template_unchanged(serving):
+    server, wire = serving
+    tools = [{'type': 'function', 'function': {'name': 'weather', 'strict': True, 'description': 'lookup',
+                                               'parameters': {'type': 'object', 'properties': {}}}},
+             {'type': 'function', 'function': {'name': 'time', 'strict': False,
+                                               'parameters': {'type': 'object', 'properties': {}}}}]
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(tools=tools))
+    assert status == 200
+    # `strict` is part of the definition the client wrote, and this route hands the definition to the template as it
+    # arrived - the way serve's own path does - rather than picking the flag out or refusing the tool for carrying it.
+    assert wire.rendered_tools == [tools]
+    assert wire.rendered_tools[0][0]['function']['strict'] is True
+    assert wire.rendered_tools[0][1]['function']['strict'] is False
+
+
+def test_the_output_ceiling_is_64k_tokens_of_the_owner_cells(serving):
+    server, _ = serving
+    # The wire bounds a run by the owner's cells (Client.run refuses prompt + max_new > OWNER_CELLS, and the engine
+    # checks the same rule); MAX_OUTPUT_TOKENS is this serving stack's own stop, a quarter of one owner's capacity.
+    assert MAX_OUTPUT_TOKENS == 65536 and MAX_OUTPUT_TOKENS * 4 == OWNER_CELLS and _MAX_OUTPUT == MAX_OUTPUT_TOKENS
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_completion_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+    assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+    assert request(server, 'POST', '/v1/chat/completions', payload(options={'num_predict': MAX_OUTPUT_TOKENS}))[0] == 200
+    for body in (payload(max_completion_tokens=MAX_OUTPUT_TOKENS + 1), payload(max_tokens=MAX_OUTPUT_TOKENS + 1),
+                 payload(options={'num_predict': MAX_OUTPUT_TOKENS + 1})):
+        assert request(server, 'POST', '/v1/chat/completions', body)[0] == 400, body
+    # The advertised limit says the same number the route enforces.
+    assert json.loads(request(server, 'GET', '/v1/models')[2])['data'][0]['limit']['output'] == MAX_OUTPUT_TOKENS
+
+
+def test_the_batch_route_stops_at_the_same_output_ceiling():
+    class BatchLifecycle:
+        def run_batch(self, requests, *, timeout, cancel):
+            return [{'lease': None, 'epoch': None, 'prompt': len(item['prompt']), 'reused': 0, 'generated': 1,
+                     'occupied': len(item['prompt']) + 1, 'tokens': [11], 'submitted_prompt': item['prompt']}
+                    for item in requests]
+
+    handler = create_handler(BatchLifecycle(), model='test-model', render_prompt=lambda messages: [1, 2],
+                             token_bytes=lambda token: b'hello', api_key='secret')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def batch(**extra):
+            return {'requests': [{'messages': [{'role': 'user', 'content': 'hi'}], **extra}]}
+
+        assert request(server, 'POST', '/v1/orin/batch', batch(max_completion_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+        assert request(server, 'POST', '/v1/orin/batch', batch(max_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+        assert request(server, 'POST', '/v1/orin/batch', batch(max_completion_tokens=MAX_OUTPUT_TOKENS + 1))[0] == 400
+        assert request(server, 'POST', '/v1/orin/batch', batch(max_tokens=0))[0] == 400
+        # One output limit per request, whichever name the client used.
+        assert request(server, 'POST', '/v1/orin/batch',
+                       batch(max_tokens=8, max_completion_tokens=8))[0] == 400
+    finally:
+        server.shutdown(); server.server_close(); thread.join()

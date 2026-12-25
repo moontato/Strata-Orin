@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 
-from .orin_shared_wire import OWNER_CELLS, Refused, WireError, image_clause
+from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, Refused, WireError, image_clause
 
 
 class Closed(RuntimeError):
@@ -336,7 +336,7 @@ class Lifecycle:
                     if not isinstance(chosen, (list, tuple)) or not chosen:
                         raise ValueError('invalid prompt token list')
                     maximum = item.get('max_new')
-                    if type(maximum) is not int or not 1 <= maximum <= 8192:
+                    if type(maximum) is not int or not 1 <= maximum <= MAX_OUTPUT_TOKENS:
                         raise ValueError('invalid batch output limit')
                     sampling = item.get('sampling') or {}
                     prepared.append({'key': key, 'wire': wire, 'prompt': chosen, 'max_new': maximum,
