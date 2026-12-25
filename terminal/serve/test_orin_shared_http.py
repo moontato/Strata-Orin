@@ -59,7 +59,8 @@ class FakeWire:
             self.max_active = max(self.max_active, self.active)
             self.overlap |= self.active > 1
         self.seen.append(tuple(prompt))
-        return FakeRun(self, lease, prompt, min(max_new, len(self.tokens)))
+        # `len(old)` is what S_DONE's reused field means on the board: the cells this owner had already committed.
+        return FakeRun(self, lease, prompt, min(max_new, len(self.tokens)), reused=len(old))
 
     def quit(self, timeout):
         pass
@@ -69,15 +70,18 @@ class FakeWire:
 
 
 class FakeRun:
-    def __init__(self, wire, lease, prompt, count):
+    def __init__(self, wire, lease, prompt, count, reused=0):
         self.wire, self.lease, self.prompt, self.count = wire, lease, list(prompt), count
+        self.reused = reused
+        # orin_shared_wire.Run stamps this the instant S_ACCEPT arrives; the route times its run from it.
+        self.started = time.perf_counter()
         self.i = 0
 
     def done(self):
         self.wire.history[self.lease] = self.prompt + self.wire.tokens[:self.i]
         with self.wire.lock:
             self.wire.active -= 1
-        return Event('done', prompt=len(self.prompt), generated=self.i)
+        return Event('done', prompt=len(self.prompt), reused=self.reused, generated=self.i)
 
     def event(self, timeout):
         return Event("poll")
@@ -467,7 +471,9 @@ def test_webui_payload_streaming_usage_and_empty_tools(serving):
     usage = [e for e in events if e.get('choices') == []]
     assert len(usage) == 1
     assert all(e.get('usage', 'missing') is None for e in events if e.get('choices'))
-    assert usage[0]['usage'] == {'prompt_tokens': 2, 'completion_tokens': 1, 'total_tokens': 3}
+    assert usage[0]['usage'] == {'prompt_tokens': 2, 'completion_tokens': 1, 'total_tokens': 3,
+                                 'prompt_tokens_details': {'cached_tokens': 0},
+                                 'completion_tokens_details': {'reasoning_tokens': 0}}
     assert raw.endswith(b'data: [DONE]\n\n') and wire.seen == [(1, 2)]
 
 
@@ -760,7 +766,9 @@ def test_retained_continuation_and_refusal_before_sse(serving):
     lease = json.loads(raw)['lease']
     status, _, reply = request(server, 'POST', '/v1/chat/completions', payload(strata_lease=lease))
     assert status == 200 and json.loads(reply)['usage'] == {
-        'prompt_tokens': 2, 'completion_tokens': 2, 'total_tokens': 4}
+        'prompt_tokens': 2, 'completion_tokens': 2, 'total_tokens': 4,
+        'prompt_tokens_details': {'cached_tokens': 0},
+        'completion_tokens_details': {'reasoning_tokens': 0}}
     status, headers, _ = request(server, 'POST', '/v1/chat/completions', payload(stream=True, strata_lease=lease))
     assert status == 409 and headers['Content-Type'] == 'application/json'
     continued = {'messages': [{'role': 'user', 'content': 'continued'}], 'strata_lease': lease}
@@ -1030,8 +1038,9 @@ def test_the_same_request_is_answered_the_same_way_whether_the_lane_is_open(serv
               payload()]
     def comparable(raw):
         answer = json.loads(raw)
-        # Every answer carries its own id and time; the rest of it is what the route produced.
-        answer.pop('id'), answer.pop('created')
+        # Every answer carries its own id and time; the rest of it is what the route produced.  The timings are each
+        # run's own wall clock, so they are the same fields with different numbers, not a difference to compare.
+        answer.pop('id'), answer.pop('created'), answer.pop('timings', None)
         return answer
 
     for body in bodies:
@@ -1041,3 +1050,113 @@ def test_the_same_request_is_answered_the_same_way_whether_the_lane_is_open(serv
     # What differs is one thing only: the runs that named a control were given one, and none of them drew differently.
     assert [s is not None for s in closed_wire.samplings] == [False] * len(bodies)
     assert [s is not None for s in open_wire.samplings] == [True, False, False, False]
+
+
+# The speed and token accounting a chat client shows: llama.cpp's `timings` names and OpenAI's two `*_tokens_details`
+# objects, both built the way serve's own route builds them (server_parts.core.request_timings, server.py:7490-7499).
+TIMING_KEYS = {'cache_n', 'prompt_n', 'prompt_ms', 'prompt_per_token_ms', 'prompt_per_second',
+               'predicted_n', 'predicted_ms', 'predicted_per_token_ms', 'predicted_per_second'}
+
+
+def _rate(pair_n, pair_ms, pair_per_second):
+    """request_timings rounds the millisecond figure to 0.1 ms and the rate to 0.1 tok/s separately, and on a
+    sub-millisecond span those two roundings are far apart in relative terms.  What has to hold is that the rate is
+    what the *unrounded* span implies: pair_n / (span / 1000) for some span that rounds to the reported one."""
+    if pair_ms is None or pair_per_second is None:
+        assert pair_ms is None and pair_per_second is None
+        return
+    assert pair_ms >= 0.0 and pair_per_second > 0.0
+    if pair_ms <= 0.05:
+        return          # any span under 0.1 ms rounds to this one: the rate says more than the rounded figure does
+    lo = pair_n / ((pair_ms + 0.05) / 1000)
+    hi = pair_n / ((pair_ms - 0.05) / 1000)
+    assert lo - 0.05 <= pair_per_second <= hi + 0.05, (pair_n, pair_ms, pair_per_second, lo, hi)
+
+
+def test_answer_names_its_tokens_and_its_speed(serving):
+    server, wire = serving
+    began = time.perf_counter()
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload())
+    elapsed_ms = (time.perf_counter() - began) * 1000.0
+    body = json.loads(raw)
+    assert status == 200
+    assert body['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
+    assert body['usage']['completion_tokens_details'] == {'reasoning_tokens': 0}
+    timings = body['timings']
+    # The names llama.cpp uses, and nothing this lane cannot report: the serial greedy lane drafts nothing, so it
+    # sends no draft_n / draft_n_accepted (request_timings adds them only when the engine reported them).
+    assert set(timings) == TIMING_KEYS, timings
+    assert timings['cache_n'] == 0 and timings['prompt_n'] == body['usage']['prompt_tokens'] == 2
+    assert timings['predicted_n'] == body['usage']['completion_tokens'] == 2
+    assert timings['prompt_ms'] >= 0.0 and timings['predicted_ms'] >= 0.0
+    assert timings['prompt_per_token_ms'] is not None and timings['predicted_per_token_ms'] is not None
+    _rate(timings['prompt_n'], timings['prompt_ms'], timings['prompt_per_second'])
+    _rate(timings['predicted_n'], timings['predicted_ms'], timings['predicted_per_second'])
+    # The two spans are the run and nothing more: prefill ends at the first generated token, decode starts there,
+    # so their sum fits inside the request the client just made instead of counting any part of it twice.
+    assert timings['prompt_ms'] + timings['predicted_ms'] <= elapsed_ms + 0.2   # each figure is rounded to 0.1 ms
+
+
+def test_read_prompt_and_reused_cells_split_the_timings(serving):
+    server, wire = serving
+    lease = json.loads(request(server, 'POST', '/v1/orin/leases', {})[2])['lease']
+    first = json.loads(request(server, 'POST', '/v1/chat/completions', payload(strata_lease=lease))[2])
+    assert first['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
+    assert first['timings']['cache_n'] == 0 and first['timings']['prompt_n'] == 2
+    second = json.loads(request(server, 'POST', '/v1/chat/completions', {
+        'messages': [{'role': 'user', 'content': 'continued'}], 'strata_lease': lease})[2])
+    # Five prompt cells, four of them already committed by the first turn: S_DONE says so and the client is told.
+    assert second['usage']['prompt_tokens'] == 5 and wire.seen[-1] == (1, 2, 11, 12, 3)
+    assert second['usage']['prompt_tokens_details'] == {'cached_tokens': 4}
+    assert second['timings']['cache_n'] == 4 and second['timings']['prompt_n'] == 1
+    assert second['timings']['prompt_per_token_ms'] is not None
+    _rate(1, second['timings']['prompt_ms'], second['timings']['prompt_per_second'])
+
+
+def test_tokens_written_while_thinking_are_reported_as_reasoning_tokens(serving):
+    server, wire = serving
+    wire.tokens = [21, 22, 23, 24]
+    wire.token_data.update({21: b'<think>one ', 22: b'two ', 23: b'three ', 24: b'</think>answer'})
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(reasoning_effort='high', max_tokens=4))
+    body = json.loads(raw)
+    assert status == 200
+    assert body['choices'][0]['message']['content'] == 'answer'
+    assert body['choices'][0]['message']['reasoning_content'] == 'one two three '
+    # serve counts thinking_n per generated token, on the parser's state as the token arrives (server.py:6766):
+    # all four of these arrived while the parser was inside the thinking block, the fourth one closing it.
+    assert body['usage']['completion_tokens'] == 4
+    assert body['usage']['completion_tokens_details'] == {'reasoning_tokens': 4}
+
+
+def test_a_run_that_wrote_no_token_reports_no_timings(serving):
+    server, wire = serving
+    wire.tokens, wire.token_data = [], {}
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', payload())
+    body = json.loads(raw)
+    assert status == 200 and body['usage']['completion_tokens'] == 0
+    assert body['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
+    assert body['usage']['completion_tokens_details'] == {'reasoning_tokens': 0}
+    # No first token means no cut between reading the prompt and writing an answer: nothing to report, not a zero.
+    assert 'timings' not in body
+
+
+@pytest.mark.parametrize('include_usage', [True, False])
+def test_stream_carries_the_timings_and_the_details_whether_usage_is_split_out(serving, include_usage):
+    server, wire = serving
+    body = payload(stream=True, **({'stream_options': {'include_usage': True}} if include_usage else {}))
+    status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
+    assert status == 200 and raw.endswith(b'data: [DONE]\n\n')
+    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+    finish = [e for e in events if e['choices'] and e['choices'][0]['finish_reason']]
+    assert len(finish) == 1
+    # Open WebUI reads the speed off the stream: it rides the finish_reason chunk either way, as serve sends it.
+    assert set(finish[0]['timings']) == TIMING_KEYS and finish[0]['timings']['predicted_n'] == 2
+    if include_usage:
+        tail = [e for e in events if e['choices'] == []]
+        assert len(tail) == 1 and tail[0]['usage']['total_tokens'] == 4
+        assert tail[0]['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
+        assert tail[0]['usage']['completion_tokens_details'] == {'reasoning_tokens': 0}
+        assert finish[0]['usage'] is None      # the usage moved to its own chunk, the timings stayed
+    else:
+        assert finish[0]['usage']['prompt_tokens_details'] == {'cached_tokens': 0}
+        assert finish[0]['usage']['completion_tokens_details'] == {'reasoning_tokens': 0}

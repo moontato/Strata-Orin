@@ -15,6 +15,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 
+from .core import request_timings
 from .orin_shared_wire import OWNER_CELLS, SAMPLING_DEFAULTS, Refused
 
 
@@ -782,6 +783,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                    tools=schemas, declared_only=True, recover=True) if thinking or tools else None)
             answer, reasoning, calls = [], [], []
             finish = 'length'
+            # Generated tokens the parser was inside the thinking block for.  This is serve's rule for thinking_n
+            # (server.py:6766): the parser's state as the token arrives, not the text it happens to turn into, so a
+            # piece the stop-string hold keeps back shifts the count by that piece and no token is counted twice.
+            reasoning_tokens = 0
             stop_buffer = ''
             stop_hit = False
             # A few models emit an opening tag even when the prompt already prefills it.
@@ -856,6 +861,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 parse_text(ready, final=final)
 
             try:
+                # The run's own clock: t_start is the engine's acceptance frame (orin_shared_wire.Run.started), the
+                # cut between reading the prompt and writing the answer is the first generated token - the fresh
+                # cells are read by then - and the decode span runs from that token to the done frame.  Nothing is
+                # in both spans, and the prompt's cached part is in neither: S_DONE says how much was reused.
+                t_start = session.started_at if session.started_at is not None else time.perf_counter()
+                t_first = None
                 with session:
                     if cancel.is_set():
                         return
@@ -863,22 +874,29 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         self._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
                         chunk({'role': 'assistant'})
                     event = session.event()
+                    arrival = time.perf_counter()
                     while event.kind not in ('done', 'cancelled'):
                         if cancel.is_set():
                             return
                         action = 'next'
                         if event.kind == 'token':
+                            if t_first is None:
+                                t_first = arrival
                             if event.token in end:
                                 action = 'finish'
                                 if finish != 'tool_calls':
                                     finish = 'stop'
                             else:
+                                if parser is not None:
+                                    reasoning_tokens += (parser.state in ('reasoning', 'rcall')
+                                                         or getattr(parser, 'reasoning_now', False))
                                 emit(decoder.decode(token_bytes(event.token), final=False))
                                 if stop_hit:
                                     action = 'finish'
                         elif event.kind != 'poll':
                             raise RuntimeError('unexpected lifecycle event')
                         event = session.respond(action)
+                        arrival = time.perf_counter()
                     if event.kind == 'cancelled' or cancel.is_set():
                         return
                     if stop_hit:
@@ -899,12 +917,30 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                              prev_sha=_turn_digest(messages), answer=''.join(answer))
                         except (ValueError, RuntimeError, TimeoutError, OverflowError):
                             pass
+                # What this run read and what it wrote, in the names Strata's clients already read: the part of the
+                # prompt the owner's session already held (S_DONE's reused field), the tokens written while thinking,
+                # and llama.cpp's timings, built by the same helper serve's own route calls
+                # (serve.server_parts.core.request_timings) from the run's clock and the wire's counters.
+                usage = {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
+                         'total_tokens': event.prompt + event.generated,
+                         'prompt_tokens_details': {'cached_tokens': event.reused or 0},
+                         'completion_tokens_details': {'reasoning_tokens': reasoning_tokens}}
+                timings = request_timings(event.prompt, event.generated, {
+                    'prompt_ms': (t_first - t_start) * 1000.0,
+                    'decode_ms': (arrival - t_first) * 1000.0,
+                    'reused': event.reused, 'prompt_read': event.prompt - (event.reused or 0),
+                    'generated': event.generated, 'finish': finish}) if t_first is not None else None
                 if stream:
-                    chunk({}, finish)
+                    last = {**common, 'object': 'chat.completion.chunk',
+                            'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}],
+                            'usage': None if include_usage else usage}
+                    if timings:
+                        # serve rides the speed on the finish_reason chunk, with or without include_usage
+                        # (server.py:7498), so a client reading the stream gets it either way.
+                        last['timings'] = timings
+                    self._sse_json(last)
                     if include_usage:
-                        self._sse_json({**common, 'object': 'chat.completion.chunk', 'choices': [],
-                                        'usage': {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
-                                                  'total_tokens': event.prompt + event.generated}})
+                        self._sse_json({**common, 'object': 'chat.completion.chunk', 'choices': [], 'usage': usage})
                     self._sse(b'[DONE]')
                 else:
                     message = {'role': 'assistant', 'content': ''.join(answer)}
@@ -912,10 +948,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         message['reasoning_content'] = ''.join(reasoning)
                     if calls:
                         message['tool_calls'] = calls
-                    self._json(200, {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
-                        'message': message, 'finish_reason': finish}],
-                        'usage': {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
-                                  'total_tokens': event.prompt + event.generated}})
+                    body = {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
+                               'message': message, 'finish_reason': finish}], 'usage': usage}
+                    if timings:
+                        body['timings'] = timings     # openai_api.openai_collect answers with it the same way
+                    self._json(200, body)
             except OSError:
                 self.close_connection = True
             except (RuntimeError, TimeoutError, ValueError):

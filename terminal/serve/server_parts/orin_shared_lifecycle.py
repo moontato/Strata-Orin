@@ -290,6 +290,9 @@ class Lifecycle:
                 self._forget(key)
             session._accepted = True
             session._key = key
+            # When this run's engine work began, as the wire saw it.  Read before the HTTP thread is handed the
+            # session, so a caller can time the run without adding a round trip of its own.
+            session.started_at = getattr(cursor, "started", None)
             task.reply.put((True, session))
             session._serve(cursor, key, ephemeral, task.cancel, collect and not ephemeral)
 
@@ -467,6 +470,7 @@ class _Session:
         self._accepted = False
         self._key = None
         self.epoch = None
+        self.started_at = None      # perf_counter of this run's acceptance frame, or None on a stand-in run
         self._tokens = []
 
     def committed(self):

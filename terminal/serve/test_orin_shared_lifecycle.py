@@ -57,6 +57,7 @@ class Fake:
 class FakeRun:
     def __init__(self, client, lease):
         self.client, self.lease = client, lease
+        self.started = time.perf_counter()   # orin_shared_wire.Run stamps the same thing at S_ACCEPT
 
     def event(self, timeout):
         self.client.record('event')
@@ -364,3 +365,34 @@ def test_a_run_can_be_given_its_own_sampling():
             assert run.respond('finish').kind == 'done'
         with pytest.raises(TypeError):
             lifecycle.run(None, [1], 1, sampling={'temperature': 0.7})
+
+
+def test_session_carries_the_run_start_stamp_the_http_route_times_from():
+    """The serial route's timings are measured from the acceptance frame; the session is what carries that stamp."""
+    with Lifecycle(Fake(), io_timeout=.5) as lifecycle:
+        began = time.perf_counter()
+        session = lifecycle.run(None, [1, 2], 1, timeout=.5)
+        assert began <= session.started_at <= time.perf_counter()
+        assert session.event().kind == 'poll'
+        assert session.respond('finish').kind == 'done'
+
+
+def test_a_run_that_keeps_no_clock_leaves_the_session_without_one():
+    """Nothing is invented for a run that does not report a start: the route falls back to its own clock."""
+    class NoClock(Fake):
+        def run(self, lease, prompt, max_new, timeout):
+            self.record('run')
+
+            class Bare:
+                def event(self, timeout):
+                    return Event('poll')
+
+                def respond(self, action, timeout):
+                    return Event('done')
+
+            return Bare()
+
+    with Lifecycle(NoClock(), io_timeout=.5) as lifecycle:
+        session = lifecycle.run(None, [1, 2], 1, timeout=.5)
+        assert session.started_at is None
+        assert session.event().kind == 'poll'

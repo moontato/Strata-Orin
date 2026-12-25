@@ -423,6 +423,10 @@ class Run:
     def __init__(self, client, lease, prompt, max_new):
         self._client, self._lease = client, lease
         self._prompt, self._max_new = prompt, max_new
+        # This run's clock, started the moment S_ACCEPT came back: the engine reads the prompt's fresh cells from
+        # here on, and it is the only start point the serving route can see.  Every timing this lane reports -
+        # prefill up to the first generated token, decode from that token to S_DONE - is measured from this instant.
+        self.started = time.perf_counter()
         self._generated = self._polls = 0
         self._pending = None
         self._started_tokens = False
