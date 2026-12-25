@@ -58,12 +58,14 @@ class _Progress:
     wire reports: prompt cells from the render, one event per prefill chunk (S_POLL, orin_shared_wire.py:490-496) and
     one per generated token (S_T), and the parser's view of what the model is writing.
 
-    Two shapes are deliberately not claimed here.  The engine reports no position while it reads the prompt - S_POLL
-    carries no numbers, only that a chunk landed - so the reading line is serve's fallback form, the prompt as read
-    (`{prompt_tokens:,}`, the `else` branch of server.py:6417-6418), not "N of M".  And the engine reports no decode
-    milliseconds on this wire, so the rate on every line is the route's own clock from the first generated token,
-    floored at RATE_MIN_SPAN_S exactly as serve floors it (server_parts/base.py:246).  Never a word of the prompt,
-    the reply, or a key appears in these lines: numbers and phase names only.
+    Two things here come from a stand-in for the engine's own report rather than the wire.  S_POLL carries no
+    numbers, only that a chunk landed, so the prompt read position comes from the engine's per-commit lines
+    (`orin_shared_metrics.prefill_commit`, fed by `orin_shared_bootstrap.forward_engine_stderr`): once a run has one,
+    the reading line is serve's "N of M" form (`{pr[0]:,} of {pr[1]:,}`, server.py:6417-6418); before the first one
+    arrives it is serve's fallback form, the prompt as read (`{prompt_tokens:,}`, the `else` of the same line).  And
+    this wire carries no decode milliseconds, so the rate on every line is the route's own clock from the first
+    generated token, floored at RATE_MIN_SPAN_S exactly as serve floors it (server_parts/base.py:246).  Never a word
+    of the prompt, the reply, or a key appears in these lines: numbers and phase names only.
     """
 
     def __init__(self, prompt_tokens, max_new, *, every=_PROGRESS_EVERY_S, out=None, clock=time.time,
@@ -123,7 +125,12 @@ class _Progress:
             return
         el = now - self.started
         if self.first_token is None:
-            self.out(f'[strata] reading the prompt: {self.prompt_tokens:,} tokens, {el:.0f} s so far')
+            # serve's own two shapes for this line (server.py:6416-6418): the position the engine named, or the
+            # prompt as this route counted it while no position has been named yet.
+            progress = (self.metrics.prompt_progress(self.row)
+                        if self.metrics is not None and self.row is not None else None)
+            done = f'{progress[0]:,} of {progress[1]:,}' if progress else f'{self.prompt_tokens:,}'
+            self.out(f'[strata] reading the prompt: {done} tokens, {el:.0f} s so far')
         else:
             rate = generated / max(RATE_MIN_SPAN_S, now - self.first_token)
             self.out(f'[strata] {self.phase}: {generated} of max {self.max_new} tokens, {rate:.1f} tok/s, '
@@ -811,7 +818,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 if _has_pictures(messages):
                     # The sampled-MTP batch profile does not support S_IMG.
                     return self._error(400, 'Images are not supported in a batch request on this route')
-                maximum = item.get('max_completion_tokens', item.get('max_tokens', 256))
+                # The sampled-MTP batch items are fitted the same way: an item that names no cap is given the
+                # owner's whole capacity and shortened to its own room below.
+                maximum = item.get('max_completion_tokens', item.get('max_tokens', _MAX_OUTPUT))
                 if (type(maximum) is not int or not 1 <= maximum <= _MAX_OUTPUT or
                         ('max_completion_tokens' in item and 'max_tokens' in item)):
                     return self._error(400, 'Invalid output token limit')
@@ -931,7 +940,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             completion_max = body.get('max_completion_tokens')
             legacy_max = body.get('max_tokens')
             option_max = options.get('num_predict')
-            max_new = next((value for value in (completion_max, legacy_max, option_max) if value is not None), 256)
+            # A request that names no cap gets the room the context itself leaves, as serve gives it
+            # (`output_cap`, server.py:5056-5064: "a request with no max_tokens gets exactly that"), and the fit
+            # below takes the prompt's cells off it per request (`fit_max_tokens`, server.py:6195-6205).  It used to
+            # be a fixed 256 here, which quietly capped every Open WebUI turn at 256 tokens out of 262,144.
+            max_new = next((value for value in (completion_max, legacy_max, option_max) if value is not None),
+                           _MAX_OUTPUT)
             if (type(max_new) is not int or not 1 <= max_new <= _MAX_OUTPUT
                     or (completion_max is not None and legacy_max is not None)):
                 return self._error(400, 'Invalid output token limit')
@@ -1001,6 +1015,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if not isinstance(composed, (list, tuple)) or not composed:
                         raise Refused('invalid_request')  # internal guard: a composed prompt is a token list
                     submitted = composed
+                    # The engine reads this prompt, not the shorter one the request rendered, and the engine's
+                    # per-commit lines report positions in it: the record has to know its real length or "1,024 of
+                    # 613 tokens" is what a dashboard would read.
+                    metrics.note_prompt_total(row, len(composed))
                     return composed
             # serve's [strata] progress lines for this run: the clock starts here, where serve starts its status row
             # (server.py:6683), one step before the engine call, so the queue and the prompt read are both in it.  The
@@ -1203,9 +1221,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                          'total_tokens': event.prompt + event.generated,
                          'prompt_tokens_details': {'cached_tokens': event.reused or 0},
                          'completion_tokens_details': {'reasoning_tokens': reasoning_tokens}}
+                # The two spans this process measured, kept as measured and handed to both readers.  They used to
+                # be read back out of request_timings' reply, which names them llama.cpp's way (predicted_ms, not
+                # decode_ms, core.py:417-424) - so this run's record took decode_ms=None, its decode_tok_s went
+                # missing from /metrics and /v1/telemetry, the llamacpp:tokens_predicted_seconds_total stayed 0, and
+                # the latency histogram saw a 0 s decode for every request.
+                prompt_ms = None if t_first is None else (t_first - t_start) * 1000.0
+                decode_ms = None if t_first is None else (arrival - t_first) * 1000.0
                 timings = request_timings(event.prompt, event.generated, {
-                    'prompt_ms': (t_first - t_start) * 1000.0,
-                    'decode_ms': (arrival - t_first) * 1000.0,
+                    'prompt_ms': prompt_ms, 'decode_ms': decode_ms,
                     'reused': event.reused, 'prompt_read': event.prompt - (event.reused or 0),
                     'generated': event.generated, 'finish': finish}) if t_first is not None else None
                 # This run's record: the cells the engine read and already held, the tokens it wrote, the tokens it
@@ -1215,8 +1239,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # mid-write still leaves a finished request behind.
                 metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
                                generated=event.generated, reasoning_tokens=reasoning_tokens,
-                               prompt_ms=None if timings is None else timings.get('prompt_ms'),
-                               decode_ms=None if timings is None else timings.get('decode_ms'),
+                               prompt_ms=prompt_ms, decode_ms=decode_ms,
                                first_engine_token_s=None if t_first is None else t_first - t_start, timings=timings,
                                unread=getattr(parser, 'unread', 0) or 0,
                                args_repaired=len(getattr(parser, 'notes', None) or ()))

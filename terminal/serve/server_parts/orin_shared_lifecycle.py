@@ -291,6 +291,17 @@ class Lifecycle:
                         chosen = composed
                 if not isinstance(chosen, (list, tuple)) or not chosen:
                     raise ValueError('invalid prompt token list')
+                # The prompt the engine reads is not always the one the request rendered: a lease re-sends its
+                # owner's committed ids, and that is longer.  Here is where its real length is known, so this is
+                # where the cap is shortened to the room that prompt leaves its owner - the same rule the route
+                # applies to what it rendered (`fit_max_tokens`, serve server.py:6195-6205).  A prompt that leaves no
+                # room is refused like one that fills its owner, never truncated.  The engine's own
+                # `prompt + max_new <= capacity` check stays the last word: this only keeps a cap that would fit an
+                # owner from being refused because a committed prefix was longer than the route could see.
+                room = OWNER_CELLS - len(chosen)
+                if room <= 0:
+                    raise Refused('capacity')
+                limit = max_new if max_new <= room else room
                 if images is not None:
                     # Checked here, before anything reaches the wire: a malformed record is this process's mistake,
                     # not something to hand to the engine and read back as a refusal.
@@ -300,9 +311,9 @@ class Lifecycle:
                 if sampling is None:
                     # The call every request has always made, spelled exactly as it was: a client whose run takes no
                     # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
-                    cursor = self._client.run(wire, chosen, max_new, self._io)
+                    cursor = self._client.run(wire, chosen, limit, self._io)
                 else:
-                    cursor = self._client.run(wire, chosen, max_new, self._io, sampling=sampling)
+                    cursor = self._client.run(wire, chosen, limit, self._io, sampling=sampling)
             except Refused as exc:
                 if exc.reason == 'stale':
                     raise WireError('engine rejected a live lease') from exc
@@ -373,6 +384,15 @@ class Lifecycle:
                     maximum = item.get('max_new')
                     if type(maximum) is not int or not 1 <= maximum <= MAX_OUTPUT_TOKENS:
                         raise ValueError('invalid batch output limit')
+                    # The same room rule as the serial lane, decided per item against the prompt this batch will
+                    # actually submit: a committed prefix can be longer than the prompt the route rendered, and a cap
+                    # that would fit its owner is shortened rather than refused.  What the engine's own sampled-MTP
+                    # charge windows then make of the run is the engine's decision, unchanged here.
+                    room = OWNER_CELLS - len(chosen)
+                    if room <= 0:
+                        raise Refused('capacity')
+                    if maximum > room:
+                        maximum = room
                     sampling = item.get('sampling') or {}
                     prepared.append({'key': key, 'wire': wire, 'prompt': chosen, 'max_new': maximum,
                                      'sampling': sampling, 'ephemeral': is_ephemeral,

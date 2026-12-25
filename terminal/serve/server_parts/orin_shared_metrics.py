@@ -9,9 +9,12 @@ Prometheus text comes from serve/prometheus.py unchanged, so a Monitor tab or a 
 
 What this lane cannot measure stays null, and is named, never guessed:
 
-  * no position while the prompt is read - S_POLL carries no numbers, only that a chunk landed
-    (orin_shared_wire.py:490-496) - so live.prompt_read and live.prompt_total are null, and live.reused is null
-    until the run's S_DONE reports it;
+  * no position while the prompt is read *on the wire* - S_POLL carries no numbers, only that a chunk landed
+    (orin_shared_wire.py:490-496).  The position comes from the engine's stderr instead, on the per-commit line the
+    serving loop writes for every block it commits (generate.cpp:14840: `slot=.. generation=.. old_cells=.. cells=..
+    dispatch=prefill`), which the bootstrap reads out of the pipe (`forward_engine_stderr(..., on_commit=...)`) and
+    hands to `prefill_commit` below.  Until the first such line for a run reaches this record, live.prompt_read,
+    live.prompt_total and live.reused are null, and S_DONE's reused is the only reused figure there is;
   * no speculative drafts on this wire - the serial lane's protocol has no draft counters, so the totals'
     drafts_offered and drafts_accepted are 0 (this lane offers none) and each record's are null; the sampled-MTP
     batch lane counts its drafts in its own evidence, not here;
@@ -91,6 +94,7 @@ class OrinMetrics:
         # reports 0 rather than its lifetime average (serve/server.py:5849-5856); the same bucket is kept here.
         self.scrape_bucket = (0, 0.0, 0, 0.0)
         self.telemetry_on = bool(telemetry)
+        self._prefill_seen = False           # set by the first prefill commit the engine named
         self._telemetry = None
         self._latencies = None                              # serve.prometheus.Latencies, made on first use
 
@@ -100,13 +104,15 @@ class OrinMetrics:
         """Start the live record of a run this process has just asked the engine for.  The row is what the request's
         own progress lines and every read route share - one row, one truth, as serve's status row is (server.py:6687)."""
         row = {'id': request_id, 'busy': True, 'phase': 'reading the prompt', 'prompt_tokens': prompt_tokens,
-               'generated': 0, 'started': self._clock(), 'first_token': None, 'max_tokens': max_new,
-               'reused': None, 'rate': [], 'done': False}
+               'prompt_total': prompt_tokens, 'prompt_read': None, 'generated': 0, 'started': self._clock(),
+               'first_token': None, 'max_tokens': max_new, 'reused': None, 'prefill': None,
+               'prefill_tok_s_mean': None, 'slot': None, 'rate': [], 'done': False}
         with self.lock:
             self.live[id(row)] = row
             self.status = {**self.status, 'busy': True, 'queued': self._waiting(), 'phase': row['phase'],
-                           'prompt_tokens': prompt_tokens, 'generated': 0, 'started': row['started'],
-                           'first_token': None, 'max_tokens': max_new, 'reused': None}
+                           'prompt_tokens': prompt_tokens, 'prompt_total': prompt_tokens, 'prompt_read': None,
+                           'generated': 0, 'started': row['started'], 'first_token': None, 'max_tokens': max_new,
+                           'reused': None, 'prefill_tok_s_mean': None}
             self.last_request_at = row['started']
         return row
 
@@ -129,12 +135,117 @@ class OrinMetrics:
         if self.live.get(id(row)) is row:
             self.status.update(phase=phase, generated=generated)
 
+    def note_prompt_total(self, row, cells):
+        """The prompt this run actually carries, when it is longer than the one the request rendered: a lease's
+        continuation composes the previous turn's committed tokens on the lifecycle worker (orin_shared_http's
+        `prepare`), and that is what the engine reads chunk by chunk.  Without this a position read past the rendered
+        prompt looks like it overran its own prompt."""
+        if type(cells) is int and cells > row['prompt_total']:
+            row['prompt_total'] = cells
+
+    def prompt_progress(self, row):
+        """(cells read, cells in the prompt) while this run reads its prompt, or None until the engine names one -
+        serve's own shape for it, `engine.progress` (server.py:915, read at 6417-6418 and 5806-5807)."""
+        read, total = row.get('prompt_read'), row.get('prompt_total')
+        return (read, total) if read is not None and total else None
+
+    def _slot_map(self):
+        try:
+            view = (self._slot_view() or {}) if self._slot_view is not None else {}
+        except Exception:
+            return {}
+        return view if isinstance(view, dict) else {}
+
+    def _reading_row(self, slot, generation, slots):
+        """The run an engine commit belongs to, or None when that cannot be said.  A commit lands only on a request
+        still reading its prompt: on the slot the commit names when the run knows its slot, or - while the lease has
+        not been named back to this thread yet - when this process has exactly one request reading.  If the owner on
+        that slot carries a different generation from the one the commit names, the line is from a run that has
+        already ended and is dropped rather than applied to the wrong request."""
+        reading = [row for row in self.live.values()
+                   if row.get('busy') and not row.get('done') and row.get('first_token') is None]
+        if not reading:
+            return None
+        if slot is None:
+            return reading[0] if len(reading) == 1 else None
+        named = [row for row in reading if row.get('slot') == slot]
+        if named:
+            row = named[0]
+        elif len(reading) == 1 and reading[0].get('slot') is None:
+            row = reading[0]
+        else:
+            return None
+        held = (slots.get(row.get('slot')) or {}).get('generation')
+        if isinstance(held, int) and isinstance(generation, int) and held != generation:
+            return None
+        return row
+
+    def prefill_commit(self, *, slot=None, generation=None, old_cells=None, cells=None):
+        """One commit of a prompt being read, named by the engine on its stderr: the conversation owner held
+        `old_cells` before it and holds `cells` after (generate.cpp:14840's witness line with dispatch=prefill, which
+        is what the bootstrap parses it out of).  This is the only prompt position this lane has: the wire's S_POLL
+        says only that a chunk landed.
+
+        The first commit for a run names the cells that owner already held - the reused prefix, the same number the
+        run's S_DONE reports at the end - and starts the clock.  Every later commit moves the read position and gives
+        the mean: cells read *after* that first commit over the time since it, so the first chunk - already read when
+        that clock started - is in neither number and nothing is counted that was not measured over the span it took.
+        Before a second commit there is no span, so the mean is null rather than a division by zero.
+
+        True when a running request took the commit, False when it was dropped: a commit that is not one of reading
+        the prompt, a slot no reading request of this process is on, an owner whose generation has moved on, a read
+        that stands still a second time, or numbers that do not add up.
+        """
+        if type(old_cells) is not int or type(cells) is not int or old_cells < 0 or cells < old_cells:
+            return False                            # the engine's own counters, or a read going backwards
+        if cells > self.context:
+            return False                    # more cells committed than this context has room for
+        for value in (slot, generation):
+            # The engine always names both; None is a caller that does not know them, and matching then falls back
+            # to the one request this record has reading its prompt.
+            if value is not None and (type(value) is not int or value < 0):
+                return False
+        slots = self._slot_map()          # read before this record's lock, as the slot rows do
+        with self.lock:
+            row = self._reading_row(slot, generation, slots)
+            if row is None:
+                return False
+            # A commit that adds no cell names no new reading position, so a second one says nothing.  The first one
+            # is still worth taking: the serving loop can complete a prompt read with nothing to write, when the
+            # whole prompt was this owner's prefix already, and that line is the only place this lane gets to say so.
+            if cells == old_cells and row['prefill'] is not None:
+                return False
+            now = self._clock()
+            base = row['prefill']
+            if base is None:
+                row['prefill'] = {'baseline': old_cells, 'anchor_cells': cells, 'at': now, 'commits': 1}
+                row['reused'] = old_cells
+            else:
+                base['commits'] += 1
+                span, read = now - base['at'], cells - base['anchor_cells']
+                row['prefill_tok_s_mean'] = read / span if span > 0 and read > 0 else None
+            row['prompt_read'] = min(cells, row['prompt_total'])
+            row['prefill_cells'] = cells
+            self._prefill_seen = True
+            if self.live.get(id(row)) is row:
+                self.status.update(prompt_read=row['prompt_read'], prompt_total=row['prompt_total'],
+                                   reused=row['reused'], prefill_tok_s_mean=row['prefill_tok_s_mean'])
+            return True
+
     def finish(self, row, *, finish, prompt_tokens=None, reused=None, generated=None, reasoning_tokens=None,
                prompt_ms=None, decode_ms=None, first_engine_token_s=None, timings=None, unread=0, args_repaired=0,
                counted=True):
         """The run is over (answered, capped, stopped at a sequence, cancelled, or lost).  Its record goes into the
         history and, when it did engine work, into the totals - a request the engine never accepted is not a run
-        (abandon() covers those)."""
+        (abandon() covers those).
+
+        `prompt_ms` and `decode_ms` are spans this route measured on its own clock - acceptance to the first
+        generated token, and that token to the DONE frame - not numbers the engine sent: this wire carries no clock.
+        `decode_tok_s` follows serve's rule for them (server.py:7101-7102: the tokens after the first, over the span
+        between the first and the last, so a one-token answer reports no rate), and the `[strata] done:` log line
+        keeps serve's further floor of RATE_MIN_SPAN_S on the same span, so a reply too short to time says "no speed"
+        out loud rather than a large number.
+        """
         row['done'] = True
         if row.get('recorded'):
             return None                      # one record per run, whichever path gets here first
@@ -143,15 +254,23 @@ class OrinMetrics:
         prompt = prompt_tokens if prompt_tokens is not None else row['prompt_tokens']
         out = generated if generated is not None else row['generated']
         record = {'id': row['id'], 'time': row['started'], 'duration_s': round(now - row['started'], 1),
-                  'finish': finish, 'prompt_tokens': prompt, 'prompt_total': prompt, 'reused': reused,
-                  'prompt_read': None if reused is None else max(0, prompt - reused),
+                  'finish': finish, 'prompt_tokens': prompt, 'prompt_total': row['prompt_total'], 'reused': reused,
+                  # the position the engine's commit lines measured, or what S_DONE's reused says about it when no
+                  # commit line reached this record (serve reads the engine's own position here, server.py:7097)
+                  'prompt_read': row['prompt_read'] if row.get('prompt_read') is not None
+                  else (None if reused is None else max(0, prompt - reused)),
+                  'prefill_tok_s_mean': row.get('prefill_tok_s_mean'),
                   'output_tokens': out, 'engine_generated': out if generated is not None else None,
                   'first_engine_token_s': first_engine_token_s,
                   'reasoning_tokens': reasoning_tokens,
                   'prompt_ms': None if prompt_ms is None else round(prompt_ms, 1),
                   'decode_ms': None if decode_ms is None else round(decode_ms, 1),
-                  'decode_tok_s': (round(out / (decode_ms / 1000), 1) if out and decode_ms and decode_ms > 0
-                                   else None),
+                  # serve's rule for this number (server.py:7101-7102): the tokens the engine generated over the
+                  # decode span, null for a one-token answer - there is no first-to-last span to divide by (a 1-token
+                  # probe once printed 1,250 tok/s upstream).  The span is this process's clock from the first
+                  # generated token to the DONE frame, because this wire carries no engine clock.
+                  'decode_tok_s': (round(out / (decode_ms / 1000), 1) if out and out >= 2 and decode_ms and
+                                   decode_ms > 0 else None),
                   # the serial lane's wire has no draft counters: null in the record, 0 in the totals
                   'drafts_offered': None, 'drafts_accepted': None}
         with self.lock:
@@ -316,7 +435,7 @@ class OrinMetrics:
                         'held_tokens': int(_num(known.get('committed_cells'), 0) or 0),
                         'prompt_tokens': int(running.get('prompt_tokens') or 0) if busy
                         else int(_num(known.get('committed_cells'), 0) or 0),
-                        'prompt_read': None,                            # the wire reports no position
+                        'prompt_read': running.get('prompt_read') if busy else None,   # what the commit lines said
                         'generated': int(running.get('generated') or 0) if busy else 0,
                         'elapsed_s': round(now - running['started'], 1) if busy and running.get('started') else None,
                         'tok_s': round(self._rate_of(running, now), 1) if (busy and running.get('first_token'))
@@ -336,7 +455,9 @@ class OrinMetrics:
     def engine_view(self):
         return {'model': self.model, 'max_context': self.context, 'images': bool(self._vision()),
                 'loaded': bool(self._ready()), 'gen': None,                    # the lane has no engine process generation
-                'prefill_position': False,                                    # S_POLL carries no position
+                # whether this process has been told where a prompt read got to: False until the engine's first
+                # per-commit line arrives, since S_POLL itself carries no position
+                'prefill_position': bool(self._prefill_seen),
                 'output_cap': self.output_cap,
                 'owners_held': self._owners_held(), 'owners_limit': SLOT_LIMIT}
 
@@ -356,14 +477,17 @@ class OrinMetrics:
         live = {'state': state, 'queued': queued,
                 'phase': row['phase'] if busy else None,
                 'prompt_tokens': row['prompt_tokens'] if busy else None,
-                'prompt_read': None, 'prompt_total': None,                    # no position on this wire
+                # serve fills these two only while the request reads its prompt (server.py:5806-5807)
+                'prompt_read': row.get('prompt_read') if busy and state == 'reading' else None,
+                'prompt_total': row['prompt_total'] if busy and state == 'reading' else None,
                 'generated': row['generated'] if busy else None,
                 'max_tokens': row['max_tokens'] if busy else None,
                 'elapsed_s': round(now - row['started'], 1) if busy and row.get('started') else None,
                 'tok_s': round(self._tok_s(now), 1) if state == 'generating' else None,
                 'tok_s_mean': round(self._tok_s_mean(now), 1) if state == 'generating' else None,
-                'prefill_tok_s_mean': None,                                   # the lane's engine reports none
-                'reused': row.get('reused') if busy else None,                # known only from S_DONE
+                'prefill_tok_s_mean': (round(row['prefill_tok_s_mean'], 1)
+                                       if busy and row.get('prefill_tok_s_mean') else None),
+                'reused': row.get('reused') if busy else None,                # the first commit, then S_DONE
                 'tok_s_window_s': RATE_WINDOW_S if state == 'generating' else None}
         if busy:
             live['running'] = 1

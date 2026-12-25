@@ -390,7 +390,11 @@ def test_the_serving_start_owns_the_engine_stderr_pipe():
     # last lines on the way out.
     src = (Path(__file__).resolve().parent / 'server_parts' / 'orin_shared_bootstrap.py').read_text()
     assert 'stderr=subprocess.PIPE' in src
-    assert 'forward_engine_stderr(process, log_commits=engine_log_commits(os.environ))' in src
+    # the drain both keeps the per-commit lines out of the log and hands them to this process's record, which is
+    # where a live GET /metrics reads a prompt-read position from (S_POLL carries none)
+    assert 'forward_engine_stderr(process, log_commits=engine_log_commits(os.environ),' in src
+    assert 'on_commit=record.prefill_commit)' in src
+    assert 'metrics=record' in src
     assert 'stderr_drain.join(timeout=2.)' in src
 
 def test_hardware_telemetry_and_cors_are_opt_in_and_stay_out_of_the_engine_environment(monkeypatch):
@@ -427,3 +431,107 @@ def test_the_serving_start_builds_its_own_record_and_stops_it_on_the_way_out():
     assert "record = getattr(handler, 'metrics', None)" in src
     assert 'record.close()' in src
     assert 'process = client = lifecycle = vision = stderr_drain = handler = None' in src
+
+
+_PREFILL_NOISE = ('strata: residency: 2 owners, 1,048,576 cells, --ple-io direct\n'
+                  'strata: Orin serving commit slot=0 generation=3 old_cells=0 cells=1024 nonidentity_new=0 '
+                  'assigned_pages=1 dispatch=prefill cpu_entries=0 gpu_expert_groups=0\n'
+                  'strata: Orin serving commit slot=0 generation=3 old_cells=1024 cells=2048 nonidentity_new=0 '
+                  'assigned_pages=2 dispatch=prefill cpu_entries=0 gpu_expert_groups=0\n'
+                  # the verify commit is the draft arm's work, not this run's prompt read
+                  'strata: Orin serving commit slot=0 generation=3 old_cells=2048 cells=2049 nonidentity_new=0 '
+                  'assigned_pages=2 dispatch=verify cpu_entries=0 gpu_expert_groups=1\n'
+                  # the same sentence with fields missing, and with none at all: not a commit this code can read
+                  'strata: Orin serving commit slot=0 generation=3 old_cells=2048 cells=3000 dispatch=prefill\n'
+                  'strata: Orin serving commit\n'
+                  'strata: last word before exit\n')
+
+
+def _empty_metrics():
+    from server_parts.orin_shared_metrics import OrinMetrics
+    return OrinMetrics(model='test-model', context=262144, output_cap=262144, clock=lambda: 100.0)
+
+
+def test_prefill_progress_comes_from_the_engines_commit_line_and_nothing_else():
+    # The exact sentence engine/src/program/generate.cpp:14840 writes for every block the serving loop commits.  A
+    # line is prefill progress when it names all four counts and says dispatch=prefill; nothing else on this engine's
+    # stderr says where a prompt read got to.
+    parse = orin_shared_bootstrap.engine_commit_progress
+    good = ('strata: Orin serving commit slot=0 generation=3 old_cells=0 cells=1024 nonidentity_new=0 '
+            'assigned_pages=1 dispatch=prefill cpu_entries=0 gpu_expert_groups=0')
+    assert parse(good) == {'slot': 0, 'generation': 3, 'old_cells': 0, 'cells': 1024}
+    assert parse(good.replace('dispatch=prefill', 'dispatch=verify')) is None
+    assert parse(good.replace('dispatch=prefill', 'dispatch=decode')) is None
+    assert parse('strata: Orin serving commit slot=0 generation=3 old_cells=0 cells=1024 dispatch=prefill') is None
+    assert parse('strata: Orin serving commit') is None
+    assert parse('') is None and parse(None) is None
+    assert parse('strata: Orin serving committed 4 tokens') is None        # the look-alike the log opt-in guards
+    assert parse('PP 1024 3000 120 8000') is None                          # this engine has no PP line to read
+    assert parse('strata: Orin serving commit 128 tokens') is None         # the pre-correction spelling
+    # a commit that adds no cell parses cleanly and is refused by the record, which is the one that knows a read
+    # cannot stand still (orin_shared_metrics.prefill_commit)
+    stalled = ('strata: Orin serving commit slot=0 generation=3 old_cells=1024 cells=1024 nonidentity_new=0 '
+               'assigned_pages=1 dispatch=prefill cpu_entries=0 gpu_expert_groups=0')
+    assert parse(stalled) == {'slot': 0, 'generation': 3, 'old_cells': 1024, 'cells': 1024}
+    # a read that stands still parses cleanly and is refused by the record, which is the one that knows a prompt
+    # read cannot go backwards or hold its place (orin_shared_metrics.prefill_commit)
+    m = _empty_metrics()
+    m.begin(prompt_tokens=3000, max_new=64)
+    assert m.prefill_commit(**parse(stalled)) is True
+    assert m.prefill_commit(**parse(stalled)) is False
+
+
+def test_a_prefill_commit_reaches_the_record_and_still_stays_out_of_the_log():
+    metrics = _empty_metrics()
+    row = metrics.begin(prompt_tokens=3000, max_new=64)
+    seen = []
+    process = _stderr_peer(_PREFILL_NOISE)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(
+        process, log_commits=False, sink=out,
+        on_commit=lambda **fields: (seen.append(fields), metrics.prefill_commit(**fields)))
+    process.wait(timeout=20)
+    drain.join(timeout=20)
+    assert not drain.is_alive() and process.returncode == 0
+    # the two prefill commits are kept out of the log as before; the rest of the engine's words come through
+    # the bare 'strata: Orin serving commit' is written out because the log filter matches the line the serving loop
+    # actually writes, with its fields; a fragment that is not that line is not filtered, and it carries nothing
+    assert out.getvalue().splitlines() == ['strata: residency: 2 owners, 1,048,576 cells, --ple-io direct',
+                                           'strata: Orin serving commit', 'strata: last word before exit']
+    # only the prefill commits: the verify commit, the line with fields missing, and the empty one are not read progress
+    assert seen == [{'slot': 0, 'generation': 3, 'old_cells': 0, 'cells': 1024},
+                    {'slot': 0, 'generation': 3, 'old_cells': 1024, 'cells': 2048}]
+    live = metrics.metrics()['live']
+    assert live['state'] == 'reading' and live['prompt_read'] == 2048 and live['prompt_total'] == 3000
+    assert live['reused'] == 0                                   # the first commit named an owner holding nothing
+    assert live['prefill_tok_s_mean'] is None                    # a frozen clock measures no span
+    metrics.close()
+
+
+def test_a_kept_commit_line_is_understood_the_same_way():
+    # STRATA_ORIN_LOG_COMMITS writes the line out as well; recording it is not what the opt-in switches.
+    metrics = _empty_metrics()
+    row = metrics.begin(prompt_tokens=3000, max_new=64)
+    process = _stderr_peer(_PREFILL_NOISE)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(process, log_commits=True, sink=out,
+                                                        on_commit=metrics.prefill_commit)
+    process.wait(timeout=20)
+    drain.join(timeout=20)
+    assert out.getvalue().splitlines() == _PREFILL_NOISE.splitlines()
+    assert metrics.metrics()['live']['prompt_read'] == 2048
+    metrics.close()
+
+
+def test_a_progress_callback_that_raises_does_not_stop_the_drain():
+    # The engine must never be left writing into a pipe nobody reads, whatever this process does with the lines.
+    def boom(**fields):
+        raise RuntimeError('this process has a bug in its own bookkeeping')
+    process = _stderr_peer(_PREFILL_NOISE)
+    out = io.StringIO()
+    drain = orin_shared_bootstrap.forward_engine_stderr(process, log_commits=False, sink=out, on_commit=boom)
+    process.wait(timeout=20)
+    drain.join(timeout=20)
+    assert not drain.is_alive() and process.returncode == 0
+    assert out.getvalue().splitlines() == ['strata: residency: 2 owners, 1,048,576 cells, --ple-io direct',
+                                           'strata: Orin serving commit', 'strata: last word before exit']

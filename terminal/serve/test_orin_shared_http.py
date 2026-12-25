@@ -1632,7 +1632,11 @@ def test_metrics_answer_from_the_route_s_own_record(reading):
     one = body['requests'][0]
     assert one['finish'] == 'stop' and one['reasoning_tokens'] == 0 and one['prompt_read'] == 2
     assert one['first_engine_token_s'] is not None and one['id'].startswith('chatcmpl-')
-    assert one['decode_tok_s'] is None      # 2 tokens with no measurable decode span: no rate is claimed
+    # This route measured a decode span and this time it reached the record: it used to be looked for under a name
+    # request_timings never writes (decode_ms, not predicted_ms) and came back missing.
+    assert one['decode_ms'] is not None and one['decode_ms'] >= 0.0
+    assert one['decode_tok_s'] is None or one['decode_tok_s'] > 0
+    assert one['first_engine_token_s'] is not None
     assert one['drafts_offered'] is None
     assert body['conversation_cache'] == {'enabled': False, 'budget_mib': None, 'slots': None, 'requests': 1,
                                           'requests_reused': 0, 'reused_tokens': 0, 'prompt_tokens': 2,
@@ -1653,7 +1657,7 @@ def test_metrics_report_the_run_while_it_is_on_the_wire(reading):
         live = body['live']
         assert status == 200 and live['state'] == 'generating' and live['running'] == 1
         assert live['phase'] == 'answering' and live['generated'] == 1 and live['prompt_tokens'] == 2
-        assert live['max_tokens'] == 256 and live['queued'] == 0          # the request's own cap
+        assert live['max_tokens'] == OWNER_CELLS - 2 and live['queued'] == 0   # the room this 2-cell prompt leaves
         assert live['prompt_read'] is None and live['prefill_tok_s_mean'] is None
         assert live['reused'] is None                     # DONE has not arrived yet
         assert [row['state'] for row in live['slots']] == ['idle'] * 4   # stand-in leases name no slot
@@ -1922,3 +1926,293 @@ def test_query_strings_do_not_change_which_route_answers(reading):
     assert json_get(server, '/v1/models/test-model?x=1')[1]['id'] == 'test-model'
     assert get(server, '/nope?x=1')[0] == 404
     assert get(server, '/metrics/prometheus?x=1')[0] == 200
+
+
+# ------------------------------------------------- the cap a request gets when it names none, and the fit
+
+def test_a_request_that_names_no_output_cap_is_given_the_room_the_owner_has():
+    # serve's rule (server.py:5056-5064, 6195-6205): the cap is what the context leaves after the prompt, applied per
+    # request.  Naming one shortens it; nothing here caps a turn at a number nobody chose.
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1, 2],
+                             token_bytes=lambda token: wire.token_data[token], eos_ids={12}, api_key='secret',
+                             request_timeout=2, body_limit=4096)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 200
+        assert wire.max_new_asked == [OWNER_CELLS - 2]
+        _, _, raw = request(server, 'POST', '/v1/chat/completions', payload())
+        # A cap this wide is no promise of a long answer: the model stopped at one token and that is the reply.
+        assert json.loads(raw)['choices'][0]['message']['content'] == 'hello'      # token 12 is the end token
+        assert json.loads(raw)['choices'][0]['finish_reason'] == 'stop'
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=4096))[0] == 200
+        assert wire.max_new_asked[-1] == 4096
+        assert request(server, 'POST', '/v1/chat/completions',
+                       {'messages': [{'role': 'user', 'content': 'hi'}],
+                        'options': {'num_predict': 128}})[0] == 200
+        assert wire.max_new_asked[-1] == 128
+        assert handler.metrics.metrics()['live']['max_tokens'] is None       # the run is over; no live cap
+        assert handler.metrics.metrics()['totals']['requests'] == 4
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_a_long_prompt_shortens_the_cap_it_did_not_name():
+    # 70,000 cells of prompt in a 262,144-cell owner: the fit is what stops the engine's own capacity check from
+    # refusing the whole request.
+    wire = FakeWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1] * 70000,
+                             token_bytes=lambda token: wire.token_data[token], eos_ids={12}, api_key='secret',
+                             request_timeout=2, body_limit=4096)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload())[0] == 200
+        assert wire.max_new_asked == [OWNER_CELLS - 70000]
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=OWNER_CELLS - 69999))[0] == 200
+        assert wire.max_new_asked[-1] == OWNER_CELLS - 70000                 # the cap asked for did not fit either
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_a_batch_item_that_names_no_cap_is_fitted_the_same_way():
+    class BatchLifecycle:
+        def __init__(self):
+            self.asked = []
+
+        def run_batch(self, requests, *, timeout, cancel):
+            self.asked.append([item['max_new'] for item in requests])
+            return [{'lease': None, 'epoch': None, 'prompt': len(item['prompt']), 'reused': 0, 'generated': 1,
+                     'occupied': len(item['prompt']) + 1, 'tokens': [11], 'submitted_prompt': item['prompt']}
+                    for item in requests]
+
+    life = BatchLifecycle()
+    handler = create_handler(life, model='test-model', render_prompt=lambda messages: [1] * 120000,
+                             token_bytes=lambda token: b'hello', eos_ids={12}, api_key='secret', request_timeout=2)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = {'requests': [{'messages': [{'role': 'user', 'content': 'one'}]},
+                            {'messages': [{'role': 'user', 'content': 'two'}], 'max_tokens': 4096}]}
+        status, _, raw = request(server, 'POST', '/v1/orin/batch', body)
+        assert status == 200 and json.loads(raw)['usage']['completion_tokens'] == 2   # one token for each of the two items
+        # The item that named nothing got the room its own 120,000-cell prompt left; the item that named 4,096 kept
+        # what it asked for because it fit.
+        assert life.asked == [[OWNER_CELLS - 120000, 4096]]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+# ------------------------------------------------- a prompt read in progress, and what it can honestly say
+
+class PrefillRun:
+    """A run that stays in its prompt read: S_POLL events keep arriving and no token comes until the gate opens.
+    This is the state the board's engine spends most of a long prompt in, and the only state in which a reading
+    position means anything."""
+
+    def __init__(self, wire, lease, prompt):
+        self.wire, self.lease, self.prompt, self.i = wire, lease, list(prompt), 0
+        self.started = time.perf_counter()
+
+    def event(self, timeout):
+        return Event('poll')
+
+    def respond(self, action, timeout):
+        if action == 'cancel':
+            self.wire.cancelled.set()
+            return Event('cancelled')
+        if not self.wire.prefill_gate.is_set():
+            time.sleep(.002)                       # the engine is busy; this stand-in should not spin
+            return Event('poll')
+        if self.i >= len(self.wire.tokens):
+            return self.done()
+        token = self.wire.tokens[self.i]
+        self.i += 1
+        return Event('token', token=token)
+
+    def done(self):
+        return Event('done', prompt=len(self.prompt), reused=self.wire.reused_cells, generated=self.i)
+
+
+class SlottedLease:
+    """The board's shape of a conversation owner: the wire handle the lifecycle keeps carries the slot it sits on and
+    the generation of the owner on it (orin_shared_wire.Lease), which is what lets a commit name a run."""
+
+    def __init__(self, slot, generation):
+        self.slot, self.generation = slot, generation
+
+
+class PrefillWire(FakeWire):
+    def __init__(self):
+        super().__init__()
+        self.prefill_gate = threading.Event()
+        self.reused_cells = 600
+
+    def new(self, timeout):
+        lease = SlottedLease(1, 4)                 # slot 1, owner generation 4
+        self.live.add(lease)
+        return lease
+
+    def run(self, lease, prompt, max_new, timeout, sampling=None):
+        if lease not in self.live:
+            raise Refused('stale')
+        self.max_new_asked.append(max_new)
+        return PrefillRun(self, lease, prompt)
+
+
+def test_a_run_held_in_its_prompt_read_reports_where_the_read_got_to():
+    lines = []
+    wire = PrefillWire()
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1] * 3000,
+                             token_bytes=lambda token: wire.token_data[token], eos_ids={12}, api_key='secret',
+                             request_timeout=2, body_limit=4096, progress_every_s=0.0, progress_out=lines.append)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        done = threading.Thread(target=lambda: request(server, 'POST', '/v1/chat/completions',
+                                                        payload(max_tokens=64, stream=True)), daemon=True)
+        done.start()
+        try:
+            metrics = handler.metrics
+            live = json_get(server, '/metrics')[1]['live']
+            while live['state'] != 'reading':
+                time.sleep(.01)
+                live = json_get(server, '/metrics')[1]['live']
+            assert live['prompt_read'] is None and live['prompt_total'] == 3000   # nothing has named a position yet
+            assert live['reused'] is None and live['prefill_tok_s_mean'] is None
+            assert metrics.metrics()['engine']['prefill_position'] is False
+
+            # The engine's own line, applied as the drain applies it: the owner held 600 cells and now holds 1,624.
+            assert metrics.prefill_commit(slot=1, generation=4, old_cells=600, cells=1624) is True
+            live = json_get(server, '/metrics')[1]['live']
+            assert live['prompt_read'] == 1624 and live['prompt_total'] == 3000 and live['reused'] == 600
+            assert metrics.metrics()['engine']['prefill_position'] is True
+            # The slot row this run sits on carries the same reading position the live card shows, and it is named as
+            # reading with the owner's generation.  A slot holding nothing reports no position at all.
+            assert [row['prompt_read'] for row in live['slots']] == [None, 1624, None, None]
+            assert [row['state'] for row in live['slots']] == ['idle', 'reading', 'idle', 'idle']
+            assert live['slots'][1]['generation'] == 4 and live['slots'][1]['prompt_tokens'] == 3000
+            assert live['slots'][1]['held_tokens'] == 0        # DONE has not brought the new record in yet
+            assert live['outside_slots'] == 0                  # this run is attributed to an owner, not outside them
+
+            _, v1 = json_get(server, '/v1/status')
+            assert v1['activity']['in_flight'] == 1
+            _, _, prom = get(server, '/metrics/prometheus')
+            # What llama.cpp's own dashboard reads while a request is on the wire.  There is no prompt-read gauge to
+            # claim here: the totals counters only move with a finished run, and inventing a live one would be a number
+            # this lane has no span for.
+            assert 'llamacpp:requests_processing 1' in prom.decode()
+            assert 'llamacpp:requests_deferred 0' in prom.decode()
+            _, telem = json_get(server, '/v1/telemetry')
+            assert telem['rates']['answer_tok_s'] is None               # nothing has been generated yet
+            assert telem['rates']['prefill_tok_s'] is None      # one commit names no span to divide it by
+            wire.prefill_gate.set()
+        finally:
+            wire.prefill_gate.set()
+        done.join(4)
+        assert lines and lines[0].startswith('[strata] reading the prompt:')
+        assert any('1,624 of 3,000' in line for line in lines), lines
+        record = handler.metrics.metrics()['requests'][0]
+        assert record['prompt_tokens'] == 3000 and record['reused'] == 600
+        assert record['prompt_read'] == 1624 and record['prompt_total'] == 3000
+    finally:
+        wire.prefill_gate.set()
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()
+
+
+def test_the_reading_line_uses_the_position_the_engine_named_and_its_fallback_before_it():
+    from server_parts.orin_shared_http import _Progress
+    from server_parts.orin_shared_metrics import OrinMetrics
+    metrics = OrinMetrics(model='test-model', context=OWNER_CELLS, output_cap=MAX_OUTPUT_TOKENS, clock=lambda: 100.0)
+    row = metrics.begin(prompt_tokens=12345, max_new=512)
+    class Clock:
+        def __init__(self):
+            self.at = 1000.0
+
+        def __call__(self):
+            return self.at
+
+        def advance(self, seconds):
+            self.at += seconds
+
+    clock = Clock()
+    lines = []
+    progress = _Progress(12345, 512, every=0.0, out=lines.append, clock=clock, row=row, metrics=metrics)
+    clock.advance(2.0)
+    progress.tick(0)                       # no commit yet: serve's fallback form (server.py:6418)
+    assert lines == ['[strata] reading the prompt: 12,345 tokens, 2 s so far']
+    assert metrics.prefill_commit(slot=2, generation=9, old_cells=500, cells=4096) is True
+    clock.advance(3.0)
+    progress.tick(0)
+    assert lines[1] == '[strata] reading the prompt: 4,096 of 12,345 tokens, 5 s so far'
+    assert metrics.prefill_commit(slot=2, generation=9, old_cells=4096, cells=12345) is True
+    clock.advance(3.0)
+    progress.tick(0)
+    assert lines[2].startswith('[strata] reading the prompt: 12,345 of 12,345 tokens,')
+    assert all('12345' not in line for line in lines)       # grouped, never a raw count of a raw prompt
+    metrics.close()
+
+
+def test_a_finished_run_records_the_decode_span_it_measured():
+    # Each token is delivered through a token_bytes call that takes a measurable slice of the route's clock, so the
+    # span between the first token and DONE is a real number and the rate built from it is a real number.
+    wire = FakeWire()
+    wire.tokens = [11] * 24 + [12]
+    wire.token_data = {11: b'x', 12: b''}
+    lifecycle = Lifecycle(wire, io_timeout=.5)
+    def token_bytes(token):
+        time.sleep(.001)
+        return wire.token_data[token]
+    handler = create_handler(lifecycle, model='test-model', render_prompt=lambda messages: [1] * 1200,
+                             token_bytes=token_bytes, eos_ids={12}, api_key='secret', request_timeout=4)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=64))[0] == 200
+        metrics = handler.metrics
+        one = metrics.metrics()['requests'][0]
+        assert one['output_tokens'] == 25 and one['finish'] == 'stop'
+        assert one['decode_ms'] is not None and one['decode_ms'] > 0
+        assert one['decode_tok_s'] == pytest.approx(25 / (one['decode_ms'] / 1000.0), rel=1e-2)
+        assert one['prompt_ms'] is not None and one['prompt_ms'] >= 0
+        totals = metrics.metrics()['totals']
+        assert totals['decode_ms'] == pytest.approx(one['decode_ms'], abs=.05)
+        assert totals['decode_ms'] > 0 and totals['prompt_ms'] >= 0
+        # llama.cpp's own throughput counter, which stayed 0.0 while this route mislaid the span
+        text = get(server, '/metrics/prometheus')[2].decode()
+        gauge = [line for line in text.splitlines() if line.startswith('llamacpp:tokens_predicted_seconds_total')]
+        assert gauge and float(gauge[0].split()[-1]) > 0
+        _, v1 = json_get(server, '/v1/status')
+        assert v1['last_timings']['predicted_n'] == 25 and v1['last_timings']['predicted_ms'] == one['decode_ms']
+        assert v1['last_timings']['prompt_n'] == 1200
+        # The finished record is what the telemetry's recent-request rows read, so the span shows up there too.
+        assert metrics.telemetry_view()['recent'][0]['decode_ms'] == one['decode_ms']
+    finally:
+        server.shutdown()
+        server.server_close()
+        lifecycle.close()
+        thread.join()
+    handler.metrics.close()

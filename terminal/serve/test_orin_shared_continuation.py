@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from server_parts.orin_shared_bootstrap import continuation_composer, make_renderers
 from server_parts.orin_shared_http import create_handler
 from server_parts.orin_shared_lifecycle import Lifecycle
-from server_parts.orin_shared_wire import OWNER_CELLS, Event, Refused
+from server_parts.orin_shared_wire import OWNER_CELLS, MAX_OUTPUT_TOKENS, Event, Refused
 from serve.frontend import ChatTemplate, literal_tags
 from serve.server_parts.end_tokens import end_token_ids
 from strata_tokenizer import Tokenizer
@@ -37,6 +37,7 @@ class Engine:
 
     def __init__(self, script):
         self.script, self.live, self.seen = list(script), set(), []
+        self.max_new_seen = []          # what each run was actually given, after this process fitted it
         self.committed, self.active = {}, 0
         self.overlap, self.cancelled = False, threading.Event()
         self._lease, self._lock = 0, threading.Lock()
@@ -59,6 +60,7 @@ class Engine:
         if len(prompt) + max_new > OWNER_CELLS:
             raise Refused('capacity')
         self.seen.append((lease, tuple(prompt)))
+        self.max_new_seen.append(max_new)
         return EngineRun(self, lease, list(prompt), max_new, self.script)
 
     def quit(self, timeout):
@@ -378,3 +380,38 @@ def test_delayed_http_retention_cannot_publish_over_new_same_lease_run():
             first.join(2)
             if second is not None:
                 second.join(2)
+
+
+def test_a_reused_prefix_longer_than_the_rendered_prompt_shortens_the_cap(trimmed_answer):
+    """The cap is fitted against the room the engine's prompt leaves, not the room the route could see.
+
+    A lease re-sends its owner's committed ids, and after a trimmed answer that prefix is longer than the prompt the
+    route rendered.  A request that names no cap - or names one larger than this owner's room - is answered with the
+    cap shortened to that room.  It used to be refused with 413 by the engine's own capacity check, for no reason
+    anyone chose.
+    """
+    server, engine, lifecycle, tok, render_prompt = trimmed_answer
+    lease = new_lease(server)
+    owner = owner_of(lifecycle, lease)
+    assert chat(server, GREET, lease)[0] == 200
+    prompt_one, committed = list(engine.seen[0][1]), list(engine.committed[owner])
+    assert committed == prompt_one + [SPACE, 29, 9, 23, SPACE, EOS]
+
+    messages = GREET + [{'role': 'assistant', 'content': ' yes '}, {'role': 'user', 'content': 'next'}]
+    plain = render_prompt(messages)
+    status, _, reply = chat(server, messages, lease)
+    assert status == 200
+    seen = list(engine.seen[1][1])
+    assert len(seen) > len(plain), 'the fixture no longer shows a reused prefix longer than the render'
+    # The room the engine's own `prompt + max_new <= capacity` check leaves for exactly this prompt.
+    assert engine.max_new_seen[-1] == OWNER_CELLS - len(seen)
+
+    # The same rule for a cap the client did name, on a second owner: a request that asks for the whole
+    # 262,144-token output ceiling is given the room its own longer reused prefix leaves, not a refusal.
+    other = new_lease(server)
+    assert chat(server, GREET, other)[0] == 200
+    status, _, reply = chat(server, messages, other, max_tokens=MAX_OUTPUT_TOKENS)
+    assert status == 200
+    assert engine.seen[-1][0] == owner_of(lifecycle, other)
+    assert engine.max_new_seen[-1] == OWNER_CELLS - len(engine.seen[-1][1])
+    assert json.loads(reply)['choices'][0]['finish_reason'] == 'stop'

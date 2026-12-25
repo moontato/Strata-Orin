@@ -6,6 +6,7 @@ from pathlib import Path
 import inspect
 import os
 import secrets
+import re
 import signal
 import subprocess
 import sys
@@ -13,7 +14,8 @@ import threading
 
 from .orin_shared_http import _turn_digest, create_handler
 from .orin_shared_lifecycle import Lifecycle
-from .orin_shared_wire import Client, WireError
+from .orin_shared_metrics import OrinMetrics
+from .orin_shared_wire import Client, MAX_OUTPUT_TOKENS, OWNER_CELLS, WireError
 from .orin_shared_mtp_wire import Client as MtpBatchClient
 
 
@@ -120,6 +122,35 @@ def engine_environment(home: Path, library_dirs=()):
 
 
 _ENGINE_COMMIT_LINE = 'strata: Orin serving commit '   # the C++ serving loop's own line for every committed block
+# That line, spelled out (program/generate.cpp:14840, written by the adapter's witness callback for every block it
+# commits - one per 1024-cell prefill unit, orin_shared_serve_cuda.hpp:146/816/830, one per generated cell at 361):
+#   strata: Orin serving commit slot=U generation=llu old_cells=U cells=U nonidentity_new=U assigned_pages=U
+#           dispatch=prefill|verify cpu_entries=0 gpu_expert_groups=lld
+# `old_cells` and `cells` are that conversation owner's cell counts before and after this commit, and `dispatch` says
+# which kind it was: "prefill" for a unit of the prompt being read (serve_prefill, generate.cpp:14784-14786), "verify"
+# for a step (serve_step, 14800-14802).  Nothing on the S_ wire carries a position while a prompt is read, so this is
+# the only place this server can learn how far the read got, how many cells the owner already held, and what a prompt
+# read costs per second.
+_ENGINE_COMMIT = re.compile(
+    r'^strata: Orin serving commit slot=(\d{1,4}) generation=(\d{1,20}) old_cells=(\d{1,10}) cells=(\d{1,10}) '
+    r'nonidentity_new=(\d{1,10}) assigned_pages=(\d{1,10}) dispatch=(prefill|verify)\b')
+
+
+def engine_commit_progress(line):
+    """The prompt-reading commit in one engine stderr line, in the shape `OrinMetrics.prefill_commit` takes, or None.
+
+    None for every other line the engine writes - including this same line with `dispatch=verify`, which is a cell
+    written in the answer and not progress through the prompt - and for anything that is not that line with its
+    fields in its own order.  Only shape is checked here; what the numbers may do to a running request is decided in
+    `prefill_commit`, which is where a slot or generation that matches no reading request is dropped.
+    """
+    if not line:
+        return None
+    found = _ENGINE_COMMIT.match(line)
+    if found is None or found.group(7) != 'prefill':
+        return None
+    slot, generation, old_cells, cells = (int(found.group(i)) for i in (1, 2, 3, 4))
+    return {'slot': slot, 'generation': generation, 'old_cells': old_cells, 'cells': cells}
 
 
 def engine_log_commits(env=None):
@@ -148,20 +179,33 @@ def serving_cors_origins(env=None):
     return tuple(part.strip() for part in str(raw.get('STRATA_ORIN_CORS_ORIGINS', '')).split(',') if part.strip())
 
 
-def forward_engine_stderr(process, *, log_commits=False, sink=None):
+def forward_engine_stderr(process, *, log_commits=False, sink=None, on_commit=None):
     """Move the engine's stderr to this process's own output line by line, unchanged - except for one class of line:
-    the per-commit line the C++ serving loop writes for every block it commits (`strata: Orin serving commit 128
-tokens` and its siblings), which buries everything else in a service log and is kept only on the opt-in above.
+    the per-commit line the C++ serving loop writes for every block it commits, which buries everything else in a
+    service log and is kept only on the opt-in above.
 
-    The pipe is read to its end and never left unread: an engine that cannot write its stderr stops generating.  The
-    drain ends by itself when the engine closes the pipe, and it is a daemon thread, so a hung engine cannot keep
-    this process alive behind it."""
+    `on_commit(fields)` is handed that same line's reading progress before the line is dropped: the four numbers and
+    nothing else (see `engine_commit_progress`).  It runs on this drain thread, whatever thread started the engine,
+    and only for a line that is that line with `dispatch=prefill`.  Keeping the lines out of the log and reading them
+    for progress are separate questions: a caller that asks for the lines in the log gets them *and* their progress.
+    A callback that raises is this process's own bug and does not stop the pipe being drained - an engine that cannot
+    write its stderr stops generating.
+
+    The pipe is read to its end and never left unread.  The drain ends by itself when the engine closes the pipe, and
+    it is a daemon thread, so a hung engine cannot keep this process alive behind it."""
     out = sys.stderr if sink is None else sink
 
     def drain():
         try:
             for raw in process.stderr or ():
                 line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                if on_commit is not None:
+                    commit = engine_commit_progress(line)
+                    if commit is not None:
+                        try:
+                            on_commit(**commit)
+                        except Exception:
+                            pass      # reading progress is not worth blocking the engine's stderr over
                 if not log_commits and line.startswith(_ENGINE_COMMIT_LINE):
                     continue
                 print(line, file=out, flush=True)
@@ -533,10 +577,32 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             raise InterruptedError
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, env=env, cwd=args.home)
+
+        def ready():
+            # The engine is up when its process is alive and this lifecycle has not failed.  It is read from the
+            # record below too, which is built while the engine is still loading: with no lifecycle yet, nothing here
+            # claims an engine that is not up.
+            return process.poll() is None and lifecycle is not None and lifecycle.available()
+
+        # This process's own record of its runs, built before the engine starts because the stderr drain writes into
+        # it: the serving loop's per-commit lines are the only prompt-read position this lane gets (S_POLL carries
+        # none), and they are what prefill_commit() turns into live.prompt_read, live.reused and the prompt-read rate
+        # that GET /metrics, /metrics/prometheus and /v1/telemetry report.  The lifecycle's read-only views are
+        # reached through the same name, resolved when a route reads them rather than when this is built.
+        record = OrinMetrics(model=args.model, context=OWNER_CELLS, output_cap=MAX_OUTPUT_TOKENS,
+                             ready=ready, vision=lambda: stage_pictures is not None,
+                             queue_view=lambda: lifecycle.queue_view() if lifecycle is not None else None,
+                             slot_view=lambda: lifecycle.slot_view() if lifecycle is not None else None,
+                             chat_template=getattr(template, 'source', None),
+                             chat_template_caps=getattr(template, 'caps', None),
+                             family='qwen4' if getattr(template, '_is_qwen4', False) else None,
+                             telemetry=serving_telemetry(os.environ))
         # The engine's stderr moves through this process so the one line the serving loop repeats per commit can be
         # kept out of the service log (engine_log_commits); everything else is written out unchanged.  The pipe is
-        # drained from the start, including through the load, so the engine is never blocked by it.
-        stderr_drain = forward_engine_stderr(process, log_commits=engine_log_commits(os.environ))
+        # drained from the start, including through the load, so the engine is never blocked by it, and every commit
+        # of a prompt being read reaches this record as the engine writes it.
+        stderr_drain = forward_engine_stderr(process, log_commits=engine_log_commits(os.environ),
+                                             on_commit=record.prefill_commit)
         client = (MtpBatchClient(process, vocab_size=vocab) if args.orin_shared_mtp_batch
                   else Client(process, vocab_size=vocab))
         if stop.is_set():
@@ -546,18 +612,13 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             raise InterruptedError
         lifecycle = Lifecycle(client, queue_limit=16, io_timeout=120.)
 
-        def ready():
-            return process.poll() is None and lifecycle.available()
-
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
                                  token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
                                  continuation=compose, picture_stager=stage_pictures, sampling=assets.sampling,
                                  body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024),
-                                 chat_template=getattr(template, 'source', None),
-                                 chat_template_caps=getattr(template, 'caps', None),
-                                 family='qwen4' if getattr(template, '_is_qwen4', False) else None,
-                                 cors_origins=serving_cors_origins(os.environ),
-                                 telemetry=serving_telemetry(os.environ))
+                                 # the record the drain already writes into, not a second one for the routes to build
+                                 metrics=record,
+                                 cors_origins=serving_cors_origins(os.environ))
         with OrinListener(args.port, handler, host=args.host) as listener:
             host, port = listener.server_address[:2]
             print(f'[strata] Orin shared serving ready at http://{host}:{port}', flush=True)

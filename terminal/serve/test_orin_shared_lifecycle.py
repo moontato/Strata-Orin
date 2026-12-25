@@ -435,3 +435,104 @@ def test_the_batch_output_limit_is_the_shared_ceiling_and_refuses_before_the_wir
         assert f.asked == 0                      # every one of them was refused before the wire was asked
         results = lifecycle.run_batch([{'prompt': [1], 'max_new': MAX_OUTPUT_TOKENS - 1}], timeout=.5)
         assert f.asked == 1 and results[0]['prompt'] == 1 and results[0]['generated'] == 0
+
+
+def test_the_output_limit_is_fitted_to_the_prompt_the_engine_reads():
+    """A lease re-sends its owner's committed ids, and that prompt is longer than the one the route rendered.  The
+    room is measured where the length the engine will read is known: a cap wider than it is shortened, and only a
+    prompt that leaves no room at all is refused - never truncated, and never sent wide just to be thrown away."""
+    from array import array
+
+    class Fit(Fake):
+        def __init__(self):
+            super().__init__()
+            self.given = []                    # (cells the engine was asked to read, cap it was given)
+
+        def run(self, lease, prompt, max_new, timeout):
+            self.record('run')
+            self.given.append((len(prompt), max_new))
+            return FakeRun(self, lease)
+
+    f = Fit()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        owner = lifecycle.create()
+
+        def finish(lease, prompt, max_new, prepare=None):
+            with lifecycle.run(lease, prompt, max_new, prepare=prepare) as run:
+                run.event(); run.respond('next'); run.respond('finish')
+            return run.epoch
+
+        epoch = finish(owner, [1], 8)
+        assert lifecycle.retain(owner, epoch=epoch, ids=array('i', [1, 2, 3, 4, 5, 6, 7, 8]),
+                                prev_count=1, prev_sha='digest', answer='answer')
+        composed = lambda record: None if record is None else list(record.ids) + [9]
+
+        # The widest cap this lane knows, asked for on a lease whose own ids make the prompt 9 cells.
+        f.given.clear()
+        epoch = finish(owner, [9], MAX_OUTPUT_TOKENS, prepare=composed)
+        assert f.given == [(9, OWNER_CELLS - 9)]
+        assert lifecycle.retained_ids(owner) is None            # a run takes its owner's record with it, as always
+
+        # A cap that already fits is sent exactly as it was written: nothing here invents a shorter answer.
+        assert lifecycle.retain(owner, epoch=epoch, ids=array('i', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+                                prev_count=1, prev_sha='digest', answer='answer')
+        f.given.clear()
+        finish(owner, [11], 4096, prepare=composed)     # 10 retained ids + the 1 cell this turn adds
+        assert f.given == [(11, 4096)]                  # a cap that fits its room is sent as written
+
+        # A prompt that fills its owner is refused, and no run is asked for.
+        f.given.clear()
+        full = list(range(OWNER_CELLS))
+        with pytest.raises(Refused) as caught:
+            lifecycle.run(owner, [1], 8, prepare=lambda record: full)
+        assert caught.value.reason == 'capacity' and f.given == []
+
+
+def test_the_sampled_mtp_batch_lane_applies_the_same_room_to_every_item():
+    from array import array
+
+    class Cursor:
+        def __init__(self, prompt):
+            self._prompt, self._terminal = prompt, False
+
+        def event(self, io_timeout):
+            return Event('poll')
+
+        def respond(self, action, io_timeout):
+            self._terminal = True
+            if action == 'cancel':
+                return Event('cancelled')
+            return Event('done', prompt=len(self._prompt), reused=0, generated=0, occupied=len(self._prompt))
+
+    class Batch(Fake):
+        def __init__(self):
+            super().__init__()
+            self.asked = []
+
+        def run_batch(self, requests, io_timeout):
+            self.asked.append([(len(request['prompt']), request['max_new']) for request in requests])
+            return {request['lease']: Cursor(request['prompt']) for request in requests}
+
+    f = Batch()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        owner = lifecycle.create()
+        with lifecycle.run(owner, [1], 1) as run:
+            run.event(); run.respond('next'); run.respond('finish')
+        assert lifecycle.retain(owner, epoch=run.epoch, ids=array('i', [1] + list(range(2, 500))),
+                                prev_count=1, prev_sha='digest', answer='answer')
+        composed = lambda record: None if record is None else list(record.ids) + [9]
+
+        results = lifecycle.run_batch([{'lease': owner, 'prompt': [9], 'max_new': MAX_OUTPUT_TOKENS,
+                                        'prepare': composed},
+                                       {'lease': None, 'prompt': [1], 'max_new': 4096}], timeout=1)
+        # The leased item's prompt is its owner's 499 committed ids plus the one cell this turn adds; its cap is
+        # fitted to the room that leaves.  The lease-less item is its own owner and keeps the cap it asked for.
+        assert f.asked == [[(500, OWNER_CELLS - 500), (1, 4096)]]
+        assert results[0]['prompt'] == 500 and results[1]['prompt'] == 1
+
+        f.asked.clear()
+        with pytest.raises(Refused) as caught:
+            lifecycle.run_batch([{'lease': owner, 'prompt': [1], 'max_new': 8,
+                                  'prepare': lambda record: list(range(OWNER_CELLS))}], timeout=1)
+        assert caught.value.reason == 'capacity' and f.asked == []
+

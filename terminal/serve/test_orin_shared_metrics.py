@@ -77,14 +77,16 @@ def test_a_run_moves_from_reading_to_generating_and_leaves_nothing_behind():
 
 
 def test_the_numbers_this_lane_has_no_source_for_stay_null():
-    """S_POLL carries no position and this wire carries no draft counters, so nothing here pretends otherwise: the
-    prompt's progress, the prefill rate, the reused cells before DONE, and both draft totals."""
+    """Nothing on the wire says how far a prompt read got and this lane has no draft counters, so nothing here
+    invents either: the read position and the reused prefix stay null until the engine's own per-commit lines name
+    them, the prefill rate until a commit gives it a span to divide by, and both draft totals always."""
     m = record()
     m.begin(prompt_tokens=4096, max_new=8)
     live = m.metrics()['live']
-    assert live['prompt_read'] is None and live['prompt_total'] is None
-    assert live['prefill_tok_s_mean'] is None and live['reused'] is None
-    m.metrics()['engine']['prefill_position'] is False
+    assert live['prompt_read'] is None and live['reused'] is None
+    assert live['prefill_tok_s_mean'] is None
+    assert live['prompt_total'] == 4096        # this route counted its own prompt; the engine has not said where it is
+    assert m.metrics()['engine']['prefill_position'] is False
     assert m.metrics()['engine']['gen'] is None
 
     run_to_end(m)
@@ -451,3 +453,103 @@ def test_the_record_holds_no_prompt_reply_or_key():
 def prometheus_text(m):
     from serve import prometheus
     return prometheus.render(m.metrics(), m.latencies())
+
+
+# ------------------------------------------------- the engine's per-commit lines as the reading position
+
+COMMIT = 'slot={} generation={} old_cells={} cells={}'
+
+
+def test_a_prefill_commit_names_where_the_read_got_to_and_starts_the_clock():
+    m = record()
+    row = m.begin(prompt_tokens=3000, max_new=100)
+    row['slot'] = 1
+    assert m.prefill_commit(slot=1, generation=7, old_cells=500, cells=1524) is True
+    live = m.metrics()['live']
+    assert live['state'] == 'reading' and live['prompt_read'] == 1524 and live['prompt_total'] == 3000
+    # the cells this owner already held at the first commit are the reused prefix S_DONE reports at the end
+    assert live['reused'] == 500 and live['prefill_tok_s_mean'] is None      # one commit: no span to divide by
+    assert m.metrics()['engine']['prefill_position'] is True
+    assert m.prompt_progress(row) == (1524, 3000)
+
+    m._clock.advance(2.0)
+    assert m.prefill_commit(slot=1, generation=7, old_cells=1524, cells=2548) is True
+    live = m.metrics()['live']
+    assert live['prompt_read'] == 2548 and live['reused'] == 500
+    # 1,024 cells read in the 2 s since the first commit, and 2,048 in the 2 s since the run was taken
+    assert live['prefill_tok_s_mean'] == pytest.approx(1024 / 2.0)
+
+    m.first_token(row)
+    m.finish(row, finish='stop', prompt_tokens=3000, reused=500, generated=3, prompt_ms=900.0, decode_ms=300.0)
+    one = m.metrics()['requests'][0]
+    # what the commits measured survives the run; the position the engine named beats the arithmetic from DONE
+    assert one['prompt_read'] == 2548 and one['prompt_total'] == 3000 and one['reused'] == 500
+    assert one['prefill_tok_s_mean'] == pytest.approx(512.0)
+
+
+def test_a_commit_for_a_different_owner_a_moved_generation_or_a_finished_run_is_dropped():
+    def slots():
+        return {1: {'held': True, 'generation': 7, 'committed_cells': 300}}
+    m = record(slot_view=slots)
+    row = m.begin(prompt_tokens=2000, max_new=8)
+    row['slot'] = 1
+    # this lane holds four owners at once: a frame for another slot cannot describe this run's prompt
+    assert m.prefill_commit(slot=2, generation=7, old_cells=0, cells=1024) is False
+    # and the generation this run holds moved on, so the line is not about the cells this run is filling
+    assert m.prefill_commit(slot=1, generation=8, old_cells=0, cells=1024) is False
+    assert m.metrics()['live']['prompt_read'] is None and m.metrics()['engine']['prefill_position'] is False
+    # a run whose slot this route does not know still takes the commit, as long as it is the only one reading
+    other = record()
+    r2 = other.begin(prompt_tokens=2000, max_new=8)
+    assert other.prefill_commit(slot=3, generation=4, old_cells=0, cells=100) is True
+    assert other.metrics()['live']['prompt_read'] == 100
+    # numbers that do not add up, in either order: a commit that adds no cell, or walks the read backwards
+    assert other.prefill_commit(slot=3, generation=4, old_cells=100, cells=100) is False
+    assert other.prefill_commit(slot=3, generation=4, old_cells=100, cells=99) is False
+    assert other.prefill_commit(slot=3, generation=4, old_cells=100, cells=-5) is False
+    assert other.prefill_commit(slot=3, generation=4, old_cells=None, cells=200) is False
+    assert other.prefill_commit(slot=3, generation=4, old_cells=200, cells=10 ** 12) is False   # past an owner's cap
+    assert other.metrics()['live']['prompt_read'] == 100                                        # nothing changed
+    # once the run is answering, its prompt read is over: a commit after it is someone else's business
+    other.first_token(r2)
+    assert other.prefill_commit(slot=3, generation=4, old_cells=100, cells=400) is False
+    other.finish(r2, finish='stop', prompt_tokens=2000, reused=0, generated=2, prompt_ms=100.0, decode_ms=100.0)
+    assert other.prefill_commit(slot=3, generation=4, old_cells=0, cells=100) is False         # nothing is reading
+
+
+def test_the_prompt_total_the_route_counted_is_what_a_commit_is_measured_against():
+    # A lease re-sends the whole conversation, so the engine reads more cells than the request rendered: the record
+    # is told the real number, and a commit that runs past it is reported as the whole prompt, not past it.
+    m = record()
+    row = m.begin(prompt_tokens=613, max_new=64)
+    m.note_prompt_total(row, 3000)
+    assert m.metrics()['live']['prompt_total'] == 3000
+    assert m.prefill_commit(slot=0, generation=1, old_cells=0, cells=4096) is True
+    assert m.prompt_progress(row) == (3000, 3000)
+    m.note_prompt_total(row, 1)                        # mid-read, a smaller total would read as "1 of 1"
+    assert m.metrics()['live']['prompt_total'] == 3000
+
+
+def test_the_answer_rate_follows_serives_rule_for_the_decode_span():
+    # server.py:7101-7102: the rate is tokens after the first, over the span between the first and the last, so a
+    # one-token answer has no span and reports no rate at all.
+    m = record()
+    one = m.begin(prompt_tokens=100, max_new=16)
+    m.first_token(one)
+    m.step(one, phase='answering', generated=1)
+    m.finish(one, finish='stop', prompt_tokens=100, reused=0, generated=1, prompt_ms=40.0, decode_ms=12.0)
+    row = m.metrics()['requests'][0]
+    assert row['decode_ms'] == 12.0 and row['decode_tok_s'] is None
+
+    two = m.begin(prompt_tokens=100, max_new=16)
+    m.first_token(two)
+    m.step(two, phase='answering', generated=24)
+    m.finish(two, finish='length', prompt_tokens=100, reused=0, generated=24, prompt_ms=900.0, decode_ms=1200.0,
+             timings={'prompt_ms': 900.0, 'predicted_ms': 1200.0, 'predicted_n': 24})
+    row = m.metrics()['requests'][0]
+    assert row['decode_ms'] == 1200.0 and row['decode_tok_s'] == 20.0
+    totals = m.metrics()['totals']
+    assert totals['decode_ms'] == 1212.0 and totals['prompt_ms'] == 940.0
+    # the counter llama.cpp's dashboard reads was 0.0 while this route mislaid the span
+    assert 'llamacpp:tokens_predicted_seconds_total 1.212' in m.prometheus()
+    assert m.v1_status()['last_timings']['predicted_ms'] == 1200.0
