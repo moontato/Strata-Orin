@@ -106,7 +106,7 @@ class FakeRun:
         return Event("token", token=token)
 
 
-def _serve(sampling_lane, prompt_of=None, prefix_cache=False):
+def _serve(sampling_lane, prompt_of=None, prefix_cache=False, encode_text=None):
     wire = FakeWire()
     lifecycle = Lifecycle(wire, io_timeout=.5, prefix_cache=prefix_cache)
     def render_prompt(messages, *, enable_thinking=False, tools=None):
@@ -118,7 +118,8 @@ def _serve(sampling_lane, prompt_of=None, prefix_cache=False):
         return [1, 2, 11, 12, 3] if messages[-1]['content'] == 'continued' else [1, 2]
     handler = create_handler(lifecycle, model="test-model", render_prompt=render_prompt,
                              token_bytes=lambda t: wire.token_data[t], eos_ids={12},
-                             api_key="secret", request_timeout=2, body_limit=2048, sampling=sampling_lane)
+                             api_key="secret", request_timeout=2, body_limit=2048, sampling=sampling_lane,
+                             encode_text=encode_text)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -551,14 +552,14 @@ def test_unsupported_fields_log_names_only_and_escape_newlines(serving, capsys):
 
 
 @pytest.mark.parametrize('effort,thinking', [
-    (None, False), ('none', False), ('minimal', True), ('low', True), ('medium', True),
+    (None, False), ('none', False), ('minimal', False), ('low', True), ('medium', True),
     ('high', True), ('xhigh', True), ('default', True),
 ])
 def test_reasoning_hint_and_nonempty_tools_are_accepted_but_not_parsed(serving, effort, thinking):
     server, wire = serving
     wire.token_data[11] = b'<think>private thoughts</think>answer'
     body = payload(reasoning_effort=effort, tools=[{'type': 'function', 'function': {'name': 'weather'}}],
-                   tool_choice={'type': 'function', 'function': {'name': 'weather'}}, parallel_tool_calls=True)
+                   tool_choice='auto', parallel_tool_calls=True)
     status, _, raw = request(server, 'POST', '/v1/chat/completions', body)
     assert status == 200
     answer = json.loads(raw)['choices'][0]['message']
@@ -614,10 +615,9 @@ def test_native_tool_call_emission(serving, stream):
     status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(stream=stream, tools=tools))
     assert status == 200 and wire.rendered_tools == [tools]
     if stream:
-        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
-        call = next(e['choices'][0]['delta']['tool_calls'][0] for e in events
-                    if 'tool_calls' in e['choices'][0]['delta'])
-        assert call['index'] == 0 and events[-1]['choices'][0]['finish_reason'] == 'tool_calls'
+        _, _, calls, finish = streamed_reply(raw)
+        assert len(calls) == 1 and calls[0]['index'] == 0 and finish == 'tool_calls'
+        call = calls[0]
     else:
         choice = json.loads(raw)['choices'][0]
         assert choice['finish_reason'] == 'tool_calls'
@@ -694,9 +694,19 @@ def queue_text(wire, text, pieces):
 def streamed_reply(raw):
     events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
     deltas = [event['choices'][0]['delta'] for event in events]
-    calls = [call for delta in deltas for call in delta.get('tool_calls') or []]
+    calls = {}
+    for delta in deltas:
+        for fragment in delta.get('tool_calls') or []:
+            index = fragment['index']
+            call = calls.setdefault(index, {'index': index, 'function': {'name': '', 'arguments': ''}})
+            for field in ('id', 'type'):
+                if field in fragment:
+                    assert field not in call or call[field] == fragment[field]
+                    call[field] = fragment[field]
+            for field in ('name', 'arguments'):
+                call['function'][field] += fragment.get('function', {}).get(field, '')
     return (''.join(d.get('reasoning_content', '') for d in deltas),
-            ''.join(d.get('content', '') for d in deltas), calls,
+            ''.join(d.get('content', '') for d in deltas), [calls[i] for i in sorted(calls)],
             events[-1]['choices'][0]['finish_reason'])
 
 
@@ -725,7 +735,8 @@ def test_backported_parser_cases_through_shared_http(serving, stream, pieces, ef
         finish = choice['finish_reason']
     assert finish == 'tool_calls' and content == ''
     assert reasoning == expected_reasoning
-    assert len(calls) == 1 and calls[0]['type'] == 'function' and calls[0]['function']['name'] == name
+    assert len(calls) == 1 and calls[0]['id'].startswith('call_')
+    assert calls[0]['type'] == 'function' and calls[0]['function']['name'] == name
     assert json.loads(calls[0]['function']['arguments']) == arguments
 
 
@@ -746,11 +757,30 @@ def test_a_named_tool_call_without_a_declared_tool_stays_text(serving, stream):
     assert '<tool_call>' in content and '<function=read>' in content
 
 
-def test_string_tool_choice_and_parallel_false_are_accepted(serving):
-    server, _ = serving
-    assert request(server, 'POST', '/v1/chat/completions', payload(
-        tools=[{'type': 'function', 'function': {'name': 'weather'}}], tool_choice='required',
-        parallel_tool_calls=False))[0] == 200
+def test_string_tool_choice_and_parallel_false_are_accepted():
+    openings = []
+    def encode_text(text):
+        openings.append(text)
+        return [101, 102]
+    server, wire, lifecycle, thread = _serve(False, encode_text=encode_text)
+    try:
+        wire.tokens = [11, 12]
+        wire.token_data[11] = b'<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>'
+        tools = [{'type': 'function', 'function': {'name': 'weather', 'parameters': {
+            'type': 'object', 'properties': {'city': {'type': 'string'}}}}}]
+        status, _, raw = request(server, 'POST', '/v1/chat/completions', payload(
+            tools=tools, tool_choice='required', parallel_tool_calls=False))
+        assert status == 200, raw
+        assert openings == ['<tool_call>\n<function=weather>\n']
+        assert wire.seen == [(1, 2, 101, 102)] and wire.rendered_tools == [tools]
+        choice = json.loads(raw)['choices'][0]
+        assert choice['finish_reason'] == 'tool_calls'
+        calls = choice['message']['tool_calls']
+        assert len(calls) == 1 and calls[0]['id'].startswith('call_') and calls[0]['type'] == 'function'
+        assert calls[0]['function']['name'] == 'weather'
+        assert json.loads(calls[0]['function']['arguments']) == {'city': 'Paris'}
+    finally:
+        server.shutdown(); server.server_close(); lifecycle.close(); thread.join()
 
 
 def test_reasoning_hint_is_accepted_if_custom_renderer_has_no_switch():
