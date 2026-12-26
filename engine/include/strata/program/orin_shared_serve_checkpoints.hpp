@@ -42,6 +42,13 @@ struct ServingCheckpointConfig {
     uint32_t interval = 4096;
     uint32_t slots = 3;
     uint32_t min_target = 2048;
+    // The token that opens a chat turn, and the only cell a checkpoint is placed at on its own: the id 248045, the
+    // chat template's <|im_start|>, which is what --serve names for the same job (generate.cpp:1201-1203) and what
+    // it searches for when it splits a prompt read at the last one of them and checkpoints there
+    // (generate.cpp:25772-25779), and the same search its batch read makes (generate.cpp:23440-23445).  A checkpoint
+    // belongs just before it: everything the next turn of this conversation will send again, and none of the reply
+    // the next turn will re-render.  A negative value asks for no boundary checkpoint at all.
+    int64_t turn_token = 248045;
 };
 
 struct ServingCheckpointSelection {
@@ -73,6 +80,8 @@ public:
 
     bool enabled() const { return config_.enabled; }
     uint32_t owners() const { return (uint32_t) chains_.size(); }
+    // The turn-opening token this chain checkpoints at, or negative when the chain takes no turn boundary.
+    int64_t turn_token() const { return config_.turn_token; }
 
     void reset(uint32_t slot) {
         if (slot >= chains_.size()) throw std::out_of_range("checkpoint chain slot");
@@ -88,6 +97,13 @@ public:
             const auto& r = records[i];
             if (r.ids.empty() || r.ids.size() != r.cells || r.pages.size() != pages(r.cells)) return false;
             if (r.cells >= current_cells || r.ids.size() > prompt.size()) continue;
+            // A record taken at a chat turn - before that turn's reply was decoded - names no next token: -1 says
+            // nothing was ever decoded from its last cell.  Such a record may only stand for a prefix this request
+            // still has to prefill.  Handed to a request that reuses every one of its cells, the run would go
+            // straight to decode() with an owner whose next token is -1, and decode() refuses that; requiring one
+            // prompt cell past the record is what guarantees a prefill and its grow_step run first and leave a real
+            // next token behind (prefill_unit's last unit, orin_shared_serve_cuda.hpp).
+            if (r.next < 0 && r.cells >= prompt.size()) continue;
             if (std::equal(r.ids.begin(), r.ids.end(), prompt.begin()))
                 out = ServingCheckpointSelection{r.cells, pages(current_cells) - pages(r.cells), r.pages, r.image_keys};
         }
@@ -115,13 +131,22 @@ public:
         if (cells < current_cells) policy.observe((int64_t) cells, (int64_t) config_.min_target);
     }
 
-    ServingCheckpointSave save_decision(uint32_t slot, uint32_t cells) const {
+    // `turn_boundary` asks the question for a chat-turn boundary instead of for a run's end: see the rule below.
+    // The two-arg form is the rule a completed run is judged by, unchanged.
+    ServingCheckpointSave save_decision(uint32_t slot, uint32_t cells, bool turn_boundary = false) const {
         if (!enabled() || slot >= chains_.size() || !cells) return ServingCheckpointSave::none;
         const auto& chain = chains_[slot];
         if (chain.records.empty()) return ServingCheckpointSave::new_record;
         const uint32_t last = chain.records.back().cells;
         if (last == cells) return ServingCheckpointSave::exact;
         if (cells < last) return ServingCheckpointSave::none;
+        // A chat-turn boundary is the cell the next turn of this conversation reads from, so it is not judged by the
+        // cadence that spaces ordinary snapshots: a conversation whose first turn is 39 cells long has a reuse point
+        // at 39 cells, and waiting `interval` cells past the last record would leave the shortest conversations -
+        // the common case - with no record at all.  What still applies to a boundary: it must be deeper than the
+        // newest record (a shallower one would push a deeper record out of a bounded chain and this request could
+        // not restore from it either), and the same chain budget bounds how many records a chain holds.
+        if (turn_boundary) return ServingCheckpointSave::new_record;
         const auto& targets = chain.targets();
         if (std::find(targets.begin(), targets.end(), (int64_t) cells) != targets.end())
             return ServingCheckpointSave::new_record;
@@ -134,8 +159,11 @@ public:
     // saved is the newest item, and the policy chooses which older non-root item leaves to make room.
     std::vector<uint32_t> insert(uint32_t slot, ServingCheckpointRecord record) {
         if (!enabled() || slot >= chains_.size()) return {};
+        // -1 is a record's legitimate "no next token here": a checkpoint taken at a chat boundary has prefilled
+        // up to that cell and decoded nothing from it.  select() is what keeps such a record from ever being handed
+        // to a run that would decode straight from it.
         if (record.cells == 0 || record.ids.size() != record.cells ||
-            record.pages.size() != pages(record.cells) || record.next < 0)
+            record.pages.size() != pages(record.cells) || record.next < -1)
             throw std::invalid_argument("invalid Orin serving checkpoint record");
         auto& records = chains_[slot].records;
         auto it = std::lower_bound(records.begin(), records.end(), record.cells,

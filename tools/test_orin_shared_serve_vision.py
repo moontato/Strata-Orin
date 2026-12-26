@@ -284,6 +284,38 @@ int main(int argc, char** argv) {
                     "picture blocks that reuse and the request is refused\n", (unsigned) ids.size() + 4);
         return 0;
     }
+    if (mode == "turn-picture") {
+        // The turn-boundary rule against a picture.  A boundary that would fall inside an image span is not a
+        // boundary: half a picture's cells are not a prefix anything could restore.  Naming the placeholder token as
+        // the chain's turn token is how this is forced on purpose - in a chat template the token that opens a turn
+        // is text and never an image cell - because it is the only way to make that guard speak.
+        auto admit = [&](unsigned slot, const SessionState& s, uint32_t cells) { return &s == views[slot] && cells; };
+        auto save = [&](unsigned, const SessionState&, const std::vector<int32_t>&, std::vector<uint8_t>& gdn,
+                        std::vector<uint8_t>& ple, std::vector<uint8_t>& tails, std::vector<uint8_t>& dead,
+                        std::vector<uint8_t>& block) {
+            gdn.assign(8, 1); ple.assign(4, 2); tails.assign(4, 3); dead.assign(1, 4); block.assign(4, 5);
+            return true;
+        };
+        auto restore = [&](unsigned, SessionState&, const std::vector<int32_t>&, const std::vector<uint8_t>&,
+                           const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                           const std::vector<uint8_t>&, uint64_t) { return true; };
+        ServingCheckpointConfig config;
+        config.enabled = true; config.interval = 4; config.slots = 3; config.min_target = 8;
+        config.turn_token = kPad;                       // so the boundary lands inside the picture, deliberately
+        assert(a.enable_checkpoints(config, admit, save, restore));
+        assert(a.attach_images(0, gen, 1, "0123456789abcdef:4:6", error, reply));
+
+        // Cells 3..26 are the 4x6 grid, and 26 is the last cell the boundary search can pick: strictly inside the
+        // span the run put down, so no record is taken there.
+        const std::vector<int64_t> ids = prompt_with(24);
+        assert(run(a, 0, gen, ids, 2, error, reused) && reused == 0);
+        for (const uint32_t target : a.checkpoint_cells(0))
+            assert(target <= 3 || target >= 27);                          // nothing this run saved ends inside it
+        assert(!a.checkpoint_cells(0).empty());                          // the run's own tail record stands
+        std::printf("turn boundary: a boundary named inside the picture saved no record, and the turn finished "
+                    "with %zu record(s) that do not end inside it\n", a.checkpoint_cells(0).size());
+        return 0;
+    }
     if (mode == "clear") {
         // A picture claim belongs to the run it was named for.  Every request whose prompt carries placeholder
         // cells has to name its picture; count zero takes a claim back.
@@ -353,8 +385,16 @@ def main() -> None:
             write_fixture(pictures, "fedcba9876543210", 24, 4, 6, 4, 9.0)
             subprocess.run([str(binary), mode, str(pictures)], check=True)
         subprocess.run([str(binary), "no-picture-dir", str(scratch / "attach")], check=True)
+        boundary = scratch / "turn-picture"
+        boundary.mkdir()
+        write_fixture(boundary, "0123456789abcdef", 24, 4, 6, 4, 1.0)
+        turn = subprocess.run([str(binary), 'turn-picture', str(boundary)], capture_output=True, text=True, timeout=30)
+        assert turn.returncode == 0, (turn.stdout, turn.stderr)
+        # The boundary inside the picture was refused out loud, and no record was saved at a boundary at all.
+        assert 'falls inside a picture' in turn.stderr, turn.stderr
+        assert 'turn_boundary' not in turn.stderr, turn.stderr
         print("Orin serving picture lane host stand-in: attach, rotary hand-off, identity, reuse cutoff, "
-              "attachment clearing, and checkpoint blocking passed")
+              "attachment clearing, checkpoint blocking, and a turn boundary named inside a picture passed")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

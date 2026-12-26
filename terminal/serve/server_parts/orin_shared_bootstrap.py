@@ -45,6 +45,10 @@ class Assets:
     # stateless request owns a slot for its own length and gives it back, exactly as it always did.  It changes no
     # engine flag: the reuse decision, and every rule about which cells may be reused, stays the engine's.
     prefix_cache: bool = False
+    # --orin-turn-token: which token the engine reads as the start of a chat turn, where the prompt read saves a
+    # checkpoint the next turn of that conversation can resume from.  Unset leaves the engine's own default
+    # (248045, the Qwen chat template's <|im_start|>); -1 asks for no turn-boundary checkpoint at all.
+    turn_token: int | None = None
 
     def __post_init__(self):
         if (not isinstance(self.checkpoints, bool) or
@@ -52,8 +56,13 @@ class Assets:
                 not isinstance(self.checkpoint_min_target, int) or
                 not 1 <= self.checkpoint_interval <= 262144 or not 2 <= self.checkpoint_slots <= 4 or
                 not 1 <= self.checkpoint_min_target <= 262144 or type(self.mtp_batch) is not bool or
-                type(self.sampling) is not bool or type(self.prefix_cache) is not bool):
+                type(self.sampling) is not bool or type(self.prefix_cache) is not bool or
+                (self.turn_token is not None and
+                 (type(self.turn_token) is not int or self.turn_token < -1 or self.turn_token > 1_000_000))):
             raise ValueError('invalid Orin serving configuration')
+        if self.turn_token is not None and not self.checkpoints:
+            # The turn token is a checkpoint-chain rule; with no chain there is no boundary to save at.
+            raise ValueError('a turn token needs the adaptive checkpoint chain')
         if self.sampling and self.mtp_batch:
             # The sampled-MTP lane names sampling per owner on S_BATCH; it has no S_CFG reader.
             raise ValueError('sampled-MTP batch serving names its sampling on each S_BATCH owner')
@@ -101,6 +110,8 @@ class Assets:
                         '--orin-checkpoint-interval', str(self.checkpoint_interval),
                         '--orin-checkpoint-slots', str(self.checkpoint_slots),
                         '--orin-checkpoint-min-target', str(self.checkpoint_min_target)]
+            if self.turn_token is not None:
+                command += ['--orin-turn-token', str(self.turn_token)]
         if self.picture_dir is not None:
             command += ['--orin-shared-picture-dir', str(self.picture_dir.resolve(strict=False))]
         if self.sampling:
@@ -512,6 +523,10 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
     parser.add_argument('--orin-checkpoint-interval', type=int, default=None)
     parser.add_argument('--orin-checkpoint-slots', type=int, default=None)
     parser.add_argument('--orin-checkpoint-min-target', type=int, default=None)
+    parser.add_argument('--orin-turn-token', type=int, default=None,
+                        help='the token a chat turn starts with, where the prompt read saves a checkpoint the '
+                             'next turn can resume from (the engine reads 248045, the token the Qwen chat template '
+                             'opens a turn with, unless this names another; -1 asks for no turn-boundary checkpoint)')
     parser.add_argument('--orin-shared-picture-dir', default=None,
                         help='the directory the engine reads picture files from; pictures are accepted only with it')
     parser.add_argument('--vision-exe', type=Path, default=None, help='the image reader (strata-vision)')
@@ -539,7 +554,8 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         parser.error('sampled-MTP batch serving names its sampling on each S_BATCH owner')
     checkpoint_bounds = (args.orin_checkpoint_interval is not None,
                          args.orin_checkpoint_slots is not None,
-                         args.orin_checkpoint_min_target is not None)
+                         args.orin_checkpoint_min_target is not None,
+                         args.orin_turn_token is not None)
     if any(checkpoint_bounds) and not args.orin_shared_checkpoints:
         parser.error('Orin checkpoint bounds require --orin-shared-checkpoints')
     checkpoint_interval = 4096 if args.orin_checkpoint_interval is None else args.orin_checkpoint_interval
@@ -553,7 +569,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
                     args.orin_shared_checkpoints, checkpoint_interval, checkpoint_slots, checkpoint_min_target,
                     args.orin_shared_mtp_batch, args.mtp_runtime, args.orin_shared_picture_dir,
                     args.vision_mmproj, args.vision_exe, args.vision_cpu, args.orin_shared_sampling,
-                    prefix_cache=args.orin_shared_prefix_cache)
+                    prefix_cache=args.orin_shared_prefix_cache, turn_token=args.orin_turn_token)
     stop = threading.Event()
     previous = {}
     process = client = lifecycle = vision = stderr_drain = handler = None
@@ -632,6 +648,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         with OrinListener(args.port, handler, host=args.host) as listener:
             host, port = listener.server_address[:2]
             print(f'[strata] Orin shared serving ready at http://{host}:{port}', flush=True)
+            if assets.checkpoints:
+                print(f'[strata] Orin shared serving checkpoint chain on: a record every ' +
+                      f'{assets.checkpoint_interval} cells, {assets.checkpoint_slots} records per owner, a record at ' +
+                      f'least {assets.checkpoint_min_target} cells deep, and a record at every chat turn boundary ' +
+                      ('named by token ' + str(assets.turn_token) if assets.turn_token is not None else
+                       'named by token 248045, the token the Qwen chat template opens a turn with'), flush=True)
             if assets.sampling:
                 print('[strata] Orin shared serving sampling lane open: a request that names temperature, top_p, '
                       'top_k, min_p, min_keep, a penalty or a seed hands them to the engine on that run\'s frame, '

@@ -70,10 +70,63 @@ than silently running something else.
 
 The serialized four-slot Orin serving adapter also has an independent checkpoint chain. It is disabled unless the
 engine is launched with `--orin-shared-kv --orin-shared-checkpoints --checkpoint-policy adaptive`; its optional
-bounds are `--orin-checkpoint-interval N`, `--orin-checkpoint-slots N`, and `--orin-checkpoint-min-target N`. The
+bounds are `--orin-checkpoint-interval N`, `--orin-checkpoint-slots N`, `--orin-checkpoint-min-target N`, and
+`--turn-token T` (the serving bootstrap passes it as `--orin-turn-token T`). The
 web-server and normal serving defaults do not enable it. The adapter keeps records and learned targets per slot and
 resets them on drop/reuse, so a slot generation cannot inherit another lease's history. This is not the parked or
 SSD conversation cache described above and does not change their checkpoint schedule.
+
+### Where that chain takes a record
+
+`--orin-checkpoint-interval N` spaces ordinary snapshots and `--orin-checkpoint-min-target N` says how deep one has
+to be to be worth keeping. A chat-turn boundary is judged by neither, and `--turn-token T` (default 248045, the
+token the Qwen chat template opens a turn with; a negative value asks for no boundary record) decides where those
+sit. It is the same token `--serve` reads when it splits a prompt read at the last turn boundary and checkpoints
+there (`src/program/generate.cpp:25772-25779`), and the same search its batch read makes
+(`src/program/generate.cpp:23440-23445`).
+
+* A prompt read finds the last turn-opening cell strictly past the cells it reuses, and the prefill chunk that would
+  cover it stops there: `preflight` sets `turn_at_` and `prefill_unit` clamps its end to it
+  (`include/strata/program/orin_shared_serve_cuda.hpp`). The cell after the boundary is still read the way it
+  always was - by the unit that finishes the prompt - so the run still ends with a real next token for `decode()`.
+* The record taken there names `next = -1`: nothing was ever decoded from that cell, and `-1` is what says so.
+  `select()` will not hand such a record to a request whose prompt covers all of its cells, because that run would
+  go straight to `decode()` with an owner holding no next token. A boundary record may stand only for a prefix a
+  request still has to read.
+* Why the boundary rather than the end of the turn: the HTTP route sends the next turn's prompt with this turn's
+  reply re-rendered - a thinking answer arrives stripped of its reasoning, often with a newline added - so the cells
+  a record at one turn's tail names are cells the next turn does not send again. A record at the boundary names what
+  every later turn of that conversation sends again, which is what `--orin-shared-prefix-cache` and a named lease can
+  reuse.
+* A boundary is not judged by the interval or by the depth floor - a first turn 39 cells long has a reuse point at 39
+  cells, and waiting one interval past the newest record would leave the shortest conversations with no record at all
+  - but it must be deeper than the chain's newest record, and `--orin-checkpoint-slots` bounds the chain exactly as
+  it always did. Which older record leaves is still the retention rule above.
+* A boundary that falls inside a picture is not a boundary: the save is refused and said, the same check a record at
+  a run's tail already had.
+
+### A checkpoint that cannot be taken is skipped, said, and ends nothing
+
+Two answers from the model side used to end the request they were asked about.
+
+| The answer | What used to happen | What happens now |
+| --- | --- | --- |
+| `checkpoint_admit` will not take a record at this position | the adapter returned false, `finish_run` returned false, and the engine fail-stopped | the skip is printed, the request completes, and the conversation's next turn reads from the chain's last record |
+| `checkpoint_save` agreed and then could not perform | the same | the same |
+
+What stays fatal is the adapter's own inconsistency - a history entry or a pool page it cannot name - which is a bug
+in this file, not a cost the model side declined. The engine follows its own batch read, which already treated a
+turn-boundary checkpoint this way: "A save that fails is said and the slot goes on without it (the turn after it
+reads more)" (`src/program/generate.cpp:21519`, printed at 21539-21541).
+
+The price a record would cost is now verified against the system's reserve (`STRATA_MEM_RESERVE_GIB`, else the larger
+of 8 GiB and 8% of RAM - `include/strata/core/mem_admission.hpp:54-61` read at `src/core/mem_admission.cpp:21`) and
+is no longer charged to
+`backend.remaining` - the allowance the engine's *startup* allocations were permitted to spend, drawn down as startup
+spending lands. A mid-conversation snapshot has no claim on that allowance, and asking a runtime save for it is how
+every later save fails forever: once the startup spend has landed, `remaining` is smaller than any checkpoint price.
+What a save really cost is printed beside what it was priced for (`priced=... MiB measured=... MiB ... over_price=1`),
+which is the number a board run needs to see.
 
 A serving restore validates the saved IDs and physical page identities before beginning a transaction. It clears
 the unused device page-table suffix and waits for completion before returning those pages to the physical ledger.
@@ -114,8 +167,34 @@ hashes retained.
   ownership transfers and invalidations for slots, parks, restoration, exchange, borrowing, cancellation and reset,
   pruning a suffix the current request did not share, and retaining only the old chain's depth before pruning and on a
   non-cold resume. Each mutation must be named.
+- `tools/test_orin_shared_checkpoint_manager.py` (mode `turn`) drives the chain itself: `next = -1` is accepted and
+  `next = -2` is refused as a broken record; `select()` refuses a `-1` record whose cells the prompt covers entirely
+  and takes the shallower one instead; a boundary is saved at 39 cells with `interval 100` and `min_target 1` set;
+  a boundary shallower than the newest record is not; and a chain of boundary records still evicts over its cap and
+  still restores, abandoning the records deeper than the one it resumed from.
+- `tools/test_orin_shared_serve_cuda.py` drives the adapter the way the pump drives it. Mode `turn` runs four turns of
+  one conversation through preflight, prefill units, decode and finish: the first chunk stops at the turn header
+  (cells 7 of 8) and a record stands there; the second turn re-renders the reply, resumes from that record at 7
+  cells, and decodes only after a prompt cell has been read; a boundary save the model side refuses (cells 15) and a
+  boundary save it cannot perform (cells 20) are both printed and both leave the turn intact and the chain at
+  `{7, 12}`. Mode `admit-skip` does the same for a record a completed run asks for, with `turn_token < 0` so the run
+  ends the ordinary way: a refused admission (cells 4) and a failed save (cells 7) are printed, the runs finish, and
+  the record that did land (cells 5) is the one later turns resume from.
+- `tools/test_orin_shared_serve_vision.py` (mode `turn-picture`) names the image placeholder as the turn token, which
+  is the only way to put a boundary inside an image span on purpose: the save is refused and said, no record ends
+  inside the picture, and the turn finishes with the record its own tail earned.
+- `terminal/serve/test_orin_shared_bootstrap.py` checks that `--orin-turn-token` reaches the engine command only with
+  `--orin-shared-checkpoints`, that the CLI refuses it before any engine starts otherwise, and that an unset flag
+  leaves the engine's own default untouched.
 
 ## What is not measured
+
+The turn-boundary records above have never been taken on a board. No `turn_boundary=1` line, no `checkpoint skipped`
+or `was not saved` line, and no `checkpoint_reserve` diagnostic has been read out of a live engine; no token has been
+sampled on this lane with a checkpoint chain enabled; no reuse depth, prompt-read time or checkpoint cost has been
+measured for a conversation that resumed from a boundary record; and the reserve-based price check has never been
+compared with what a save costs on 32 GiB of unified memory. What the host checks establish is the rule and its
+failure paths, with a CUDA stand-in and no model.
 
 The host checks above ran with no board, model, or server: No board, no model, no server. The operator subsequently
 reported the 65,536-capacity fixed/adaptive run recorded in `docs/ORIN_ADAPTIVE_RESTORE_AUDIT.md`; it predates the

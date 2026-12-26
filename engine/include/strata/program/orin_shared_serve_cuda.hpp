@@ -137,6 +137,10 @@ class Adapter {
     RunCheckpoint run_checkpoint_{};
     uint32_t limit_ = 0;
     uint32_t reused_cells_ = 0;
+    // This run's chat-turn boundary: the last cell in the prompt that opens a chat turn, strictly past the cells
+    // the run reuses (-1 when the chain takes no turn boundary or the prompt names none).  prefill_unit stops a
+    // chunk there and save_turn_checkpoint takes the chain's record there.  -1 until preflight has read a prompt.
+    int64_t turn_at_ = -1;
     int64_t vocab_ = 0;
     std::optional<ServingCheckpointManager> checkpoints_;
     CheckpointAdmission admit_checkpoint_;
@@ -206,6 +210,7 @@ class Adapter {
         prompt_.clear();
         run_checkpoint_ = {};
         plan_ = {};
+        turn_at_ = -1;
         picture_rows_host_.clear();
         picture_row_count_ = 0;
     }
@@ -285,6 +290,22 @@ class Adapter {
                      checkpoints_->targets(slot).size());
         return true;
     }
+    // What the cells this lease holds stand for, in prompt order: the pictures the reused prefix already held -
+    // anything a shallower reuse left past that boundary is dropped - then the pictures this run recomputed at or
+    // past it.  A run that replays its own prefix, or restores one, adds nothing of its own.
+    orin_shared_vision::Ledger run_ledger(uint32_t slot) const {
+        auto ledger = committed_[slot];
+        orin_shared_vision::keep_pictures_under(ledger, reused_cells_);
+        if (plan_.active()) {
+            for (size_t i = 0; i < plan_.spans.size(); ++i) {
+                if (plan_.spans[i].begin < reused_cells_) continue;
+                ledger.keys.push_back(plan_.keys[i]);
+                ledger.spans.push_back(plan_.spans[i]);
+            }
+        }
+        return ledger;
+    }
+
     bool save_completed_checkpoint(uint32_t slot, uint64_t gen) {
         if (!active(slot, gen) || !checkpoints_ || !checkpoints_->enabled() || !admit_checkpoint_ ||
             !save_checkpoint_) return false;
@@ -297,7 +318,16 @@ class Adapter {
             return true;
         }
         if (decision == ServingCheckpointSave::none) return true;
-        if (!admit_checkpoint_(slot, *views_[slot], cells)) return false;
+        // The model side decides what a checkpoint may cost (checkpoint_admit, generate.cpp).  Answering "not now"
+        // is its business, and a chain is a cache: the request this run is finishing is already committed in the
+        // pool, and its next turn reads from the chain's last record.  Ending the request over a snapshot nobody
+        // could afford is the wrong way round.
+        if (!admit_checkpoint_(slot, *views_[slot], cells)) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint skipped slot=%u generation=%llu cells=%u: the model "
+                                 "side will not take a checkpoint here; this turn completes and its next turn reads "
+                                 "from the chain's last record\n", slot, (unsigned long long) gen, cells);
+            return true;
+        }
         ServingCheckpointRecord record;
         record.cells = cells;
         record.next = owner.next;
@@ -312,8 +342,17 @@ class Adapter {
             if (!pool_.page(owner.handle, i, page)) return false;
             record.pages.push_back(page);
         }
+        // A save the model side agreed to and then could not perform is said, and the request it was asked for
+        // stands: the cells are committed, the reply is decoded, and the chain simply has one record less.
+        // (What stays fatal here is the adapter's own inconsistency - a history or a page it cannot name - which is
+        // a bug in this file, not a cost the model side declined.)
         if (!save_checkpoint_(slot, *views_[slot], record.ids, record.gdn, record.ple, record.tails,
-                            record.dead, record.block_pos)) return false;
+                            record.dead, record.block_pos)) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint slot=%u generation=%llu cells=%u was not saved; "
+                                 "this turn completes and its next turn reads from the chain's last record\n", slot,
+                         (unsigned long long) gen, cells);
+            return true;
+        }
         // A record names the pictures its cells hold.  A target that falls inside a picture is not saved at all:
         // half a picture's cells are not a prefix anything could restore, and refusing the save keeps the chain
         // honest rather than storing a record reuse would have to reject later.
@@ -339,6 +378,85 @@ class Adapter {
                      saved_pages, checkpoints_->checkpoints(slot).size(), checkpoints_->bytes(slot),
                      checkpoints_->targets(slot).size());
         return true;
+    }
+    // The checkpoint a chat-turn boundary asks for, taken in the middle of the prompt read and before this turn's
+    // reply is decoded.  Why the boundary is the place to stand on: the next turn of this conversation sends this
+    // turn's prefix again and re-renders the reply - a thinking model's answer arrives stripped of its reasoning
+    // and often with a `\n` appended - so the cells the next turn can reuse stop at the turn boundary, not at the
+    // end of this run.  A record there is reusable by every later turn of this conversation; a record only at the
+    // tail of one turn is reusable by none of them once the reply is re-rendered.
+    //
+    // Nothing here is required: the run has already committed these cells in the pool, and every path that cannot
+    // take the record - a boundary inside a picture, the model side declining the cost, the save itself - logs what
+    // it skipped and lets the turn finish.  That is how the engine treats this same boundary in its own batch read:
+    // "A save that fails is said and the slot goes on without it (the turn after it reads more)"
+    // (generate.cpp:21519, said at 21539-21541).
+    void save_turn_checkpoint(uint32_t slot, uint64_t gen, uint32_t cells) {
+        if (!checkpoints_ || !checkpoints_->enabled() || !admit_checkpoint_ || !save_checkpoint_) return;
+        const auto decision = checkpoints_->save_decision(slot, cells, true);
+        if (decision == ServingCheckpointSave::none) return;
+        if (decision == ServingCheckpointSave::exact) {
+            checkpoints_->touch(slot, cells);
+            return;
+        }
+        const auto& owner = owners_[slot];
+        if (cells != pool_.cells(owner.handle) || cells != owner.history.size()) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint boundary slot=%u generation=%llu cells=%u does not "
+                                 "match the owner's %u cells and %zu history entries: nothing saved\n", slot,
+                         (unsigned long long) gen, cells, pool_.cells(owner.handle), owner.history.size());
+            return;
+        }
+        ServingCheckpointRecord record;
+        record.cells = cells;
+        // No decoded next-state belongs at a turn boundary: this unit prefilled up to it and decoded nothing from
+        // it, so the owner's next token belongs to some other cell.  -1 names that honestly, and select() is what
+        // refuses such a record for a request that would decode straight from it.
+        record.next = -1;
+        record.ids.reserve(cells);
+        for (const auto token : owner.history) {
+            if (token < 0 || token > INT32_MAX) return;
+            record.ids.push_back((int32_t) token);
+        }
+        record.pages.reserve(pages(cells));
+        for (uint32_t i = 0; i < pages(cells); ++i) {
+            uint32_t page = 0;
+            if (!pool_.page(owner.handle, i, page)) return;
+            record.pages.push_back(page);
+        }
+        // A boundary inside a picture is not a boundary: half a picture's cells are not a prefix anything could
+        // restore, and no turn marker lands inside an image span in a real chat template.  Refusing the save keeps
+        // the chain honest rather than storing a record reuse would have to reject later.
+        bool splits = false;
+        if (!orin_shared_vision::pictures_under_checkpoint(run_ledger(slot), cells, record.image_keys, splits)) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint target slot=%u generation=%llu cells=%u falls "
+                                 "inside a picture: that target is not saved\n", slot,
+                         (unsigned long long) gen, cells);
+            return;
+        }
+        if (!admit_checkpoint_(slot, *views_[slot], cells)) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint skipped at the turn boundary slot=%u "
+                                 "generation=%llu cells=%u: the model side will not take a checkpoint here; this turn "
+                                 "completes and its next turn reads from the chain's last record\n", slot,
+                         (unsigned long long) gen, cells);
+            return;
+        }
+        if (!save_checkpoint_(slot, *views_[slot], record.ids, record.gdn, record.ple, record.tails,
+                            record.dead, record.block_pos)) {
+            std::fprintf(stderr, "strata: Orin serving checkpoint at the turn boundary slot=%u generation=%llu "
+                                 "cells=%u was not saved; this turn completes and its next turn reads from the "
+                                 "chain's last record\n", slot, (unsigned long long) gen, cells);
+            return;
+        }
+        const uint32_t saved_pages = (uint32_t) record.pages.size();
+        const auto removed = checkpoints_->insert(slot, std::move(record));
+        for (const auto gone : removed)
+            std::fprintf(stderr, "strata: Orin serving checkpoint victim slot=%u generation=%llu cells=%u "
+                                 "targets=%zu\n", slot, (unsigned long long) gen, gone,
+                         checkpoints_->targets(slot).size());
+        std::fprintf(stderr, "strata: Orin serving checkpoint saved slot=%u generation=%llu cells=%u pages=%u "
+                             "chain=%zu chain_bytes=%zu targets=%zu turn_boundary=1\n", slot,
+                     (unsigned long long) gen, cells, saved_pages, checkpoints_->checkpoints(slot).size(),
+                     checkpoints_->bytes(slot), checkpoints_->targets(slot).size());
     }
     bool grow_step(uint32_t slot, int64_t token) {
         auto& owner = owners_[slot];
@@ -770,6 +888,16 @@ public:
         // With one active request no other owner can acquire pages between this
         // rounded preflight and its bounded growth transactions. A selected checkpoint contracts first, and the
         // capacity check above accounts for the pages it releases before the run grows again.
+        // Where this conversation's next turn begins inside this prompt: the last cell that opens a chat turn,
+        // strictly past the cells this run reuses.  The search is the one the engine makes for the boundary it
+        // checkpoints in a prompt read (generate.cpp:25772-25779) and in its batch read (generate.cpp:23440-23445):
+        // from the last cell backwards, and never at or behind the reuse point, because
+        // a boundary the run already reuses stands for cells it is not reading.  A prompt that names no such cell -
+        // a raw completion, or a turn whose whole prompt was already reused - asks for no boundary checkpoint.
+        turn_at_ = -1;
+        if (checkpoints_ && checkpoints_->enabled() && checkpoints_->turn_token() >= 0)
+            for (int64_t i = static_cast<int64_t>(prompt_.size()) - 1; i > static_cast<int64_t>(reused_cells); --i)
+                if (prompt_[static_cast<size_t>(i)] == checkpoints_->turn_token()) { turn_at_ = i; break; }
         reused = reused_cells;
         reused_cells_ = reused_cells;
         limit_ = static_cast<uint32_t>(target);
@@ -811,10 +939,16 @@ public:
         const auto boundary = orin_boundary_experiment::next(pos, length, chunk_, true);
         if (boundary.op == orin_boundary_experiment::Op::invalid) return false;
         if (boundary.op == orin_boundary_experiment::Op::verify) return grow_step(slot, prompt_[pos]);
-        const uint32_t end = boundary.end;
+        uint32_t end = boundary.end;
 #else
-        const uint32_t end = pos + std::min(chunk_, length - 1 - pos);
+        uint32_t end = pos + std::min(chunk_, length - 1 - pos);
 #endif
+        // A chunk stops at this conversation's turn boundary when one falls inside it.  The checkpoint this unit
+        // takes then stands for whole turns - the cells the next turn will send again - instead of a turn cut in
+        // half, and the last prompt cell is still read the way it always was: by grow_step, which is what leaves a
+        // real next token behind for decode().  The clamp cannot empty a unit: it applies only past `pos`.
+        if (turn_at_ > 0 && static_cast<uint64_t>(turn_at_) > pos && static_cast<uint64_t>(turn_at_) <= end)
+            end = static_cast<uint32_t>(turn_at_);
         Pool::Ticket ticket;
         if (!check_memory("before serving prefill") || !pool_.grow(owner.handle, end, ticket)) return false;
         MapTransaction tx(pool_, ticket);
@@ -828,6 +962,9 @@ public:
         tx.finish();
         owner.history.insert(owner.history.end(), prompt_.begin() + pos, prompt_.begin() + end);
         witness_(slot, gen, pos, end, nonidentity, pool_.allocated_pages());
+        // The unit ended exactly on the turn boundary: take the chain's record there, before this turn's reply is
+        // decoded.  Whatever it cannot do, it reports and the turn goes on.
+        if (turn_at_ > 0 && static_cast<uint32_t>(turn_at_) == end) save_turn_checkpoint(slot, gen, end);
         return check_memory("after serving prefill");
     }
     bool decode(uint32_t slot, uint64_t gen, int64_t& token) {
@@ -846,16 +983,7 @@ public:
             pool_.cells(owners_[slot].handle) != occupied) return false;
         // What these cells hold from now on: the pictures this run put down, or, for a run that carried no picture,
         // the ones the reused prefix already held, with anything past the reused cells dropped.
-        orin_shared_vision::keep_pictures_under(committed_[slot], reused_cells_);
-        if (plan_.active()) {
-            // Only the pictures this run actually recomputed are new to the ledger: a run that replays its own
-            // prefix - or restores one - already holds the pictures behind that boundary.
-            for (size_t i = 0; i < plan_.spans.size(); ++i) {
-                if (plan_.spans[i].begin < reused_cells_) continue;
-                committed_[slot].keys.push_back(plan_.keys[i]);
-                committed_[slot].spans.push_back(plan_.spans[i]);
-            }
-        }
+        committed_[slot] = run_ledger(slot);
         if (checkpoints_ && checkpoints_->enabled() && !save_completed_checkpoint(slot, gen)) return false;
         if (checkpoints_ && checkpoints_->enabled()) {
             const auto& targets = checkpoints_->targets(slot);

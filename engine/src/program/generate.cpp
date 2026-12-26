@@ -14212,6 +14212,33 @@ int main(int argc, char** argv) {
                 ok ? "" : " EXCEEDED");
             if (!ok) { err = std::string("backend allowance exceeded at ") + label; fatal(label); }
         };
+        // What a checkpoint may cost is asked against the reserve this system keeps - admission's one reserve
+        // (STRATA_MEM_RESERVE_GIB, else the larger of 8 GiB and 8% of the RAM, mem_admission.hpp:54-61 read at
+        // mem_admission.cpp:21) - and the
+        // answer is printed, not fatal.  Two deliberate differences from memory() and charge() above:
+        //   * it does not set `err`, so no caller can turn it into a failstop; a snapshot nobody can afford is a
+        //     checkpoint this conversation will not have, not a reason to stop a server that is otherwise serving;
+        //   * `backend.remaining` - what the engine's own startup allocations were allowed to spend, drawn down by
+        //     charge() as startup spending lands - is not part of the question.  A mid-conversation snapshot has no
+        //     claim on the startup allowance, and asking it that way is how a runtime save fails forever: once the
+        //     startup spend has landed, remaining is smaller than any checkpoint price.
+        // The checkpoint itself is accounted where it lives: the pool pages a record names belong to the pool, and
+        // the host-side bytes are the chain's own ServingCheckpointRecord::bytes().
+        auto checkpoint_reserve = [&](const char* point, const Facts& f, uint64_t price) {
+            const uint64_t reserve = std::max(floor, f.reserve);
+            const uint64_t room = std::min(f.ram_available, f.device_free);
+            const uint64_t past = room > reserve ? room - reserve : 0;
+            const bool fits = f.ok && f.unified && two::has_room(f.ram_available, f.device_free, reserve, price);
+            if (!fits)
+                std::fprintf(stderr, "strata: Orin serving checkpoint %s: no room for it past the reserve: "
+                    "host=%llu MiB device=%llu MiB need=%llu MiB reserve=%llu MiB room_past_reserve=%llu MiB "
+                    "unified=%d reading=%s - that checkpoint is skipped, the turn it was taken for goes on\n", point,
+                    (unsigned long long) (f.ram_available / 1024 / 1024),
+                    (unsigned long long) (f.device_free / 1024 / 1024),
+                    (unsigned long long) (price / 1024 / 1024), (unsigned long long) (reserve / 1024 / 1024),
+                    (unsigned long long) (past / 1024 / 1024), f.unified ? 1 : 0, f.source.c_str());
+            return fits;
+        };
         // These execution objects bind once to private session views. PLE host
         // storage outlives them; the shared payload outlives both arrays.
         std::array<std::vector<float>,3> ple_host;
@@ -14879,7 +14906,18 @@ int main(int argc, char** argv) {
                     !add(page_ids) || backend.remaining > UINT64_MAX - price) {
                     err = "checkpoint retained byte count overflow"; return false;
                 }
-                if (!memory("before checkpoint save", price + backend.remaining, &checkpoint_before[b])) return false;
+                // Verified against the reserve, never charged, never fatal: see checkpoint_reserve above.  A "no"
+                // here is the adapter's cue to skip the save and finish the request it was asked for
+                // (orin_shared_serve_cuda.hpp: save_completed_checkpoint and save_turn_checkpoint both log the skip
+                // and return true), and the engine's own batch read treats its turn-boundary checkpoint the same way
+                // ("A save that fails is said and the slot goes on without it", generate.cpp:21519, 21539-21541).
+                const auto from = strata::core::admission::read_facts(primary_device);
+                if (!checkpoint_reserve("before checkpoint save", from, price)) {
+                    checkpoint_before[b] = {};
+                    checkpoint_price[b] = 0;
+                    return false;
+                }
+                checkpoint_before[b] = from;
                 checkpoint_price[b] = price;
                 return true;
             };
@@ -14908,13 +14946,27 @@ int main(int argc, char** argv) {
                 gdn = std::move(checkpoint.gdn); ple = std::move(checkpoint.ple);
                 tails = std::move(checkpoint.tails); dead = std::move(checkpoint.dead);
                 block_pos = std::move(checkpoint.block_pos);
-                Facts after;
-                if (!memory("after checkpoint save", backend.remaining, &after)) {
-                    checkpoint_price[b] = 0;
-                    return false;
-                }
-                charge("checkpoint save", b, checkpoint_before[b], after, checkpoint_price[b]);
+                // What the save really cost is measured and printed. It is not charged against the startup
+                // allowance and it does not end the run: the vectors are already the record's, the record's pages
+                // are pool pages, and a save that cost more than it was priced for is a number a board run needs to
+                // see, not a reason to lose a conversation.
+                const auto after = strata::core::admission::read_facts(primary_device);
+                const auto fell = [](uint64_t a, uint64_t z) { return a > z ? a - z : 0; };
+                const uint64_t host = fell(checkpoint_before[b].ram_available, after.ram_available);
+                const uint64_t device = fell(checkpoint_before[b].device_free, after.device_free);
+                const uint64_t measured = std::max(host, device);
+                std::fprintf(stderr, "strata: Orin serving checkpoint save slot=%u priced=%llu MiB measured=%llu MiB "
+                    "host_drop=%llu MiB device_drop=%llu MiB host=%llu MiB device=%llu MiB%s\n", b,
+                    (unsigned long long) (checkpoint_price[b] / 1024 / 1024),
+                    (unsigned long long) (measured / 1024 / 1024),
+                    (unsigned long long) (host / 1024 / 1024), (unsigned long long) (device / 1024 / 1024),
+                    (unsigned long long) (after.ram_available / 1024 / 1024),
+                    (unsigned long long) (after.device_free / 1024 / 1024),
+                    measured > checkpoint_price[b] ? " over_price=1" : "");
                 checkpoint_price[b] = 0;
+                // Keep the snapshot this measurement is taken from only while it is a reading the engine trusts;
+                // the next save asks its own question anyway (checkpoint_admit reads the facts again).
+                if (after.ok) checkpoint_before[b] = after;
                 return true;
             };
             auto checkpoint_restore = [&](unsigned b, strata::core::SessionState& s,
@@ -14957,13 +15009,18 @@ int main(int argc, char** argv) {
             if (!o.orin_shared_picture_dir.empty() && !d_mrope)
                 fatal("Orin serving picture lane has no image position table");
             if (o.orin_shared_checkpoints) {
+                // The turn boundary this chain checkpoints at is the chat template's turn-opening token, the same
+                // one --serve's prompt cache reads (o.turn_token, generate.cpp:1201-1203): a record stands just
+                // before it, over the cells the next turn of this conversation will send again.  --turn-token names
+                // another id, or a negative one asks for no boundary checkpoint at all.
                 serving_cuda::ServingCheckpointConfig cfg{true, o.orin_checkpoint_interval,
-                                                          o.orin_checkpoint_slots, o.orin_checkpoint_min_target};
+                                                          o.orin_checkpoint_slots, o.orin_checkpoint_min_target,
+                                                          o.turn_token};
                 if (!adapter.enable_checkpoints(cfg, checkpoint_admit, checkpoint_save, checkpoint_restore))
                     fatal("Orin serving checkpoint chain refused");
                 std::fprintf(stderr, "strata: Orin serving checkpoint chain enabled (interval=%u cells, "
-                                     "max_slots=%u, min_target=%u cells)\n", o.orin_checkpoint_interval,
-                             o.orin_checkpoint_slots, o.orin_checkpoint_min_target);
+                                     "max_slots=%u, min_target=%u cells, turn_token=%lld)\n", o.orin_checkpoint_interval,
+                             o.orin_checkpoint_slots, o.orin_checkpoint_min_target, (long long) o.turn_token);
             }
             std::ostream wire(&orin_wire);
             const auto status = serving::pump(std::cin, wire, adapter, Pool::conversation_cells, g.n_vocab, max_line);

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Instantiate the production serving adapter with host-only map and model stand-ins."""
+"""Instantiate the production serving adapter with host-only map and model stand-ins.
+
+Modes: page growth and recycling, two leases kept apart, capacity and prefix refusal, cancellation, shutdown, the
+fail-stop a prefill or a step reports, per-lease sampling, and chat-turn checkpoints - including the two ways a
+turn-boundary checkpoint can fail to be taken and the turn finishing anyway."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,8 +26,9 @@ using strata::program::orin_shared_serve::Status;
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "none";
     const bool long_prompt = mode == "long";
-    const uint32_t logical = long_prompt ? 1040 : 12;
-    Pool pool({long_prompt ? 2048u : 16u, logical, 4});
+    const bool turns = mode == "turn" || mode == "admit-skip";   // a chat-turn chain needs room for a dialogue
+    const uint32_t logical = long_prompt ? 1040 : (turns ? 40u : 12u);
+    Pool pool({long_prompt ? 2048u : (turns ? 64u : 16u), logical, 4});
     std::array<SessionState, 4> sessions{};
     std::array<SessionState*, 4> views{};
     std::array<std::array<strata::core::QsaState, 2>, 4> layers{};
@@ -177,6 +182,192 @@ int main(int argc, char** argv) {
         assert(!a.preflight(0, gen, 1, "1", logical, 100, error, reused) && error == Error::stale);
         assert(a.drop(0, new_gen) && a.drop(1, peer_gen));
         assert(a.shutdown_fence());
+        return 0;
+    }
+    if (mode == "turn") {
+        // Chat-turn checkpoints, driven the way the pump drives them.  248045 is the chat template's <|im_start|>,
+        // the token that opens a turn, so the vocab in this case has to be one that can name it.
+        const std::string head = std::to_string(248045);
+        const int64_t words = 248100;
+        std::array<std::map<uint32_t, int64_t>, 4> turn_states{};
+        std::vector<uint32_t> asked_for;
+        bool admit_ok = true, save_ok = true;
+        auto admit_checkpoint = [&](unsigned slot, const SessionState& s, uint32_t cells) {
+            asked_for.push_back(cells);
+            return &s == views[slot] && cells > 0 && admit_ok;
+        };
+        auto save_checkpoint = [&](unsigned slot, const SessionState& s, const std::vector<int32_t>& ids,
+                                   std::vector<uint8_t>& gdn, std::vector<uint8_t>& ple,
+                                   std::vector<uint8_t>& tails, std::vector<uint8_t>& dead,
+                                   std::vector<uint8_t>& block_pos) {
+            if (!save_ok || &s != views[slot] || ids.empty() || private_pos[slot] != (uint32_t) ids.size()) return false;
+            gdn = {1, 2, 3, 4};
+            ple = {(uint8_t) ids.size()};
+            tails = {5};
+            dead = {6};
+            block_pos = {7};
+            turn_states[slot][ids.size()] = private_pos[slot];
+            return true;
+        };
+        auto restore_checkpoint = [&](unsigned slot, const SessionState& s, const std::vector<int32_t>& ids,
+                                      const std::vector<uint8_t>& gdn, const std::vector<uint8_t>& ple,
+                                      const std::vector<uint8_t>& tails, const std::vector<uint8_t>& dead,
+                                      const std::vector<uint8_t>& block_pos, uint64_t page_receipt_bytes) {
+            // The receipt names the pool pages the owner gave back to reach this record: one id each.
+            if (&s != views[slot] || ids.empty() || page_receipt_bytes % 4) return false;
+            if (gdn.size() != 4 || ple.size() != 1 || tails.size() != 1 || dead.size() != 1 ||
+                block_pos.size() != 1 || ple[0] != (uint8_t) ids.size()) return false;
+            auto it = turn_states[slot].find((uint32_t) ids.size());
+            if (it == turn_states[slot].end() || it->second != (int64_t) ids.size()) return false;
+            private_pos[slot] = (uint32_t) ids.size();
+            return true;
+        };
+        // interval=100 cells, min_target=1, and the turn token named: a reply tail is not worth a snapshot, a turn
+        // boundary is.
+        const ServingCheckpointConfig spaced{true, 100, 3, 1, 248045};
+        assert(spaced.turn_token == 248045);
+        assert(a.enable_checkpoints(spaced, admit_checkpoint, save_checkpoint, restore_checkpoint) &&
+               a.checkpoints_enabled());
+        uint64_t gen = 0;
+        Error error = Error::invalid_request;
+        uint32_t reused = 99;
+        bool complete = false;
+        int64_t token = -1;
+        auto pre = [&](const std::string& text, unsigned max_new) {
+            return a.preflight(0, gen, max_new, text, logical, words, error, reused);
+        };
+        assert(a.create(0, gen));
+
+        // Turn 1.  The prompt's last cell is the turn header the model is asked to continue.  The chunk the adapter
+        // runs stops there, and the record is taken at that cell - before one token of this turn's reply exists,
+        // which is the whole point: the reply is the part the next turn re-renders.
+        const std::string one = "1,2,3,4,5,6,7," + head;
+        assert(pre(one, 2) && reused == 0);
+        assert(a.prefill_unit(0, gen, one, complete) && !complete);
+        assert(private_pos[0] == 7 && chunk_sizes.back() == 7);   // the chunk stopped at cell 7, the turn header
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7}));
+        assert(a.prefill_unit(0, gen, one, complete) && complete && private_pos[0] == 8);   // the last cell, by step
+        assert(a.decode(0, gen, token) && private_pos[0] == 9);
+        assert(a.decode(0, gen, token) && private_pos[0] == 10);
+        assert(a.finish_run(0, gen, 10));
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7}));   // the tail of this reply is not snapshotted
+        assert(asked_for == std::vector<uint32_t>({7}));
+
+        // Turn 2.  The client sends this conversation back with the reply re-rendered: a thinking answer arrives
+        // stripped of its reasoning, so the cells the engine wrote at 8 and 9 are not the cells in this prompt.
+        // The prefix the engine can reuse stops where the chain kept a record, not where the last run ended - and
+        // the run continues from a record that names no next token, so a prompt cell still has to be read before
+        // decode() is allowed to run.
+        const std::string two = one + ",21,22,13,14," + head;
+        assert(pre(two, 1) && reused == 7);
+        assert(a.prefill_unit(0, gen, two, complete) && !complete);
+        assert(private_pos[0] == 12 && chunk_sizes.back() == 5);   // restored to 7, read 8..12, stopped at cell 12
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));
+        assert(a.prefill_unit(0, gen, two, complete) && complete && private_pos[0] == 13);
+        assert(a.decode(0, gen, token) && private_pos[0] == 14);   // decode had a token to draw because step ran first
+        assert(a.finish_run(0, gen, 14));
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));
+
+        // Turn 3.  The model side cannot afford this one: the checkpoint is skipped, said out loud, and the turn
+        // finishes anyway.  What it costs is reuse depth - the next turn reads from 12 instead of 15.
+        const std::string three = two + ",31,32," + head;
+        admit_ok = false;
+        assert(pre(three, 1) && reused == 12);
+        assert(a.prefill_unit(0, gen, three, complete) && !complete);
+        assert(private_pos[0] == 15 && chunk_sizes.back() == 3);
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));   // nothing was saved, and nothing moved
+        assert(asked_for == std::vector<uint32_t>({7, 12, 15}));
+        admit_ok = true;
+        assert(a.prefill_unit(0, gen, three, complete) && complete && private_pos[0] == 16);
+        assert(a.decode(0, gen, token) && private_pos[0] == 17);
+        assert(a.finish_run(0, gen, 17));
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));
+
+        // Turn 4.  A save the model side agreed to and then could not perform is the same story: reported, and the
+        // turn it was asked for goes on with the cells it had already committed.
+        const std::string four = three + ",41,42,43,44," + head;
+        save_ok = false;
+        assert(pre(four, 1) && reused == 12);
+        assert(a.prefill_unit(0, gen, four, complete) && !complete);
+        assert(private_pos[0] == 20 && chunk_sizes.back() == 8);   // restored to 12, read 13..19, stopped with 20 cells
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));
+        save_ok = true;
+        assert(a.prefill_unit(0, gen, four, complete) && complete && private_pos[0] == 21);
+        assert(a.decode(0, gen, token) && private_pos[0] == 22);
+        assert(a.finish_run(0, gen, 22));
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({7, 12}));
+        assert(asked_for == std::vector<uint32_t>({7, 12, 15, 20}));
+        assert(pool.allocated_pages() == 6);   // pages(22): this conversation's own cells, nothing else
+        assert(a.drop(0, gen) && pool.allocated_pages() == 0 && a.shutdown_fence());
+        return 0;
+    }
+    if (mode == "admit-skip") {
+        // The same rule for the checkpoint a completed run asks for, with no turn boundary in the chain at all
+        // (turn_token < 0): the chain snapshots on its interval, and neither a snapshot the model side will not pay
+        // for nor one it agreed to and could not perform is a reason to lose the reply that just finished.
+        std::array<std::map<uint32_t, int64_t>, 4> states{};
+        unsigned refusals = 0;
+        bool save_ok = true;   // flipped to stand in for a save the model side agreed to and could not perform
+        auto admit_checkpoint = [&](unsigned slot, const SessionState& s, uint32_t cells) {
+            if (&s != views[slot] || cells == 0) return false;
+            if (refusals) { --refusals; return false; }
+            return true;
+        };
+        auto save_checkpoint = [&](unsigned slot, const SessionState& s, const std::vector<int32_t>& ids,
+                                   std::vector<uint8_t>& gdn, std::vector<uint8_t>& ple,
+                                   std::vector<uint8_t>& tails, std::vector<uint8_t>& dead,
+                                   std::vector<uint8_t>& block_pos) {
+            if (!save_ok || &s != views[slot] || ids.empty() || private_pos[slot] != (uint32_t) ids.size()) return false;
+            gdn = {1, 2, 3, 4};
+            ple = {(uint8_t) ids.size()};
+            tails = {5};
+            dead = {6};
+            block_pos = {7};
+            states[slot][ids.size()] = private_pos[slot];
+            return true;
+        };
+        auto restore_checkpoint = [&](unsigned, const SessionState&, const std::vector<int32_t>&, const std::vector<uint8_t>&,
+                                      const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                                      const std::vector<uint8_t>&, uint64_t) { return false; };
+        const ServingCheckpointConfig spaced{true, 1, 3, 1, -1};   // interval 1 cell, no turn boundary
+        assert(spaced.turn_token == -1);
+        assert(a.enable_checkpoints(spaced, admit_checkpoint, save_checkpoint, restore_checkpoint));
+        uint64_t gen = 0;
+        Error error = Error::invalid_request;
+        uint32_t reused = 99;
+        bool complete = false;
+        int64_t token = -1;
+        auto pre = [&](const std::string& text, unsigned max_new) {
+            return a.preflight(0, gen, max_new, text, logical, 100, error, reused);
+        };
+        assert(a.create(0, gen));
+        refusals = 1;
+        assert(pre("1,2,3", 1) && reused == 0);
+        assert(a.prefill_unit(0, gen, "1,2,3", complete) && !complete && private_pos[0] == 2);
+        assert(chunk_sizes.back() == 2);   // turn_token < 0: no boundary, the ordinary chunk rule
+        assert(a.prefill_unit(0, gen, "1,2,3", complete) && complete && private_pos[0] == 3);
+        assert(a.decode(0, gen, token) && private_pos[0] == 4);
+        assert(a.finish_run(0, gen, 4));   // the save was refused, and the run finished
+        assert(a.checkpoint_cells(0).empty());
+        assert(refusals == 0);
+        assert(pre("1,2,3,4", 1) && reused == 4);   // the engine's own reply continued, as it always has
+        assert(a.decode(0, gen, token) && private_pos[0] == 5);
+        assert(a.finish_run(0, gen, 5));
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({5}));   // the ordinary path still saves
+
+        // The same rule for a save the model side agreed to and then could not perform: it is said, and the turn it
+        // was asked for stands with the record it already had.
+        save_ok = false;
+        assert(pre("1,2,3,4,5,6", 1) && reused == 5);
+        bool third = false;
+        // One prompt cell is past what the lease already holds, so this run reads it - the unit that reads the last
+        // prompt cell is the one that leaves a next token behind for decode().
+        assert(a.prefill_unit(0, gen, "1,2,3,4,5,6", third) && third && private_pos[0] == 6);
+        assert(a.decode(0, gen, token) && private_pos[0] == 7);
+        assert(a.finish_run(0, gen, 7));   // the save failed, and the reply is intact
+        assert(a.checkpoint_cells(0) == std::vector<uint32_t>({5}));
+        save_ok = true;
+        assert(a.drop(0, gen) && pool.allocated_pages() == 0 && a.shutdown_fence());
         return 0;
     }
     if (mode == "wire") {
@@ -443,11 +634,30 @@ def main():
         assert ('freed_pages=1 recycled_pages=1' in checkpoint.stderr and
                 'original_cells=6 reused_cells=3 target_pages=1 freed_pages=1' in checkpoint.stderr and
                 'targets=1 target0=3 target1=0 observed=1 repeats=0' in checkpoint.stderr), checkpoint.stderr
+        turn = subprocess.run([binary, 'turn'], capture_output=True, text=True, timeout=10)
+        assert turn.returncode == 0, (turn.stdout, turn.stderr)
+        # Two turn-boundary records were taken, three later turns resumed from one, and the two saves this run could
+        # not afford were said out loud instead of ending the turns they were asked for.
+        assert turn.stderr.count('Orin serving checkpoint saved ') == 2, turn.stderr
+        assert turn.stderr.count('turn_boundary=1') == 2, turn.stderr
+        assert turn.stderr.count('Orin serving checkpoint restored ') == 3, turn.stderr
+        assert 'checkpoint skipped at the turn boundary slot=0 generation=1 cells=15' in turn.stderr, turn.stderr
+        assert 'cells=20 was not saved' in turn.stderr, turn.stderr
+        assert turn.stderr.count('Orin serving checkpoint policy ') == 4, turn.stderr
+        admit = subprocess.run([binary, 'admit-skip'], capture_output=True, text=True, timeout=10)
+        assert admit.returncode == 0, (admit.stdout, admit.stderr)
+        assert 'Orin serving checkpoint skipped slot=0 generation=1 cells=4' in admit.stderr, admit.stderr
+        assert 'checkpoint saved slot=0 generation=1 cells=5 pages=2' in admit.stderr, admit.stderr
+        # A completed run's save that the model side could not perform is the one failure this mode adds, and it is
+        # the only "not saved" line the mode prints: the turn it was asked for finished all the same.
+        assert 'cells=7 was not saved' in admit.stderr, admit.stderr
+        assert admit.stderr.count('was not saved') == 1, admit.stderr
+        assert 'turn_boundary' not in admit.stderr, admit.stderr
         for mode, reason in (('prefill-fail', 'serving prefill result'), ('step-fence', 'map completion fence')):
             result = subprocess.run([binary, mode], capture_output=True, text=True, timeout=10)
             assert result.returncode == 1 and reason in result.stderr, (mode, result.returncode, result.stderr)
     print('Orin serving adapter host stand-in: growth, isolation, capacity, cancellation, shutdown, per-lease '
-          'sampling, and fail-stop passed')
+          'sampling, chat-turn checkpoint boundaries, and a refused checkpoint that the turn survives passed')
 
 
 if __name__ == '__main__':

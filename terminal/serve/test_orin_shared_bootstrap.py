@@ -83,6 +83,31 @@ def test_bootstrap_checkpoint_command(tmp_path):
                True, 1024, 1, 16)
 
 
+def test_turn_token_travels_to_the_engine_command_only_with_the_chain(tmp_path):
+    base = _assets(tmp_path)
+    # Unset: the command says nothing about it and the engine reads its own default (248045).
+    quiet = Assets(base.engine, base.pack, base.native, base.ple, base.expert_profile, base.chat_template,
+                   True, 1024, 3, 64).command()
+    assert '--orin-turn-token' not in quiet
+    named = replace(base, checkpoints=True, checkpoint_interval=1024, checkpoint_slots=3,
+                    checkpoint_min_target=64, turn_token=-1).command()
+    assert named[named.index('--orin-turn-token') + 1] == '-1'
+    # A turn token is a checkpoint-chain rule: with no chain there is no boundary to save a record at.
+    with pytest.raises(ValueError, match='turn token needs the adaptive checkpoint chain'):
+        replace(base, turn_token=248045)
+    for invalid in (True, '248045', -2, 1_000_001):
+        with pytest.raises(ValueError, match='invalid Orin serving configuration'):
+            replace(base, checkpoints=True, turn_token=invalid)
+    # The CLI refuses it the way it refuses the other checkpoint bounds: before any engine is started.
+    argv = ['--engine', str(base.engine), '--pack', str(base.pack), '--native', str(base.native),
+            '--ple', str(base.ple), '--expert-profile', str(base.expert_profile),
+            '--chat-template', str(base.chat_template), '--home', str(tmp_path), '--model', 'fake',
+            '--port', '0', '--api-key', 'test-only', '--orin-turn-token', '248045']
+    with pytest.raises(SystemExit) as exit_info:
+        orin_shared_bootstrap.main(argv)
+    assert exit_info.value.code == 2
+
+
 def test_sampling_switch_is_opt_in_and_reaches_the_engine_command(tmp_path):
     base = _assets(tmp_path)
     greedy = base.command()
