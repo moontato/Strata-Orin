@@ -8,6 +8,7 @@ from serve.frontend import Event, OutputParser, _has_image, tool_choice_of
 from serve.structured import StructuredOutputError, prepare_format, validated_json
 from .orin_shared_wire import Refused
 from .orin_shared_tools import append_force, select_tools
+from .orin_shared_reasoning import budget_of, reasoning
 
 
 class _Disconnected(Exception):
@@ -102,6 +103,7 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
 
 def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
                      picture_stager, picture_thinking, picture_tools, sampling_enabled, decoder_factory,
+                     render_effort=False, picture_effort=False,
                      token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout, encode_text=None):
     from .orin_shared_http import _MAX_OUTPUT, _Progress, _fit_output, _unsupported_chat_fields, serial_sampling
 
@@ -129,6 +131,9 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             raise responses.ResponsesError(str(exc).replace('response_format', 'text.format'), 'text.format') from None
         shown = None if tool_choice_of(choice)[0] == 'none' else responses.prompt_tools(body, tools)
         kwargs = responses.template_kwargs(body, {})
+        # Read the client word as well: frontend's generic mapping differs from Qwen4's high/medium mapping.
+        thinking, effort = reasoning((body.get('reasoning') or {}).get('effort'), budget_of(body),
+                                     default=kwargs.get('enable_thinking') is True)
         found, found_names = responses.client_found_tools(body)
         callable_tools = tools
         if tools is not None and found:
@@ -157,10 +162,10 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
         return error(400, 'Images are not enabled on this serving route', param='input')
     supports_thinking = picture_thinking if pictures else render_thinking
     supports_tools = picture_tools if pictures else render_tools
-    thinking = (kwargs.get('enable_thinking') is True or kwargs.get('reasoning_effort') not in (None, 'none'))
+    supports_effort = picture_effort if pictures else render_effort
     # Forced calls skip thinking: the shared-KV wire cannot inject an opening partway through decoding.
     if force:
-        thinking = False
+        thinking, effort = False, None
     if thinking and not supports_thinking:
         return error(400, 'Thinking is not supported by this renderer', param='reasoning')
     if shown and not supports_tools:
@@ -168,6 +173,8 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
     render_kwargs = {}
     if thinking:
         render_kwargs['enable_thinking'] = True
+        if effort is not None and supports_effort:
+            render_kwargs['reasoning_effort'] = effort
     if shown:
         render_kwargs['tools'] = shown
     images = None

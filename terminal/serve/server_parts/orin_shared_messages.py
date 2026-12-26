@@ -8,6 +8,7 @@ from serve.server_parts.anthropic_api import anthropic_collect
 from serve.server_parts.core import StopMatcher
 from .orin_shared_wire import Refused
 from .orin_shared_tools import append_force, select_tools
+from .orin_shared_reasoning import BUDGET_FIELDS, budget_of, reasoning
 
 
 class _BadRequest(ValueError):
@@ -19,7 +20,8 @@ class _Disconnected(Exception):
 
 
 def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
-             picture_stager, picture_thinking, picture_tools, generation=False, encode_text=None):
+             picture_stager, picture_thinking, picture_tools, render_effort=False, picture_effort=False,
+             generation=False, encode_text=None):
     if not isinstance(body, dict) or ('model' in body and body['model'] != model):
         raise _BadRequest('Invalid model or request')
     messages = body.get('messages')
@@ -27,12 +29,28 @@ def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
             any(not isinstance(message, dict) or message.get('role') not in ('user', 'assistant', 'system')
                 or not isinstance(message.get('content'), (str, list)) for message in messages)):
         raise _BadRequest('Invalid messages')
+    control = body.get('thinking')
+    if control is not None and (not isinstance(control, dict) or control.get('type') not in
+                                ('enabled', 'adaptive', 'disabled') or set(control) - {'type', 'budget_tokens'}):
+        raise _BadRequest('Unsupported thinking control')
+    config = body.get('output_config')
+    if config is not None and not isinstance(config, dict):
+        raise _BadRequest('Invalid output_config')
     try:
+        budget = budget_of(body, control)
         converted, tools, kwargs = anthropic_to_messages(dict(body), True)
         callable_tools, deferred = anthropic_tools(dict(body))
+        explicit = (config or {}).get('effort')
+        if explicit is None:
+            explicit = body.get('reasoning_effort')
+        # anthropic_to_messages also derives an effort from thinking.budget_tokens; use this lane's tiers instead.
+        if explicit is None and budget is None:
+            explicit = kwargs.get('reasoning_effort')
+        thinking, effort = reasoning(explicit, budget, default=kwargs.get('enable_thinking', True))
+        if isinstance(control, dict) and control.get('type') == 'disabled':
+            thinking, effort = False, None
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        raise _BadRequest('Invalid messages or tools') from None
-    thinking = kwargs.get('enable_thinking', True)
+        raise _BadRequest('Invalid messages, tools or reasoning controls') from None
     force = None
     if generation:
         tools, callable_tools, force = select_tools(body.get('tool_choice'), tools, callable_tools)
@@ -40,18 +58,21 @@ def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
             deferred = False
         # The shared-KV wire cannot inject after thinking; a forced opening must begin this turn instead.
         if force:
-            thinking = False
+            thinking, effort = False, None
     pictures = any(_has_image(message.get('content')) for message in converted)
     if pictures and picture_stager is None:
         raise _BadRequest('Images are not enabled on this serving route')
     render = picture_stager if pictures else render_prompt
     supports_thinking = picture_thinking if pictures else render_thinking
     supports_tools = picture_tools if pictures else render_tools
+    supports_effort = picture_effort if pictures else render_effort
     if tools and not supports_tools:
         raise _BadRequest('Tool definitions are not supported by this renderer')
     render_kwargs = {}
     if thinking and supports_thinking:
         render_kwargs['enable_thinking'] = True
+        if effort is not None and supports_effort:
+            render_kwargs['reasoning_effort'] = effort
     if tools:
         render_kwargs['tools'] = tools
     try:
@@ -180,6 +201,7 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
 
 def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
                     picture_stager, picture_thinking, picture_tools, sampling_enabled, decoder_factory,
+                    render_effort=False, picture_effort=False,
                     token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout, encode_text=None):
     from .orin_shared_http import _Progress, _fit_output, _unsupported_chat_fields, serial_sampling
 
@@ -197,13 +219,9 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
     if not isinstance(stops, list) or any(not isinstance(s, str) or not s for s in stops):
         return handler._error(400, 'Invalid stop_sequences')
     supported = {'model', 'messages', 'system', 'tools', 'thinking', 'max_tokens', 'stream', 'stop_sequences',
-                 'temperature', 'top_p', 'top_k', 'tool_choice'}
+                 'temperature', 'top_p', 'top_k', 'tool_choice', 'output_config', 'reasoning_effort'} | set(BUDGET_FIELDS)
     if set(body) - supported:
         return handler._error(400, 'Unsupported request field')
-    thinking = body.get('thinking')
-    if thinking is not None and (not isinstance(thinking, dict) or thinking.get('type') not in
-                                 ('enabled', 'adaptive', 'disabled') or set(thinking) - {'type'}):
-        return handler._error(400, 'Unsupported thinking control')
     controls = {k: body[k] for k in ('temperature', 'top_p', 'top_k') if k in body}
     if _unsupported_chat_fields(controls):
         return handler._error(400, 'Invalid sampling parameters')
@@ -218,7 +236,8 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
         prompt, images, enabled, tools, deferred, force = _prepare(
             body, model=model, render_prompt=render_prompt, render_thinking=render_thinking,
             render_tools=render_tools, picture_stager=picture_stager, picture_thinking=picture_thinking,
-            picture_tools=picture_tools, generation=True, encode_text=encode_text)
+            picture_tools=picture_tools, render_effort=render_effort, picture_effort=picture_effort,
+            generation=True, encode_text=encode_text)
     except _BadRequest as exc:
         return handler._error(400, str(exc))
     maximum = _fit_output(len(prompt), maximum)

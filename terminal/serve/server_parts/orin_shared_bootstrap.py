@@ -236,18 +236,26 @@ def forward_engine_stderr(process, *, log_commits=False, sink=None, on_commit=No
 def make_renderers(tokenizer, template, tags):
     """The one text view of a conversation this server uses, for prompts and for matching."""
     from serve.frontend import mark_think_literals, unmark_think_literals
+    from serve import qwen4_dialect
 
-    def render_text(messages, add_generation_prompt=True, *, enable_thinking=False, tools=None):
+    qwen4 = qwen4_dialect.is_qwen4_template(getattr(template, 'source', ''))
+
+    def render_text(messages, add_generation_prompt=True, *, enable_thinking=False, tools=None, reasoning_effort=None):
         marked, marked_tools, changed = mark_think_literals(messages, tools, tags)
-        rendered = template.render(marked, tools=marked_tools, enable_thinking=enable_thinking,
-                                   add_generation_prompt=add_generation_prompt)
+        kwargs = {'enable_thinking': enable_thinking}
+        if qwen4:
+            if reasoning_effort is not None:
+                kwargs['reasoning_effort'] = reasoning_effort
+            kwargs = qwen4_dialect.template_kwargs(kwargs)
+        rendered = template.render(marked, tools=marked_tools, add_generation_prompt=add_generation_prompt, **kwargs)
         if changed:
             rendered, plain = unmark_think_literals(rendered, tags)
             return rendered, plain
         return rendered, ()
 
-    def render_prompt(messages, *, enable_thinking=False, tools=None):
-        rendered, plain = render_text(messages, enable_thinking=enable_thinking, tools=tools)
+    def render_prompt(messages, *, enable_thinking=False, tools=None, reasoning_effort=None):
+        rendered, plain = render_text(messages, enable_thinking=enable_thinking, tools=tools,
+                                      reasoning_effort=reasoning_effort)
         if plain:
             return tokenizer.encode(rendered, parse_special=True, plain=plain)
         return tokenizer.encode(rendered, parse_special=True)
@@ -286,6 +294,11 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
         render_supports_thinking = True
     except (TypeError, ValueError):
         render_supports_thinking = False
+    try:
+        inspect.signature(render_text).bind([], reasoning_effort='low')
+        render_supports_effort = True
+    except (TypeError, ValueError):
+        render_supports_effort = False
 
     def stage_one(path: Path) -> tuple[str, int, int]:
         """-> (name, columns, rows) for one encoded picture, checked against what the engine expects to read."""
@@ -322,7 +335,7 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
             staged[name] = size
         return name, nx, ny
 
-    def stage(messages, cancel=None, *, enable_thinking=False, tools=None):
+    def stage(messages, cancel=None, *, enable_thinking=False, tools=None, reasoning_effort=None):
         # The same prepared form the template and the encoder are given everywhere else: content becomes the
         # template's list form, whose image items carry their source.
         prepared = [{**m, "content": _parts_of(m["content"]) if _has_image(m["content"]) else m["content"]}
@@ -332,6 +345,8 @@ def picture_stager(tokenizer, render_text, tags, vision, root: Path):
         kwargs = {}
         if enable_thinking and render_supports_thinking:
             kwargs['enable_thinking'] = True
+        if reasoning_effort is not None and render_supports_effort:
+            kwargs['reasoning_effort'] = reasoning_effort
         if tools:
             kwargs['tools'] = tools
         rendered, plain = render_text(prepared, **kwargs)

@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
 from .orin_shared_metrics import OrinMetrics
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
+from .orin_shared_reasoning import BUDGET_FIELDS, budget_of, reasoning as resolve_reasoning
 
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
@@ -27,7 +28,7 @@ _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_com
             'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
             'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
-            'verbosity', 'response_format'}
+            'verbosity', 'response_format'} | set(BUDGET_FIELDS)
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
@@ -344,8 +345,13 @@ def _unsupported_chat_fields(body):
         bad.add('metadata')
     if body.get('n') is not None and (type(body['n']) is not int or body['n'] != 1):
         bad.add('n')
-    if body.get('reasoning_effort') not in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'default'):
+    if body.get('reasoning_effort') not in (None, 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh',
+                                             'max', 'maximum', 'default'):
         bad.add('reasoning_effort')
+    try:
+        budget_of(body)
+    except ValueError:
+        bad.add('reasoning_budget_tokens')
     if body.get('tools') is not None and (not isinstance(body['tools'], list) or any(
             not isinstance(t, dict) or t.get('type') != 'function' or not isinstance(t.get('function'), dict) or
             not isinstance(t['function'].get('name'), str) or not t['function']['name'] for t in body['tools'])):
@@ -536,6 +542,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     picture_thinking = accepts_keyword(picture_stager, 'enable_thinking')
     render_tools = accepts_keyword(render_prompt, 'tools')
     picture_tools = accepts_keyword(picture_stager, 'tools')
+    render_effort = accepts_keyword(render_prompt, 'reasoning_effort')
+    picture_effort = accepts_keyword(picture_stager, 'reasoning_effort')
 
     sampling_open = bool(sampling)
 
@@ -782,15 +790,17 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     from .orin_shared_messages import handle_count_tokens
                     return handle_count_tokens(self, body, model=model, render_prompt=render_prompt,
                                                render_thinking=render_thinking, render_tools=render_tools,
-                                               picture_stager=picture_stager, picture_thinking=picture_thinking,
-                                               picture_tools=picture_tools)
+                                               render_effort=render_effort, picture_stager=picture_stager,
+                                               picture_thinking=picture_thinking, picture_tools=picture_tools,
+                                               picture_effort=picture_effort)
                 with self._watch() as cancel:
                     if path == '/v1/responses':
                         from .orin_shared_responses import handle_responses
                         return handle_responses(self, body, lifecycle=lifecycle, ready=ready, cancel=cancel, model=model,
                                                 render_prompt=render_prompt, render_thinking=render_thinking,
-                                                render_tools=render_tools, picture_stager=picture_stager,
-                                                picture_thinking=picture_thinking, picture_tools=picture_tools,
+                                                render_tools=render_tools, render_effort=render_effort,
+                                                picture_stager=picture_stager, picture_thinking=picture_thinking,
+                                                picture_tools=picture_tools, picture_effort=picture_effort,
                                                 sampling_enabled=sampling_open, decoder_factory=decoder_factory,
                                                 token_bytes=token_bytes, end_tokens=end, metrics=metrics,
                                                 encode_text=encode_text,
@@ -800,8 +810,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         from .orin_shared_messages import handle_messages
                         return handle_messages(self, body, lifecycle=lifecycle, ready=ready, cancel=cancel, model=model,
                                                render_prompt=render_prompt, render_thinking=render_thinking,
-                                               render_tools=render_tools, picture_stager=picture_stager,
-                                               picture_thinking=picture_thinking, picture_tools=picture_tools,
+                                               render_tools=render_tools, render_effort=render_effort,
+                                               picture_stager=picture_stager, picture_thinking=picture_thinking,
+                                               picture_tools=picture_tools, picture_effort=picture_effort,
                                                sampling_enabled=sampling_open, decoder_factory=decoder_factory,
                                                token_bytes=token_bytes, end_tokens=end, metrics=metrics,
                                                encode_text=encode_text,
@@ -1024,7 +1035,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, 'Unsupported chat request field')
             # The shared wire cannot inject an opening after thinking; forced calls skip thinking for this turn.
             from .orin_shared_tools import select_tools, append_force
-            thinking = body.get('reasoning_effort') not in (None, 'none')
+            thinking, effort = resolve_reasoning(body.get('reasoning_effort'), budget_of(body))
             tools = body.get('tools') or []
             schemas = [tool['function'] for tool in tools]
             schemas, _, force = select_tools(body.get('tool_choice'), schemas)
@@ -1032,7 +1043,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 tools = []
                 schemas = []
             if force:
-                thinking = False
+                thinking, effort = False, None
             from serve.structured import StructuredOutputError, prepare_format, validated_json
             try:
                 messages, validator = prepare_format(body.get('response_format'), messages, with_tools=bool(tools))
@@ -1050,6 +1061,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     kwargs = {}
                     if thinking and picture_thinking:
                         kwargs['enable_thinking'] = True
+                        if effort is not None and picture_effort:
+                            kwargs['reasoning_effort'] = effort
                     if tools:
                         kwargs['tools'] = tools
                     prompt, images = picture_stager(messages, **kwargs)
@@ -1059,6 +1072,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     kwargs = {}
                     if thinking and render_thinking:
                         kwargs['enable_thinking'] = True
+                        if effort is not None and render_effort:
+                            kwargs['reasoning_effort'] = effort
                     if tools:
                         kwargs['tools'] = tools
                     prompt = render_prompt(messages, **kwargs)
