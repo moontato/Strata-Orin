@@ -1700,6 +1700,41 @@ def test_metrics_answer_from_the_route_s_own_record(reading):
     assert body['requests_kept'] == 1 and body['live']['phase'] is None
 
 
+def test_jetson_sysfs_telemetry_on_read_routes(reading, tmp_path, monkeypatch):
+    from serve import telemetry
+    from unittest import mock
+    def put(path, text):
+        p = tmp_path / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    put('devices/platform/17000000.gpu/load', '375')
+    put('class/thermal/thermal_zone0/type', 'gpu-thermal')
+    put('class/thermal/thermal_zone0/temp', '51000')
+    put('class/hwmon/hwmon0/name', 'ina3221')
+    put('class/hwmon/hwmon0/in1_label', 'VDD_GPU_SOC')
+    put('class/hwmon/hwmon0/power1_input', '4200000')
+    gpu = telemetry._Jetson(sysfs=str(tmp_path))
+    tel = telemetry.Telemetry.__new__(telemetry.Telemetry)
+    tel.gpu, tel.gpus = gpu, [(0, gpu)]
+    tel.ps, tel.extra, tel._disk_prev = None, None, None
+    tel.fallback = mock.Mock(cpu=lambda: None, ram=lambda: (None, None))
+    sample = tel.sample()
+    server, _, metrics = reading
+    metrics.telemetry_on = True
+    metrics._telemetry = mock.Mock(snapshot=lambda: {'now': sample, 'history': {},
+                                                     'static': {'gpu_name': gpu.name()}})
+    _, body = json_get(server, '/metrics')
+    assert (body['hardware']['gpu_util'], body['hardware']['gpu_temp'], body['hardware']['gpu_power']) == (37.5, 51, 4.2)
+    _, status = json_get(server, '/v1/status')
+    assert (status['machine']['gpu']['util_pct'], status['machine']['gpu']['temp_c'],
+            status['machine']['gpu']['power_w']) == (37.5, 51, 4.2)
+    # The llama.cpp route has never exposed hardware; the alternate Prometheus format does.
+    text = get(server, '/metrics/prometheus')[2].decode()
+    assert 'llamacpp:requests_processing' in text and 'strata:gpu_util' not in text
+    text = get(server, '/metrics?format=prometheus')[2].decode()
+    assert 'strata:gpu_util' in text and '37.5' in text
+
+
 def test_metrics_report_the_run_while_it_is_on_the_wire(reading):
     server, wire, metrics = reading
     wire.next_gate = threading.Event()
