@@ -1576,7 +1576,7 @@ class _Jetson:
     a GPU-only measurement. No memory or PCIe figures are inferred from sysfs.
     """
     integrated = True
-    note = "Jetson power is an INA3221 shared rail, not necessarily GPU-only"
+    note = "Jetson power is an INA3221 shared rail; idle temperature may use tj-thermal"
 
     def __init__(self, index=0, sysfs=None, nv=None):
         self.root = sysfs or SYSFS
@@ -1584,8 +1584,11 @@ class _Jetson:
         self.loads = []
         if sys.platform.startswith("linux") and index == 0:
             for pattern in ("devices/platform/*.gpu/load", "devices/platform/*/*.gpu/load",
-                            "class/devfreq/*.gpu/device/load", "class/devfreq/*.gpu/load"):
-                self.loads.extend(sorted(glob.glob(os.path.join(self.root, pattern))))
+                            "class/devfreq/*.gpu/device/load", "class/devfreq/*.gpu/load",
+                            "devices/platform/gpu.0/load", "devices/gpu.0/load"):
+                for path in sorted(glob.glob(os.path.join(self.root, pattern))):
+                    if path not in self.loads:
+                        self.loads.append(path)
 
     def ok(self):
         return bool(self.loads)
@@ -1605,9 +1608,10 @@ class _Jetson:
         if out.get("temp") is None:
             zones = sorted(glob.glob(os.path.join(self.root, "class/thermal/thermal_zone*")))
             gpu = [z for z in zones if (_Amd._read(z, "type") or "").lower() == "gpu-thermal"]
-            # Other GPU-labelled zones are a fallback, never CPU or board temperature.
+            # Other GPU zones first, then the SoC junction if the GPU is power-gated at idle.
             other = [z for z in zones if z not in gpu and "gpu" in (_Amd._read(z, "type") or "").lower()]
-            for zone in gpu + other:
+            junction = [z for z in zones if (_Amd._read(z, "type") or "").lower() == "tj-thermal"]
+            for zone in gpu + other + junction:
                 value = _Amd._int(os.path.join(zone, "temp"))
                 if value is not None and 0 < value < 150000:
                     out["temp"] = value / 1000.0
@@ -1617,13 +1621,17 @@ class _Jetson:
             for rail in ("VDD_GPU_SOC", "VDD_CPU_GPU_CV", "VDD_GPU"):
                 found = False
                 for hw in hwmons:
-                    if "ina3221" not in (_Amd._read(hw, "name") or "").lower():
+                    if (_Amd._read(hw, "name") or "").lower() != "ina3221":
                         continue
                     for label in sorted(glob.glob(os.path.join(hw, "in*_label"))):
                         if (_Amd._read(hw, os.path.basename(label)) or "").upper() != rail:
                             continue
                         channel = os.path.basename(label)[2:-6]
                         value = _Amd._int(os.path.join(hw, "power%s_input" % channel))
+                        if value is None or value < 0:
+                            mv = _Amd._int(os.path.join(hw, "in%s_input" % channel))
+                            ma = _Amd._int(os.path.join(hw, "curr%s_input" % channel))
+                            value = mv * ma if mv is not None and ma is not None and mv >= 0 and ma >= 0 else None
                         if value is not None and value >= 0:
                             out["power"] = value / 1000000.0
                             found = True

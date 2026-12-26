@@ -72,6 +72,70 @@ def test_enodata_is_handled(tree, monkeypatch):
     assert reader(tree).read().get('power') is None
 
 
+def test_ina3221_voltage_current_and_rail_priority(tree, monkeypatch):
+    # The first device cannot read this rail; the second has the same rail.
+    (tree / 'class/hwmon/hwmon0/power1_input').unlink()
+    put(tree, 'class/hwmon/hwmon0/in1_input', 20112)
+    put(tree, 'class/hwmon/hwmon0/curr1_input', 160)
+    put(tree, 'class/hwmon/hwmon1/name', 'ina3221')
+    put(tree, 'class/hwmon/hwmon1/in1_label', 'VDD_GPU_SOC')
+    put(tree, 'class/hwmon/hwmon1/in1_input', 20112)
+    put(tree, 'class/hwmon/hwmon1/curr1_input', 160)
+    put(tree, 'class/hwmon/hwmon0/in2_label', 'VDD_CPU_GPU_CV')
+    put(tree, 'class/hwmon/hwmon0/in2_input', 10000)
+    put(tree, 'class/hwmon/hwmon0/curr2_input', 100)
+    real_open = open
+    unavailable = {'hwmon0/curr1_input'}
+    def failing(path, *args, **kwargs):
+        if any(str(path).endswith(suffix) for suffix in unavailable):
+            raise OSError(errno.ENODATA, 'rail is off')
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr('builtins.open', failing)
+    assert reader(tree).read()['power'] == pytest.approx(3.21792)
+    unavailable.add('hwmon1/curr1_input')
+    assert reader(tree).read()['power'] == 1.0
+    unavailable.remove('hwmon1/curr1_input')
+    # A readable direct power value takes precedence over voltage * current.
+    put(tree, 'class/hwmon/hwmon1/power1_input', 4200000)
+    assert reader(tree).read()['power'] == 4.2
+    (tree / 'class/hwmon/hwmon1/power1_input').unlink()
+    put(tree, 'class/hwmon/hwmon1/curr1_input', -1)
+    assert reader(tree).read()['power'] == 1.0
+    put(tree, 'class/hwmon/hwmon1/curr1_input', 0)
+    assert reader(tree).read()['power'] == 0.0
+
+
+def test_idle_junction_fallback_and_gpu_priority(tree, monkeypatch):
+    put(tree, 'class/thermal/thermal_zone0/type', 'cpu-thermal')
+    put(tree, 'class/thermal/thermal_zone0/temp', 75000)
+    put(tree, 'class/thermal/thermal_zone2/type', 'gpu-other')
+    put(tree, 'class/thermal/thermal_zone2/temp', 62000)
+    put(tree, 'class/thermal/thermal_zone3/type', 'tj-thermal')
+    put(tree, 'class/thermal/thermal_zone3/temp', 57000)
+    put(tree, 'class/thermal/thermal_zone4/type', 'board-thermal')
+    put(tree, 'class/thermal/thermal_zone4/temp', 43000)
+    assert reader(tree).read()['temp'] == 51
+    real_open = open
+    def failing(path, *args, **kwargs):
+        if str(path).endswith('thermal_zone1/temp'):
+            raise OSError(errno.ENODATA, 'GPU power-gated')
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr('builtins.open', failing)
+    assert reader(tree).read()['temp'] == 62
+    (tree / 'class/thermal/thermal_zone2/temp').unlink()
+    assert reader(tree).read()['temp'] == 57
+    (tree / 'class/thermal/thermal_zone3/temp').unlink()
+    assert reader(tree).read().get('temp') is None
+
+
+@pytest.mark.parametrize('path', ['devices/platform/gpu.0/load', 'devices/gpu.0/load'])
+def test_legacy_load_paths(tmp_path, path):
+    put(tmp_path, path, 125)
+    r = reader(tmp_path)
+    assert r.ok() and r.read()['util'] == 12.5
+    assert len(r.loads) == len(set(r.loads)) == 1
+
+
 def test_nvml_merge_and_reader_selection(tree, monkeypatch):
     nv = mock.Mock()
     nv.ok.return_value = True
