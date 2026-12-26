@@ -21,6 +21,10 @@ class Closed(RuntimeError):
     pass
 
 
+class _ContinuationStateError(RuntimeError):
+    pass
+
+
 _RETAINED_IDS = 4 * OWNER_CELLS  # four logical owners, four bytes per committed id
 _RETAINED_TEXT = 65536
 
@@ -502,6 +506,10 @@ class Lifecycle:
                             chosen = composed
                     if not isinstance(chosen, (list, tuple)) or not chosen:
                         raise ValueError('invalid prompt token list')
+                    # Freeze the values sent on this pass before handing the session to its caller.
+                    chosen = list(chosen)
+                    run_images = None
+                    run_sampling = dict(sampling) if isinstance(sampling, dict) else sampling
                     # The prompt the engine reads is not always the one the request rendered: a lease re-sends its
                     # owner's committed ids, and that is longer.  Here is where its real length is known, so this is
                     # where the cap is shortened to the room that prompt leaves its owner - the same rule the route
@@ -517,14 +525,15 @@ class Lifecycle:
                         # Checked here, before anything reaches the wire: a malformed record is this process's mistake,
                         # not something to hand to the engine and read back as a refusal.
                         clause = image_clause(images)
+                        run_images = list(images)
                         # Named before the run, on the same worker, so no other owner's frame lands between them.
-                        self._client.attach(wire, list(images), self._io)
-                    if sampling is None:
+                        self._client.attach(wire, run_images, self._io)
+                    if run_sampling is None:
                         # The call every request has always made, spelled exactly as it was: a client whose run takes no
                         # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
                         cursor = self._client.run(wire, chosen, limit, self._io)
                     else:
-                        cursor = self._client.run(wire, chosen, limit, self._io, sampling=sampling)
+                        cursor = self._client.run(wire, chosen, limit, self._io, sampling=run_sampling)
                 except Refused as exc:
                     if exc.reason == 'stale':
                         raise WireError('engine rejected a live lease') from exc
@@ -554,7 +563,7 @@ class Lifecycle:
                 break
             if cached:
                 session._cache_prompt = list(chosen)
-                session._cache_images = list(images) if images is not None else None
+                session._cache_images = run_images
             if not ephemeral:
                 # Acceptance supersedes the old record even if its HTTP thread has
                 # not yet published it. Refused preflight leaves it intact.
@@ -571,7 +580,8 @@ class Lifecycle:
             # never names a position in a prompt the engine was not given.
             session.submitted_cells = len(chosen)
             task.reply.put((True, session))
-            session._serve(cursor, key, ephemeral, task.cancel, (collect or cached) and not ephemeral, cached)
+            session._serve(cursor, key, ephemeral, task.cancel, (collect or cached) and not ephemeral, cached,
+                           chosen, run_images, run_sampling)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -777,10 +787,12 @@ class _Session:
         Read-only, for this process's own reporting; it is never put in a response body."""
         return self._key
 
-    def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False):
+    def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False, prompt=None, images=None, sampling=None):
+        current_prompt = list(prompt)
+        pass_tokens = []             # even ephemeral runs need their exact generated prefix for continuation
         if cached:
             self._cache_prompt = list(self._cache_prompt or [])
-        pending = False
+        pending = None               # None, 'poll', or 'token'; S_FINISH requires a token
         deadline = time.monotonic() + self._lifecycle._io
         try:
             while True:
@@ -791,9 +803,45 @@ class _Session:
                             and not (cancel is not None and cancel.is_set())):
                         continue
                     command = 'cancel'
-                if self._lifecycle._closing or (cancel is not None and cancel.is_set()):
+                continuing = isinstance(command, tuple) and command[0] == 'continue'
+                if not continuing and (self._lifecycle._closing or (cancel is not None and cancel.is_set())):
                     command = 'cancel'
-                if command == 'event':
+                if continuing:
+                    if pending != 'token':
+                        # This is a caller error, not a wire failure: leave the run usable for cancellation.
+                        self._replies.put((False, _ContinuationStateError('continuation requires a pending token')))
+                        continue
+                    extra, maximum = command[1], command[2]
+                    event = cursor.respond('finish', self._lifecycle._io)
+                    if event.kind != 'done':
+                        raise WireError('continuation finish did not return done')
+                    next_prompt = current_prompt + pass_tokens + extra
+                    room = OWNER_CELLS - len(next_prompt)
+                    if (room > 0 and maximum > 0 and not self._lifecycle._closing
+                            and not (cancel is not None and cancel.is_set())):
+                        wire = self._lifecycle._owners[key]
+                        if images is not None:
+                            self._lifecycle._client.attach(wire, list(images), self._lifecycle._io)
+                        limit = min(maximum, room)
+                        if sampling is None:
+                            cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io)
+                        else:
+                            cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io,
+                                                                 sampling=sampling)
+                        current_prompt, pass_tokens = next_prompt, []
+                        if collect and self._tokens is not None:
+                            if len(self._tokens) + len(extra) <= OWNER_CELLS:
+                                self._tokens.extend(extra)
+                            else:
+                                self._tokens = None
+                        if cached:
+                            self._cache_prompt = list(next_prompt)
+                        pending = None
+                        deadline = time.monotonic() + self._lifecycle._io
+                        self._replies.put((True, (event, True)))
+                        continue
+                    # This pass is committed but the inserted tokens are not. Use normal terminal cleanup.
+                elif command == 'event':
                     if pending:
                         raise RuntimeError('response required')
                     event = cursor.event(self._lifecycle._io)
@@ -810,7 +858,9 @@ class _Session:
                     event = cursor.respond(command, self._lifecycle._io)
                 else:
                     raise ValueError('invalid action')
-                pending = event.kind in ('poll', 'token')
+                pending = event.kind if event.kind in ('poll', 'token') else None
+                if event.kind == 'token':
+                    pass_tokens.append(event.token)
                 if event.kind == 'token' and collect:
                     if self._tokens is not None and len(self._tokens) < OWNER_CELLS:
                         self._tokens.append(event.token)
@@ -832,10 +882,11 @@ class _Session:
                     self._lifecycle._client.drop(self._lifecycle._owners[key], self._lifecycle._io)
                     del self._lifecycle._owners[key]
                 if terminal and cached and event.kind == 'done':
-                    self._lifecycle._cache_finish(key, self._cache_prompt, self._cache_images, event, self._tokens)
+                    # _cache_prompt includes earlier passes and injected tokens; only append this pass's tokens.
+                    self._lifecycle._cache_finish(key, self._cache_prompt, self._cache_images, event, pass_tokens)
                 deadline = time.monotonic() + self._lifecycle._io
                 if not self._replies.full():
-                    self._replies.put((True, event))
+                    self._replies.put((True, (event, False) if continuing else event))
                 if terminal:
                     return
         except Exception as exc:
@@ -862,14 +913,22 @@ class _Session:
                     if self._terminal or not self._lifecycle._thread.is_alive():
                         raise Closed('run ended')
             if not ok:
-                self._terminal = True
+                if not isinstance(result, _ContinuationStateError):
+                    self._terminal = True
                 raise result
-            if result.kind in ('done', 'cancelled'):
+            if isinstance(result, tuple):
+                if not result[1]:
+                    self._terminal = True
+            elif result.kind in ('done', 'cancelled'):
                 self._terminal = True
             return result
 
     def event(self):
         return self._call('event')
+
+    def continue_run(self, extra_tokens, max_new):
+        """Finish the pending token and continue on the pinned owner; return (done, started)."""
+        return self._call(('continue', list(extra_tokens), int(max_new)))
 
     def respond(self, action):
         if action not in ('next', 'finish', 'cancel'):

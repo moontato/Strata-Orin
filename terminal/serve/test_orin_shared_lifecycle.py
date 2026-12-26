@@ -751,3 +751,254 @@ def test_a_cached_run_that_carries_pictures_names_them_again_on_the_owner_it_ret
         assert [attachment[0] for attachment in f.attachments] == [f.runs[0][0], f.runs[1][0], f.runs[2][0]]
         assert f.runs[1][0] is f.runs[0][0] and f.runs[2][0] is not f.runs[0][0]
         assert all(attachment[1] == [(_IMAGE_ID, 4, 4)] for attachment in f.attachments)
+
+
+
+class ContinuationClient(Fake):
+    """Frame-level stand-in: records owner identity, prompt, attachment and per-run configuration."""
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+        self.prompts = []
+        self.finish_hook = None
+        self.fail_second_event = False
+
+    def new(self, timeout):
+        self.record('new')
+        self.next_id += 1
+        owner = StandIn(self.next_id - 1, 100 + self.next_id)
+        self.slots.add(owner)
+        self.frames.append(('new', owner))
+        return owner
+
+    def drop(self, owner, timeout):
+        self.record('drop')
+        self.frames.append(('drop', owner))
+        owner._live = False
+        self.slots.remove(owner)
+
+    def attach(self, owner, images, timeout):
+        self.record('attach')
+        self.frames.append(('img', owner, list(images)))
+
+    def run(self, owner, prompt, max_new, timeout, sampling=None):
+        self.record('run')
+        if sampling is not None:
+            self.frames.append(('cfg', owner, sampling))
+        self.frames.append(('run', owner, list(prompt), max_new))
+        self.prompts.append(list(prompt))
+        return ContinuationCursor(self, owner, list(prompt), len(self.prompts))
+
+
+class ContinuationCursor:
+    def __init__(self, client, owner, prompt, number):
+        self.client, self.owner, self.prompt, self.number = client, owner, prompt, number
+        self.tokens = []
+        self.started = time.perf_counter()
+
+    def event(self, timeout):
+        if self.number == 2 and self.client.fail_second_event:
+            raise WireError('pass 2 failed')
+        self.client.frames.append(('poll', self.owner))
+        return Event('poll')
+
+    def respond(self, action, timeout):
+        self.client.frames.append((action, self.owner))
+        if action == 'cancel':
+            self.owner._live = False
+            self.client.slots.remove(self.owner)
+            return Event('cancelled')
+        if action == 'finish':
+            if self.client.finish_hook:
+                self.client.finish_hook()
+            return Event('done', prompt=len(self.prompt), reused=0 if self.number == 1 else len(self.prompt) - 1,
+                         generated=len(self.tokens), occupied=len(self.prompt) + len(self.tokens))
+        token = 7 if self.number == 1 else 8
+        self.tokens.append(token)
+        return Event('token', token=token)
+
+
+def _start_continuation(lifecycle, **kwargs):
+    session = lifecycle.run(None, [1, 2], 10, **kwargs)
+    assert session.event().kind == 'poll'
+    assert session.respond('next').token == 7
+    return session
+
+
+def test_continue_pins_ephemeral_owner_and_drops_only_after_second_pass():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        with _start_continuation(lifecycle) as session:
+            owner = f.frames[0][1]
+            first, started = session.continue_run([3, 4], 10)
+            assert started and (first.prompt, first.generated, session.submitted_cells) == (2, 1, 2)
+            assert f.frames[-2:] == [('finish', owner), ('run', owner, [1, 2, 7, 3, 4], 10)]
+            assert owner in f.slots and not any(frame[0] == 'drop' for frame in f.frames)
+            assert session.event().kind == 'poll'
+            assert session.respond('next').token == 8
+            assert session.respond('finish').kind == 'done'
+            assert f.frames[-1] == ('drop', owner) and not f.slots
+
+
+def test_continue_repeats_images_and_sampling_before_run():
+    f = ContinuationClient()
+    images = [(_IMAGE_ID, 4, 4)]
+    sampling = {'temperature': .7, 'top_k': 40}
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        with _start_continuation(lifecycle, images=images, sampling=sampling) as session:
+            owner = f.frames[0][1]
+            done, started = session.continue_run([3], 2)
+            assert started and done.kind == 'done'
+            assert f.frames[-4:] == [('finish', owner), ('img', owner, images), ('cfg', owner, sampling),
+                                     ('run', owner, [1, 2, 7, 3], 2)]
+            session.event(); session.respond('next'); session.respond('finish')
+
+
+def test_continue_repeats_explicit_empty_images_and_sampling():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        with _start_continuation(lifecycle, images=[], sampling={}) as session:
+            owner = f.frames[0][1]
+            assert session.continue_run([], 2)[1]
+            assert f.frames[-4:] == [('finish', owner), ('img', owner, []), ('cfg', owner, {}),
+                                     ('run', owner, [1, 2, 7], 2)]
+            session.event(); session.respond('next'); session.respond('finish')
+
+
+def test_continue_collects_full_sequence_on_named_lease_and_multiple_passes():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        lease = lifecycle.create()
+        with lifecycle.run(lease, [90], 10, collect=True, prepare=lambda _: [1, 2]) as session:
+            session.event(); session.respond('next')
+            assert session.continue_run([3, 4], 10)[1]
+            session.event(); session.respond('next')
+            assert session.continue_run([5], 10)[1]
+            session.event(); session.respond('next'); session.respond('finish')
+            assert session.committed() == [7, 3, 4, 8, 5, 8]
+            assert session.submitted_cells == 2
+            assert f.prompts == [[1, 2], [1, 2, 7, 3, 4], [1, 2, 7, 3, 4, 8, 5]]
+        lifecycle.drop(lease)
+
+
+def test_continue_cached_owner_remains_busy_and_records_exact_ids():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        with _start_continuation(lifecycle) as session:
+            key, owner = session.lease, f.frames[0][1]
+            assert lifecycle._cache[key].busy
+            assert session.continue_run([3, 4], 10)[1]
+            assert lifecycle._cache[key].busy and owner in f.slots
+            assert lifecycle._cache_match([1, 2, 7, 3, 4], None) is None
+            session.event(); session.respond('next'); session.respond('finish')
+        assert not lifecycle._cache[key].busy
+        assert lifecycle._cache[key].ids == [1, 2, 7, 3, 4, 8]
+        with lifecycle.run(None, [1, 2, 7, 3, 4, 8, 9], 1) as next_session:
+            assert next_session.lease == key and f.frames[-1][1] is owner
+            next_session.event(); next_session.respond('next'); next_session.respond('finish')
+
+
+@pytest.mark.parametrize('extra,maximum', [([], 0), ([9] * (OWNER_CELLS - 3), 1)])
+@pytest.mark.parametrize('cached', [False, True])
+def test_continue_without_room_finishes_first_pass_only(extra, maximum, cached):
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1, prefix_cache=cached) as lifecycle:
+        session = _start_continuation(lifecycle)
+        key, owner = session.lease, f.frames[0][1]
+        done, started = session.continue_run(extra, maximum)
+        assert not started and (done.prompt, done.generated, done.occupied) == (2, 1, 3)
+        assert len(f.prompts) == 1
+        if cached:
+            assert owner in f.slots and not lifecycle._cache[key].busy
+            assert lifecycle._cache[key].ids == [1, 2, 7]
+        else:
+            assert owner not in f.slots and f.frames[-1] == ('drop', owner)
+        with pytest.raises(RuntimeError, match='run ended'):
+            session.event()
+
+
+def test_cancel_during_second_pass_forgets_cached_owner():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        session = _start_continuation(lifecycle)
+        owner = f.frames[0][1]
+        assert session.continue_run([3], 5)[1]
+        session.event()
+        assert session.respond('cancel').kind == 'cancelled'
+        assert not f.slots and not lifecycle._cache and not lifecycle._records and not lifecycle._epochs
+        assert lifecycle.queue_view()['owners'] == 0 and not owner._live
+        assert not any(frame[0] == 'drop' for frame in f.frames)  # S_CANCELLED took the slot
+
+
+def test_cancellation_set_while_finishing_does_not_start_second_pass():
+    f = ContinuationClient()
+    cancel = threading.Event()
+    f.finish_hook = cancel.set
+    with Lifecycle(f, io_timeout=1, prefix_cache=True) as lifecycle:
+        session = _start_continuation(lifecycle, cancel=cancel)
+        key = session.lease
+        done, started = session.continue_run([3], 5)
+        assert done.kind == 'done' and not started and len(f.prompts) == 1
+        assert lifecycle._cache[key].ids == [1, 2, 7] and not lifecycle._cache[key].busy
+
+
+def test_continue_requires_token_and_keeps_cursor_usable_on_caller_error():
+    f = ContinuationClient()
+    with Lifecycle(f, io_timeout=1) as lifecycle:
+        session = lifecycle.run(None, [1, 2], 5)
+        assert session.event().kind == 'poll'
+        with pytest.raises(RuntimeError, match='pending token'):
+            session.continue_run([3], 5)
+        assert lifecycle.available()
+        assert session.respond('next').kind == 'token'
+        assert session.respond('cancel').kind == 'cancelled'
+
+
+def test_second_pass_wire_error_fails_closed_and_clears_cached_state():
+    f = ContinuationClient()
+    f.fail_second_event = True
+    lifecycle = Lifecycle(f, io_timeout=1, prefix_cache=True)
+    session = _start_continuation(lifecycle)
+    assert session.continue_run([3], 5)[1]
+    with pytest.raises(WireError, match='pass 2 failed'):
+        session.event()
+    lifecycle.close()
+    assert f.closed and not lifecycle.available()
+    assert not lifecycle._owners and not lifecycle._cache and not lifecycle._records
+
+
+def test_continue_snapshots_prompt_images_and_sampling_and_clamps_room(monkeypatch):
+    import server_parts.orin_shared_lifecycle as module
+    monkeypatch.setattr(module, 'OWNER_CELLS', 8)
+    f = ContinuationClient()
+    prompt, images, sampling = [1, 2], [(_IMAGE_ID, 4, 4)], {'temperature': .7}
+    with Lifecycle(f, io_timeout=1, prefix_min_cells=1) as lifecycle:
+        with lifecycle.run(None, prompt, 5, images=images, sampling=sampling) as session:
+            prompt.append(99)
+            images.clear()
+            sampling['temperature'] = .1
+            session.event(); session.respond('next')
+            done, started = session.continue_run([3, 4], 100)
+            assert started and done.prompt == 2
+            owner = f.frames[0][1]
+            assert f.frames[-4:] == [('finish', owner), ('img', owner, [(_IMAGE_ID, 4, 4)]),
+                                     ('cfg', owner, {'temperature': .7}),
+                                     ('run', owner, [1, 2, 7, 3, 4], 3)]
+            session.event(); session.respond('next'); session.respond('finish')
+
+
+def test_continuation_second_preflight_failure_is_fail_closed():
+    class RefuseSecond(ContinuationClient):
+        def run(self, owner, prompt, max_new, timeout, sampling=None):
+            if self.prompts:
+                raise Refused('prefix')
+            return super().run(owner, prompt, max_new, timeout, sampling=sampling)
+
+    f = RefuseSecond()
+    lifecycle = Lifecycle(f, io_timeout=1, prefix_cache=True)
+    session = _start_continuation(lifecycle)
+    with pytest.raises(Refused, match='prefix'):
+        session.continue_run([3], 5)
+    lifecycle.close()
+    assert f.closed and not lifecycle.available()
+    assert not lifecycle._owners and not lifecycle._cache and not lifecycle._records
