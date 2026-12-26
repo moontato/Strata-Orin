@@ -260,8 +260,8 @@ def test_stream_disconnect_cancels(server):
 
 @pytest.mark.parametrize('body', [
     {}, {'input': 42}, {'input': 42, 'stream': True}, {'input': 'hi', 'stream': 'yes'},
-    {'input': 'hi', 'model': 'other'}, {'input': 'hi', 'text': {'format': {'type': 'json_object'}}},
-    {'input': 'hi', 'stream': True, 'text': {'format': {'type': 'json_object'}}},
+    {'input': 'hi', 'model': 'other'}, {'input': 'hi', 'text': {'format': {'type': 'invalid'}}},
+    {'input': 'hi', 'stream': True, 'text': {'format': {'type': 'invalid'}}},
     {'input': 'hi', 'max_output_tokens': -2}, {'input': 'hi', 'temperature': .7},
     {'input': [{'role': 'user', 'content': [{'type': 'input_image', 'image_url': 'data:image/png;base64,AA=='}]}]},
 ])

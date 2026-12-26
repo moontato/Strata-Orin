@@ -1236,13 +1236,13 @@ def test_sdk_metadata_of_the_wrong_type_returns_http_400(serving):
 
 
 def test_the_fields_this_lane_cannot_do_are_still_refused(serving):
-    """This lane has no reading for these: no constrained decoding, no per-token log probabilities, no logits bias.
+    """This lane has no reading for these: no per-token log probabilities or logits bias.
     `max_output_tokens` is named on purpose - serve's own route takes it as the Responses-style spelling of the output
     cap (server.py:9165, serve/responses.py:635) and this lane answers it 400, which is a difference to change by a
     decision rather than by accident."""
     server, _ = serving
-    for name, value in (('response_format', {'type': 'json_object'}), ('logprobs', True), ('top_logprobs', 2),
-                        ('logit_bias', {'12': -1}), ('frequency_penalty', 'high'), ('max_output_tokens', 64)):
+    for name, value in (('logprobs', True), ('top_logprobs', 2), ('logit_bias', {'12': -1}),
+                        ('frequency_penalty', 'high'), ('max_output_tokens', 64)):
         assert request(server, 'POST', '/v1/chat/completions', payload(**{name: value}))[0] == 400, name
 
 
@@ -1865,7 +1865,7 @@ def test_a_refused_run_is_not_a_finished_request_and_a_cancelled_one_is(reading)
     assert metrics.metrics()['requests'] == [] and metrics.metrics()['live']['state'] == 'idle'
     # A request the route turned away before it asked for a run leaves no record either.
     assert request(server, 'POST', '/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'hi'}],
-                                                            'response_format': {'type': 'json_object'}})[0] == 400
+                                                            'response_format': {'type': 'invalid'}})[0] == 400
     assert metrics.metrics()['totals']['requests'] == 0 and metrics.metrics()['live']['state'] == 'idle'
 
     # A run the client dropped: the watcher cancels it and the record says so, once.

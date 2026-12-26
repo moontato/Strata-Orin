@@ -27,7 +27,7 @@ _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_com
             'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
             'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
-            'verbosity'}
+            'verbosity', 'response_format'}
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
@@ -1024,6 +1024,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             thinking = body.get('reasoning_effort') not in (None, 'none')
             tools = body.get('tools') or []
             schemas = [tool['function'] for tool in tools]
+            from serve.structured import StructuredOutputError, prepare_format, validated_json
+            try:
+                messages, validator = prepare_format(body.get('response_format'), messages, with_tools=bool(tools))
+            except (ValueError, TypeError, RecursionError) as exc:
+                return self._error(400, str(exc))
             stop = body.get('stop') if body.get('stop') is not None else options.get('stop')
             stops = [stop] if isinstance(stop, str) else (stop or [])
             if tools and not (picture_tools if pictures else render_tools):
@@ -1064,7 +1069,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             max_new = fitted
             submitted = prompt
             prepare = None
-            if lease is not None and continuation is not None and not pictures and not thinking and not tools and not stops:
+            if (lease is not None and continuation is not None and not pictures and not thinking and not tools
+                    and not stops and validator is None):
                 def prepare(record, _prompt=prompt):
                     # Runs on the lifecycle worker, after this lease's previous run has
                     # reached its terminal event, and only for this lease's own history.
@@ -1136,16 +1142,21 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             lead = '' if thinking and (picture_thinking if pictures else render_thinking) else None
 
             include_usage = (body.get('stream_options') or {}).get('include_usage', False)
+            buffered = []
+            buffering = stream and validator is not None
 
             def chunk(delta, reason=None):
                 payload = {**common, 'object': 'chat.completion.chunk',
                            'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
                 if include_usage:
                     payload['usage'] = None
-                self._sse_json(payload)
+                if buffering:
+                    buffered.append(payload)
+                else:
+                    self._sse_json(payload)
 
             def emit_events(events):
-                nonlocal finish
+                nonlocal finish, buffering
                 for parsed in events:
                     progress.event(parsed.kind, getattr(parsed.call, 'name', None))
                     if parsed.kind in ('content', 'reasoning') and parsed.text:
@@ -1160,6 +1171,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         calls.append(call)
                         finish = 'tool_calls'
                         if stream:
+                            if buffering:
+                                buffering = False
+                                for item in buffered:
+                                    self._sse_json(item)
+                                buffered.clear()
                             chunk({'tool_calls': [{'index': len(calls) - 1, **call}]})
 
             def parse_text(text, final=False):
@@ -1265,8 +1281,19 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         parse_text('', final=True)
                     else:
                         emit(decoder.decode(b'', final=True), final=True)
+                if validator is not None and not calls:
+                    answer[:] = [validated_json(''.join(answer), validator, finish)]
+                    if stream:
+                        buffering = False
+                        buffered.clear()
+                        chunk({'role': 'assistant'})
+                        delta = {'content': answer[0]}
+                        if reasoning:
+                            delta['reasoning_content'] = ''.join(reasoning)
+                        chunk(delta)
                 progress.done(event.generated, finish, False)
-                if lease is not None and continuation is not None and not thinking and not tools and not stops:
+                if (lease is not None and continuation is not None and not thinking and not tools and not stops
+                        and validator is None):
                     # Thinking turns use a different template prefix. Do not publish continuation records for them;
                     # a later turn falls back to plain rendering and the engine's exact-prefix check.
                     # Bookkeeping only, and only for what this owner actually committed.
@@ -1338,6 +1365,14 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # cancel; if the record was already written (a failure after the last byte) nothing is added.
                 metrics.finish(row, finish='cancel', generated=row['generated'])
                 self.close_connection = True
+            except StructuredOutputError as exc:
+                metrics.finish(row, finish='error', generated=row['generated'])
+                detail = {'type': 'structured_output_failed', 'code': 'structured_output_failed', 'message': str(exc)}
+                if stream and self._started:
+                    self._sse_json({'error': detail})
+                    self._sse(b'[DONE]')
+                elif not self._started:
+                    self._json(502, {'error': detail})
             except (RuntimeError, TimeoutError, ValueError):
                 if cancel.is_set():
                     metrics.finish(row, finish='cancel', generated=row['generated'])

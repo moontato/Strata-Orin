@@ -585,7 +585,7 @@ class OrinMetrics:
         return {'service': 'strata', 'model': self.model,
                 'loaded': bool(self._ready()), 'auto_load': False,        # no automatic restart on this lane
                 'structured_output': {'formats': [], 'method': 'none', 'constrained_decoding': False,
-                                      'stream_buffered': True},           # response_format is refused by name here
+                                      'stream_buffered': True},           # structured output is validated before release
                 'engine': None,
                 'started': int(self.started_at), 'uptime_s': int(now - self.started_at),
                 'cache_max_tokens': self.context,

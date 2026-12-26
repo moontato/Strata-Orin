@@ -5,6 +5,7 @@ import time
 
 from serve import responses
 from serve.frontend import Event, OutputParser, _has_image
+from serve.structured import StructuredOutputError, prepare_format, validated_json
 from .orin_shared_wire import Refused
 
 
@@ -21,7 +22,7 @@ def stateless_not_found(handler):
 
 
 def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes, end_tokens,
-                          cancel, progress, metrics, row, stream=False):
+                          cancel, progress, metrics, row, validator=None, stream=False):
     """Turn lifecycle tokens into Assembler events; no HTTP framing is done here."""
     yield from asm.start()
     parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True) if thinking or tools else None
@@ -82,6 +83,9 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
         yield from parse(decoder.decode(b'', final=True), final=True)
     prompt_ms = None if first is None else (first - start) * 1000
     decode_ms = None if first is None else (arrival - first) * 1000
+    final_events = asm.finish({'finish': finish, 'prompt_tokens': event.prompt, 'reused': event.reused,
+                               'completion_tokens': event.generated, 'reasoning_tokens': reasoning_tokens},
+                              lambda text, reason: validated_json(text, validator, reason))
     progress.done(event.generated, finish, False)
     metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
                    generated=event.generated, reasoning_tokens=reasoning_tokens,
@@ -89,8 +93,7 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
                    first_engine_token_s=None if first is None else first - start,
                    unread=getattr(parser, 'unread', 0) or 0,
                    args_repaired=len(getattr(parser, 'notes', None) or ()))
-    yield from asm.finish({'finish': finish, 'prompt_tokens': event.prompt, 'reused': event.reused,
-                           'completion_tokens': event.generated, 'reasoning_tokens': reasoning_tokens})
+    yield from final_events
 
 
 def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
@@ -109,14 +112,16 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             raise responses.ResponsesError('model not found', 'model', 'model_not_found')
         if 'stream' in body and type(body['stream']) is not bool:
             raise responses.ResponsesError('stream must be a boolean', 'stream')
-        if responses.text_format(body) is not None:
-            raise responses.ResponsesError('structured output is not yet supported', 'text.format', 'unsupported_parameter')
         if body.get('tool_choice') not in (None, 'auto', 'none'):
             raise responses.ResponsesError('forced tool choice is not supported', 'tool_choice', 'unsupported_parameter')
         messages = responses.input_messages(body)
         if not messages:
             raise responses.ResponsesError('input must not be empty', 'input')
         tools, names, _skipped = responses.request_tools(body)
+        try:
+            messages, validator = prepare_format(responses.text_format(body), messages, with_tools=bool(tools))
+        except ValueError as exc:
+            raise responses.ResponsesError(str(exc).replace('response_format', 'text.format'), 'text.format') from None
         shown = responses.prompt_tools(body, tools)
         kwargs = responses.template_kwargs(body, {})
         found, found_names = responses.client_found_tools(body)
@@ -189,7 +194,8 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
     if maximum is None:
         return error(413, 'Request exceeds available context capacity', param='input', code='context_length_exceeded')
     include = body.get('include') if isinstance(body.get('include'), list) else []
-    asm = responses.Assembler(body, model, len(prompt), names, 'reasoning.encrypted_content' in include)
+    asm = responses.Assembler(body, model, len(prompt), names, 'reasoning.encrypted_content' in include,
+                              json_mode=validator is not None)
     row = metrics.begin(prompt_tokens=len(prompt), max_new=maximum)
     progress = _Progress(len(prompt), maximum, every=progress_every_s, out=progress_out, row=row, metrics=metrics)
     try:
@@ -214,7 +220,8 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
             events = _iter_response_events(asm=asm, session=session, thinking=thinking, tools=callable_tools,
                                            decoder=decoder, token_bytes=token_bytes, end_tokens=end_tokens,
-                                           cancel=cancel, progress=progress, metrics=metrics, row=row, stream=stream)
+                                           cancel=cancel, progress=progress, metrics=metrics, row=row,
+                                           validator=validator, stream=stream)
             if stream:
                 if cancel.is_set():
                     raise _Disconnected()
@@ -256,13 +263,16 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
         progress.done(row['generated'], 'error', True)
         metrics.finish(row, finish='error', generated=row['generated'])
         if stream and handler._started:
-            failed = asm.failed('Generation failed', 'server_error')
+            failed = asm.failed(str(exc) if isinstance(exc, StructuredOutputError) else 'Generation failed',
+                                'structured_output_failed' if isinstance(exc, StructuredOutputError) else 'server_error')
             try:
                 handler.wfile.write(b'event: response.failed\ndata: ' + json.dumps(failed).encode() + b'\n\n')
                 handler.wfile.flush()
             except OSError:
                 cancel.set()
             return
+        if isinstance(exc, StructuredOutputError):
+            return error(502, str(exc), 'server_error', code='structured_output_failed')
         if isinstance(exc, TimeoutError):
             return error(504, 'Engine request timed out', 'server_error', code='server_error')
         return error(503, 'Generation failed', 'server_error', code='server_error')
