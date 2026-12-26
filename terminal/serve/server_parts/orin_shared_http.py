@@ -594,6 +594,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             self.wfile.write(data)
 
         def _error(self, status, message, kind='invalid_request_error'):
+            from serve.server_parts.base import V1_V1_ALIASES
+            path = urlsplit(self.path).path.rstrip('/')
+            if V1_V1_ALIASES.get(path, path) in ('/v1/messages', '/v1/messages/count_tokens'):
+                from serve.server_parts.http_api import anthropic_error_type
+                return self._json(status, {'type': 'error', 'error': {
+                    'type': anthropic_error_type(status, kind), 'message': message}})
             self._json(status, {'error': {'message': message, 'type': kind}})
 
         def _sse(self, data):
