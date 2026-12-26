@@ -1,10 +1,15 @@
-"""Stateless, non-streaming Responses API for Orin shared serving."""
+"""Stateless Responses API for Orin shared serving."""
 import codecs
+import json
 import time
 
 from serve import responses
 from serve.frontend import Event, OutputParser, _has_image
 from .orin_shared_wire import Refused
+
+
+class _Disconnected(Exception):
+    pass
 
 
 STATELESS_MESSAGE = ('this server keeps no responses (stateless); send the whole conversation '
@@ -16,7 +21,7 @@ def stateless_not_found(handler):
 
 
 def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes, end_tokens,
-                          cancel, progress, metrics, row):
+                          cancel, progress, metrics, row, stream=False):
     """Turn lifecycle tokens into Assembler events; no HTTP framing is done here."""
     yield from asm.start()
     parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True) if thinking or tools else None
@@ -52,6 +57,9 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
             action = 'next'
             if event.kind == 'token':
                 written += 1
+                # A write may fail while an event is yielded, before progress.tick().
+                if stream:
+                    row['generated'] = written
                 if first is None:
                     first = arrival
                     progress.first()
@@ -101,8 +109,6 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             raise responses.ResponsesError('model not found', 'model', 'model_not_found')
         if 'stream' in body and type(body['stream']) is not bool:
             raise responses.ResponsesError('stream must be a boolean', 'stream')
-        if body.get('stream') is True:
-            raise responses.ResponsesError('streaming Responses is not yet enabled', 'stream', 'unsupported_parameter')
         if responses.text_format(body) is not None:
             raise responses.ResponsesError('structured output is not yet supported', 'text.format', 'unsupported_parameter')
         if body.get('tool_choice') not in (None, 'auto', 'none'):
@@ -133,6 +139,7 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
         return error(400, 'Invalid Responses request')
     if not ready():
         return error(503, 'Engine unavailable', 'server_error', code='server_error')
+    stream = body.get('stream', False)
 
     pictures = any(_has_image(message.get('content')) for message in messages)
     if pictures and picture_stager is None:
@@ -207,14 +214,55 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
             events = _iter_response_events(asm=asm, session=session, thinking=thinking, tools=callable_tools,
                                            decoder=decoder, token_bytes=token_bytes, end_tokens=end_tokens,
-                                           cancel=cancel, progress=progress, metrics=metrics, row=row)
+                                           cancel=cancel, progress=progress, metrics=metrics, row=row, stream=stream)
+            if stream:
+                if cancel.is_set():
+                    raise _Disconnected()
+                try:
+                    handler._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
+                except OSError:
+                    cancel.set()
+                    raise _Disconnected() from None
+                last = time.monotonic()
+                try:
+                    for event in events:
+                        if cancel.is_set():
+                            raise _Disconnected()
+                        if event is None and time.monotonic() - last < 15:
+                            frame = b': keep-alive\n\n'
+                        else:
+                            event = asm.in_progress() if event is None else event
+                            frame = (f"event: {event['type']}\ndata: ".encode() +
+                                     json.dumps(event, ensure_ascii=False).encode() + b'\n\n')
+                            last = time.monotonic()
+                        try:
+                            handler.wfile.write(frame)
+                            handler.wfile.flush()
+                        except OSError:
+                            cancel.set()
+                            raise _Disconnected() from None
+                finally:
+                    events.close()
+                return
             result = responses.collect(events)
         return handler._json(200, result)
-    except TimeoutError:
+    except Exception as exc:
+        disconnected = isinstance(exc, (_Disconnected, BrokenPipeError, ConnectionResetError)) or cancel.is_set()
+        if stream and disconnected:
+            cancel.set()
+            progress.done(row['generated'], 'cancel', True)
+            metrics.finish(row, finish='cancel', generated=row['generated'])
+            return
         progress.done(row['generated'], 'error', True)
         metrics.finish(row, finish='error', generated=row['generated'])
-        return error(504, 'Engine request timed out', 'server_error', code='server_error')
-    except Exception:
-        progress.done(row['generated'], 'error', True)
-        metrics.finish(row, finish='error', generated=row['generated'])
+        if stream and handler._started:
+            failed = asm.failed('Generation failed', 'server_error')
+            try:
+                handler.wfile.write(b'event: response.failed\ndata: ' + json.dumps(failed).encode() + b'\n\n')
+                handler.wfile.flush()
+            except OSError:
+                cancel.set()
+            return
+        if isinstance(exc, TimeoutError):
+            return error(504, 'Engine request timed out', 'server_error', code='server_error')
         return error(503, 'Generation failed', 'server_error', code='server_error')
