@@ -370,9 +370,10 @@ def test_v1_status_and_the_telemetry_contract_say_one_run_at_a_time_and_four_own
     assert status['service'] == 'strata' and status['model'] == 'test-model' and status['loaded'] is True
     assert status['auto_load'] is False                       # a shared engine that exits is not restarted
     assert status['concurrency'] == {'serving': 1, 'requested': 1, 'owners': 4, 'owners_held': 1}
-    assert status['dialects'] == ['/v1/chat/completions']
-    assert status['structured_output'] == {'formats': [], 'method': 'none', 'constrained_decoding': False,
-                                           'stream_buffered': True}
+    assert status['dialects'] == ['/v1/chat/completions', '/v1/messages', '/v1/responses']
+    assert status['structured_output'] == {'formats': ['json_object', 'json_schema'], 'method': 'prompt_and_validate',
+                                           'constrained_decoding': False, 'stream_buffered': True,
+                                           'schema_validation': 'jsonschema_if_available_else_object_only'}
     assert status['vram'] == {'elastic': False}              # preallocated at start, never grown
     assert status['activity']['requests'] == 1 and status['activity']['in_flight'] == 2   # 0 running + 2 waiting
     assert status['last_timings']['predicted_n'] == 4
@@ -414,7 +415,8 @@ def test_the_record_holds_no_prompt_reply_or_key():
     """Nothing a request brought - its text, its tool arguments, a key - is kept in anything these routes answer."""
     names = {'length', 'stop', 'cancel', 'reading the prompt', 'thinking', 'answering', 'test-model', 'strata',
              'qwen4', 'chatcmpl-one', 'none', 'orin-shared-v1', 'idle', 'reading', 'generating', 'ok',
-             'unavailable', '/v1/chat/completions'}      # the last two: the health word and the one dialect
+             'unavailable', '/v1/chat/completions', '/v1/messages', '/v1/responses', 'json_object', 'json_schema',
+             'prompt_and_validate', 'jsonschema_if_available_else_object_only'}
     m = record(queue_view=lambda: {'waiting': 0, 'owners': 1},
                slot_view=lambda: {3: {'held': True, 'generation': 1, 'committed_cells': 12}})
     row = m.begin(prompt_tokens=6, max_new=4, request_id='chatcmpl-one')

@@ -1640,7 +1640,7 @@ def test_metrics_answer_from_the_route_s_own_record(reading):
     before = metrics.metrics()
     assert before['live']['state'] == 'idle' and before['requests'] == []
     assert set(before) == {'engine', 'live', 'requests', 'conversation_cache', 'requests_kept', 'totals',
-                           'hardware', 'hardware_static', 'history', 'time'}
+                           'hardware', 'hardware_static', 'history', 'time', 'dialects', 'structured_output'}
     assert request(server, 'POST', '/v1/chat/completions', payload(max_tokens=8))[0] == 200
 
     status, body = json_get(server, '/metrics')
@@ -1741,9 +1741,10 @@ def test_status_v1_status_and_telemetry_routes(reading):
     assert body['service'] == 'strata' and body['model'] == 'test-model' and body['loaded'] is True
     assert body['auto_load'] is False and body['vram'] == {'elastic': False}
     assert body['concurrency'] == {'serving': 1, 'requested': 1, 'owners': 4, 'owners_held': 0}
-    assert body['dialects'] == ['/v1/chat/completions']
-    assert body['structured_output'] == {'formats': [], 'method': 'none', 'constrained_decoding': False,
-                                         'stream_buffered': True}
+    assert body['dialects'] == ['/v1/chat/completions', '/v1/messages', '/v1/responses']
+    assert body['structured_output'] == {'formats': ['json_object', 'json_schema'], 'method': 'prompt_and_validate',
+                                         'constrained_decoding': False, 'stream_buffered': True,
+                                         'schema_validation': 'jsonschema_if_available_else_object_only'}
     assert body['vision'] == {'enabled': False, 'available': False, 'error': None}
     assert body['machine']['gpu'] is None and body['machine']['ram'] is None
     assert body['last_timings'] is None and body['activity']['last_request_at'] is None

@@ -296,9 +296,8 @@ def _valid_stop(value):
 # They label or group a request for the provider's own cache, routing and policy machinery.  The route reads each one
 # as far as its type and then drops it - it does not act on any of them - exactly as it already drops `user`,
 # `chat_id`, `session_id`, `message_id` and `metadata`.  They are type-checked because a value that means something
-# somewhere else (`store: "false"`, `verbosity: 3`) has to be refused rather than read as something else.  What this
-# lane genuinely cannot do stays refused: `response_format`, `logprobs`, `top_logprobs`, `logit_bias`, and any name
-# not in _ALLOWED.
+# somewhere else (`store: "false"`, `verbosity: 3`) has to be refused rather than read as something else. Structured
+# `response_format` is supported; `logprobs`, `top_logprobs`, `logit_bias`, and names outside _ALLOWED stay refused.
 _BOOL_OR_NONE = ('store',)
 _STR_OR_NONE = ('service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'verbosity')
 # `include_obfuscation` is the SDK-side scrambling of the final usage chunk; this lane's usage chunk has never been
@@ -663,7 +662,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
 
         def do_GET(self):
             try:
-                path = urlsplit(self.path).path.rstrip('/') or '/'
+                from .orin_shared_web import serve_static
+                raw_path = urlsplit(self.path).path
+                if serve_static(self, raw_path):
+                    return
+                path = raw_path.rstrip('/') or '/'
                 if path in ('/health', '/ready', '/v1/health'):
                     if not self._authorized():
                         return

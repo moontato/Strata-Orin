@@ -36,6 +36,14 @@ from serve.server_parts.base import RATE_MIN_SPAN_S, RATE_WINDOW_S
 HISTORY_KEEP = 500          # serve's own bound on finished requests (server.py:4675)
 SHOWN = 12                  # /metrics shows the last 12; ?requests=all shows every one kept (server.py:8048)
 SLOT_LIMIT = 4              # the engine's four slots (orin_shared_wire.Client._slots, orin_shared_kv_pool slot_count)
+DIALECTS = ('/v1/chat/completions', '/v1/messages', '/v1/responses')
+
+
+def _structured_output():
+    # JSON schema uses optional jsonschema; without it only the root JSON-object condition is checked.
+    return {'formats': ['json_object', 'json_schema'], 'method': 'prompt_and_validate',
+            'constrained_decoding': False, 'stream_buffered': True,
+            'schema_validation': 'jsonschema_if_available_else_object_only'}
 
 
 def _num(value, default=None):
@@ -495,7 +503,8 @@ class OrinMetrics:
             live['outside_slots'] = 0
         engine = self.engine_view()
         tel = self.hardware()
-        return {'engine': engine, 'live': live, 'requests': hist[::-1][:None if all_requests else self._shown],
+        return {'engine': engine, 'live': live, 'dialects': list(DIALECTS), 'structured_output': _structured_output(),
+                'requests': hist[::-1][:None if all_requests else self._shown],
                 'conversation_cache': _conversation_cache_view(engine, hist, totals),
                 'requests_kept': len(hist), 'totals': totals, 'hardware': tel['now'],
                 'hardware_static': tel['static'], 'history': tel['history'], 'time': now}
@@ -567,8 +576,8 @@ class OrinMetrics:
 
     def v1_status(self) -> dict:
         """GET /v1/status (server.py:5894-5960): what this server is, in the names a front-end polls an
-        OpenAI-compatible server for.  Only what this lane does is claimed: one dialect, no JSON-mode it honours,
-        no automatic restart (a shared engine that exits is not restarted)."""
+        OpenAI-compatible server for. Structured responses use prompt-and-validate, not constrained decoding;
+        a shared engine that exits is not automatically restarted."""
         now = self._clock()
         with self.lock:
             totals = dict(self.totals)
@@ -584,15 +593,14 @@ class OrinMetrics:
         held = self._owners_held()
         return {'service': 'strata', 'model': self.model,
                 'loaded': bool(self._ready()), 'auto_load': False,        # no automatic restart on this lane
-                'structured_output': {'formats': [], 'method': 'none', 'constrained_decoding': False,
-                                      'stream_buffered': True},           # structured output is validated before release
+                'structured_output': _structured_output(),
                 'engine': None,
                 'started': int(self.started_at), 'uptime_s': int(now - self.started_at),
                 'cache_max_tokens': self.context,
                 'context': {'native': self.context, 'max_positions': self.context},
                 # one run at a time on the lifecycle's single worker; the four slots hold conversation owners
                 'concurrency': {'serving': 1, 'requested': 1, 'owners': SLOT_LIMIT, 'owners_held': held},
-                'dialects': ['/v1/chat/completions'],
+                'dialects': list(DIALECTS),
                 'vision': {'enabled': bool(self._vision()), 'available': bool(self._vision()), 'error': None},
                 'image_generation': {'enabled': False},
                 'activity': {'requests': totals['requests'] + running, 'in_flight': running + self._waiting(),
@@ -637,6 +645,7 @@ class OrinMetrics:
         props = {'default_generation_settings': {'n_ctx': self.context, 'params': params},
                  'total_slots': SLOT_LIMIT, 'model_alias': self.model,
                  'modalities': {'vision': bool(self._vision())}, 'models_autoload': False,
+                 'dialects': list(DIALECTS), 'structured_output': _structured_output(),
                  'is_sleeping': not bool(self._ready())}
         # serve reports the template it loaded (server.py:8641-8642); this route reports only the one it was handed
         if self.chat_template is not None:
