@@ -128,11 +128,40 @@ every later save fails forever: once the startup spend has landed, `remaining` i
 What a save really cost is printed beside what it was priced for (`priced=... MiB measured=... MiB ... over_price=1`),
 which is the number a board run needs to see.
 
+Reading a record back is accounted the same way. A serving restore used to be charged with `charge("checkpoint
+restore", ...)`, and `BackendSpend::charge` (`src/program/orin_two_owner_probe.hpp:46-63`) is a startup ledger: it
+takes the larger of the host and device drops between two system-wide readings, subtracts what the step was priced
+for, deducts the rest from `backend.remaining`, and answers false when that rest is more than the allowance has left
+- which prints `EXCEEDED`, sets the failure, and fail-stops the serving path. It also gated the restore on room for
+`price + backend.remaining`, the same gate that made every later save fail. A restore copies host buffers beside
+itself - the saved IDs twice, the state vectors, the page receipt - and it cannot see anything else the system copied
+in the same moment, so what that ledger deducted included whatever the OS did while the restore ran: a page cache
+filling, another process on a unified board.
+
+What that looked like on a board: the checkpoint ABC matrix run of candidate 27c91c7 (307 s, engine exit 0, log
+sha256 `ad1b97aeb8897f040347ab83f02f1abfe10849150abfc4f1cc268a25a03abb1c`) printed 61 `four-slot spend` lines. Its 7
+checkpoint restores were priced at 66,281,516 bytes each and measured 63,922,176 to 73,834,496 - 14,593,872 bytes of
+the total unpriced - and `backend_remaining` fell from 1,073,741,824 at the first line to 877,382,148 at the last:
+83,427,328 bytes of that from the startup stages, 98,338,476 from the 40 saves, 14,593,872 from the 7 restores. No
+`EXCEEDED` line appears in that run, and none has been seen at a restore: a bounded matrix does not reach the end of
+the allowance, a server that keeps serving can, and what the answer ends is the process, not the request.
+
+The restore now asks the same reserve question a save asks, and prints what it cost on the same fields. A "no room
+past the reserve" is still a refusal there - unlike a save, a run cannot read a record halfway - and it fails closed
+the way any refused restore does: the adapter's map transaction fails with `serving checkpoint state restore`
+(`src/program/orin_four_slot_cuda.hpp:158-160`, called at `src/program/orin_shared_serve_cuda.hpp:280`). A restore the
+model side refuses, or whose asynchronous save never completed, fails closed as before. What no longer fails anything
+is a facts reading that disagrees after a restore already worked.
+`tools/check_orin_serving_checkpoint_accounting.py` reads the rule out of the source: no callback
+the serving adapter runs per request may call `charge()` or name `backend.remaining`; its negative twin stages the
+charge put back, plus 14 other accounting defects, and requires the guard to name each one.
+
 A serving restore validates the saved IDs and physical page identities before beginning a transaction. It clears
 the unused device page-table suffix and waits for completion before returning those pages to the physical ledger.
 The same saved GDN buffer is joined before a background copy can be moved into a record, read for restore, evicted,
 or released. A failed or exceptional asynchronous completion is fail-stop for the opt-in serving path. Saved IDs,
-state vectors, page IDs and the restore's temporary suffix-page receipt are covered by memory admission. The host suite checks the
+state vectors, page IDs and the restore's temporary suffix-page receipt are covered by memory admission, and the
+restore's own cost is reserve-checked and printed. The host suite checks the
 ledger and adapter with a CUDA stand-in and checks the source ordering; it cannot establish device completion or
 model-state parity.
 
@@ -193,7 +222,9 @@ The turn-boundary records above have never been taken on a board. No `turn_bound
 or `was not saved` line, and no `checkpoint_reserve` diagnostic has been read out of a live engine; no token has been
 sampled on this lane with a checkpoint chain enabled; no reuse depth, prompt-read time or checkpoint cost has been
 measured for a conversation that resumed from a boundary record; and the reserve-based price check has never been
-compared with what a save costs on 32 GiB of unified memory. What the host checks establish is the rule and its
+compared with what a save costs on 32 GiB of unified memory. No `checkpoint restore slot=... priced=... measured=...`
+line has been read out of a live engine either - the restore's cost accounting is new source with a host check, and no
+restore has been timed on hardware. What the host checks establish is the rule and its
 failure paths, with a CUDA stand-in and no model.
 
 The host checks above ran with no board, model, or server: No board, no model, no server. The operator subsequently

@@ -28,7 +28,12 @@ def violations(generate, state):
     if restore < 0:
         errors.append('serving checkpoint restore call missing')
     else:
-        before = generate[max(0, restore - 1800):restore]
+        # Read the whole restore callback, not a fixed character count: what must hold is that the join comes first
+        # inside it, and the callback has grown since this guard was written.
+        start = generate.rfind('auto checkpoint_restore = [&](', 0, restore)
+        if start < 0:
+            errors.append('serving checkpoint restore lambda not found before its restore call')
+        before = generate[max(0, start):restore]
         if 'conversation_checkpoint_join_checked(gdn.data())' not in before:
             errors.append('restore must join the original record buffer before copying it')
         if 'serving checkpoint restore completion unknown' not in before:

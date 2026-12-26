@@ -14212,19 +14212,23 @@ int main(int argc, char** argv) {
                 ok ? "" : " EXCEEDED");
             if (!ok) { err = std::string("backend allowance exceeded at ") + label; fatal(label); }
         };
-        // What a checkpoint may cost is asked against the reserve this system keeps - admission's one reserve
-        // (STRATA_MEM_RESERVE_GIB, else the larger of 8 GiB and 8% of the RAM, mem_admission.hpp:54-61 read at
-        // mem_admission.cpp:21) - and the
-        // answer is printed, not fatal.  Two deliberate differences from memory() and charge() above:
-        //   * it does not set `err`, so no caller can turn it into a failstop; a snapshot nobody can afford is a
-        //     checkpoint this conversation will not have, not a reason to stop a server that is otherwise serving;
+        // What a checkpoint may cost - a save, or the copy that reads one back - is asked against the reserve this
+        // system keeps: admission's one reserve (STRATA_MEM_RESERVE_GIB, else the larger of 8 GiB and 8% of the RAM,
+        // mem_admission.hpp:54-61 read at mem_admission.cpp:21) - and the answer is printed, not fatal.
+        // Two deliberate differences from memory() and charge() above:
+        //   * it does not set `err`, so no caller can turn it into a failstop.  What a caller does with a "no" is its
+        //     own business and is said in the line: `outcome` names it - a save nobody can afford is skipped and the
+        //     turn goes on, a restore nobody can afford is refused (a run cannot read a record halfway, so that one
+        //     stays fail-closed);
         //   * `backend.remaining` - what the engine's own startup allocations were allowed to spend, drawn down by
-        //     charge() as startup spending lands - is not part of the question.  A mid-conversation snapshot has no
-        //     claim on the startup allowance, and asking it that way is how a runtime save fails forever: once the
-        //     startup spend has landed, remaining is smaller than any checkpoint price.
+        //     charge() as startup spending lands - is not part of the question.  Mid-conversation work has no claim
+        //     on the startup allowance, and asking it that way is how a runtime checkpoint fails forever: once the
+        //     startup spend has landed, remaining is smaller than any checkpoint price.  It is also how ordinary OS
+        //     RAM jitter - a page cache, another process on a unified board - ends up draining an allowance nothing
+        //     checkpointed and fail-stopping a server that is otherwise serving.
         // The checkpoint itself is accounted where it lives: the pool pages a record names belong to the pool, and
         // the host-side bytes are the chain's own ServingCheckpointRecord::bytes().
-        auto checkpoint_reserve = [&](const char* point, const Facts& f, uint64_t price) {
+        auto checkpoint_reserve = [&](const char* point, const Facts& f, uint64_t price, const char* outcome) {
             const uint64_t reserve = std::max(floor, f.reserve);
             const uint64_t room = std::min(f.ram_available, f.device_free);
             const uint64_t past = room > reserve ? room - reserve : 0;
@@ -14232,7 +14236,7 @@ int main(int argc, char** argv) {
             if (!fits)
                 std::fprintf(stderr, "strata: Orin serving checkpoint %s: no room for it past the reserve: "
                     "host=%llu MiB device=%llu MiB need=%llu MiB reserve=%llu MiB room_past_reserve=%llu MiB "
-                    "unified=%d reading=%s - that checkpoint is skipped, the turn it was taken for goes on\n", point,
+                    "unified=%d reading=%s - %s\n", point,
                     (unsigned long long) (f.ram_available / 1024 / 1024),
                     (unsigned long long) (f.device_free / 1024 / 1024),
                     (unsigned long long) (price / 1024 / 1024), (unsigned long long) (reserve / 1024 / 1024),
@@ -14903,7 +14907,7 @@ int main(int argc, char** argv) {
                 }
                 per_qsa += (uint64_t) sizes.block_pos;
                 if (!product(qsa, per_qsa, qsa_total) || !add(qsa_total) || !add(ids) || !add(ids) ||
-                    !add(page_ids) || backend.remaining > UINT64_MAX - price) {
+                    !add(page_ids)) {
                     err = "checkpoint retained byte count overflow"; return false;
                 }
                 // Verified against the reserve, never charged, never fatal: see checkpoint_reserve above.  A "no"
@@ -14912,7 +14916,8 @@ int main(int argc, char** argv) {
                 // and return true), and the engine's own batch read treats its turn-boundary checkpoint the same way
                 // ("A save that fails is said and the slot goes on without it", generate.cpp:21519, 21539-21541).
                 const auto from = strata::core::admission::read_facts(primary_device);
-                if (!checkpoint_reserve("before checkpoint save", from, price)) {
+                if (!checkpoint_reserve("before checkpoint save", from, price,
+                        "that checkpoint is skipped, the turn it was taken for goes on")) {
                     checkpoint_before[b] = {};
                     checkpoint_price[b] = 0;
                     return false;
@@ -14974,7 +14979,6 @@ int main(int argc, char** argv) {
                                          const std::vector<uint8_t>& ple, const std::vector<uint8_t>& tails,
                                          const std::vector<uint8_t>& dead, const std::vector<uint8_t>& block_pos,
                                          uint64_t page_receipt_bytes) {
-                Facts from, to;
                 // Join the original owner buffer before copying it: the core async saver tracks that exact address.
                 if (!strata::core::conversation_checkpoint_join_checked(gdn.data()))
                     strata::program::orin_four_slot::failstop("serving checkpoint restore completion unknown");
@@ -14985,15 +14989,39 @@ int main(int argc, char** argv) {
                 };
                 const uint64_t bytes = uint64_t(ids.size()) * sizeof(int32_t);
                 if (!add(bytes) || !add(bytes) || !add(gdn.size()) || !add(ple.size()) || !add(tails.size()) ||
-                    !add(dead.size()) || !add(block_pos.size()) || !add(page_receipt_bytes) ||
-                    backend.remaining > UINT64_MAX - price ||
-                    !memory("before checkpoint restore", price + backend.remaining, &from)) return false;
+                    !add(dead.size()) || !add(block_pos.size()) || !add(page_receipt_bytes)) return false;
+                // Accounted exactly as a save is, through checkpoint_reserve: the question is whether the system
+                // still has room for this copy past the reserve it keeps - never whether the startup allowance
+                // survived.  charge() against backend.remaining here was the last runtime site of that kind on this
+                // lane: reading a record copies host buffers beside it, the copy is timed against a system-wide
+                // reading, and jitter that has nothing to do with the checkpoint drained an allowance this request
+                // had no claim on - the charge answered EXCEEDED, failstop named "checkpoint restore", and a server
+                // that was serving stopped.  A "no room past the reserve" is still a refusal, and refusal is the
+                // honest answer here (unlike a save, a run cannot read a record halfway), so this fails closed
+                // through the adapter without any charge and without touching backend.remaining.
+                const auto from = strata::core::admission::read_facts(primary_device);
+                if (!checkpoint_reserve("before checkpoint restore", from, price,
+                        "this restore is refused, and the run that asked for it does not go on")) return false;
                 strata::core::ConversationCheckpoint checkpoint;
                 checkpoint.ids = ids; checkpoint.gdn = gdn; checkpoint.ple = ple; checkpoint.tails = tails;
                 checkpoint.dead = dead; checkpoint.block_pos = block_pos;
-                if (!strata::core::conversation_checkpoint_restore(checkpoint, s, g, err) ||
-                    !memory("after checkpoint restore", backend.remaining, &to)) return false;
-                charge("checkpoint restore", b, from, to, price);
+                if (!strata::core::conversation_checkpoint_restore(checkpoint, s, g, err)) return false;
+                // Measured and printed, never charged: what the copy really cost, on the same fields a save prints,
+                // so a board run can compare priced with measured.  No facts reading after a restore that already
+                // succeeded can end the request: the restore's own failure above is what fails closed.
+                const auto to = strata::core::admission::read_facts(primary_device);
+                const auto fell = [](uint64_t a, uint64_t z) { return a > z ? a - z : 0; };
+                const uint64_t host = fell(from.ram_available, to.ram_available);
+                const uint64_t device = fell(from.device_free, to.device_free);
+                const uint64_t measured = std::max(host, device);
+                std::fprintf(stderr, "strata: Orin serving checkpoint restore slot=%u priced=%llu MiB measured=%llu MiB "
+                    "host_drop=%llu MiB device_drop=%llu MiB host=%llu MiB device=%llu MiB%s\n", b,
+                    (unsigned long long) (price / 1024 / 1024),
+                    (unsigned long long) (measured / 1024 / 1024),
+                    (unsigned long long) (host / 1024 / 1024), (unsigned long long) (device / 1024 / 1024),
+                    (unsigned long long) (to.ram_available / 1024 / 1024),
+                    (unsigned long long) (to.device_free / 1024 / 1024),
+                    measured > price ? " over_price=1" : "");
                 return true;
             };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,

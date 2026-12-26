@@ -27,7 +27,12 @@ Slots are 0–3. `new=0` can commit a prompt without publishing a token. The pro
 
 ## What the engine records
 
-Before any graph is captured the probe reads every slot's page table back and prints `strata: four-slot binding: qsa_layers=10 payload_arrays=40 payload_bytes=5536481280 shared_slots=4 maps=4 logical_pages=65536 physical_slots=131072 maps_empty=1`; it refuses to start unless the ten K/V arrays of every slot lie inside the one payload, tile it exactly without overlap, are the same addresses in all four slots, and every map reads back empty. It prints `strata: four-slot payload touched bytes=5536481280` after the startup write of the whole root, `strata: four-slot spend …` for each stage of the 1 GiB backend allowance, `strata: four-slot commit slot=… old_pages=… new_pages=… nonidentity_new=… assigned_pages=…` per committed request, and `strata: four-slot dispatch slot=… cpu_entries=0 gpu_expert_groups=…`, the same mapped-expert witness the fixed two-owner run recorded. The harness requires a unique matching record for every claim it accepts, and rejects a run where `nonidentity_new` is zero for a slot whose pages were assigned after another slot's.
+Before any graph is captured the probe reads every slot's page table back and prints `strata: four-slot binding: qsa_layers=10 payload_arrays=40 payload_bytes=5536481280 shared_slots=4 maps=4 logical_pages=65536 physical_slots=131072 maps_empty=1`; it refuses to start unless the ten K/V arrays of every slot lie inside the one payload, tile it exactly without overlap, are the same addresses in all four slots, and every map reads back empty. It prints `strata: four-slot payload touched bytes=5536481280` after the startup write of the whole root, `strata: four-slot spend …` for each stage of the 1 GiB backend allowance, `strata: four-slot commit slot=… old_pages=… new_pages=… nonidentity_new=… assigned_pages=…` per committed request, and `strata: four-slot dispatch slot=… cpu_entries=0 gpu_expert_groups=…`, the same mapped-expert witness the fixed two-owner run recorded. The harness requires a unique matching record for
+every claim it accepts, and rejects a run where `nonidentity_new` is zero for a slot whose pages were assigned after
+another slot's. The `four-slot spend` lines name startup stages only - the shared serving lane's checkpoints are not
+among them: what a save or a restore costs is reserve-checked and printed as `strata: Orin serving checkpoint save
+slot=… priced=… measured=…` and `strata: Orin serving checkpoint restore slot=… priced=… measured=…`, see
+[CHECKPOINT_RETENTION.md](CHECKPOINT_RETENTION.md).
 
 ## How the host part was checked
 

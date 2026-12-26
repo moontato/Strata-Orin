@@ -48,6 +48,8 @@ KNOWN = [
     "tools/check_orin_sampled_mtp_sampling_contract_negative.py",
     "tools/check_orin_sampled_mtp_launch_environment.py",
     "tools/check_orin_sampled_mtp_launch_environment_negative.py",
+    "tools/check_orin_serving_checkpoint_accounting.py",
+    "tools/check_orin_serving_checkpoint_accounting_negative.py",
 ]
 
 

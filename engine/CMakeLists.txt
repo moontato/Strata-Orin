@@ -257,6 +257,17 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(orin_probe_rules PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME orin_probe_rules_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_orin_probe_rules_negative.py)
     set_tests_properties(orin_probe_rules_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    # What a serving checkpoint costs, read out of the source: the --orin-shared-kv serving lane charges its startup
+    # allowance (two::BackendSpend::remaining) while startup allocations land, and a checkpoint save or restore is
+    # mid-conversation work - it is asked against the system's reserve and printed, never charged.  A charge there
+    # prices a pair of system-wide readings, so OS RAM jitter that has nothing to do with the checkpoint drains an
+    # allowance no checkpoint claimed and fail-stops a serving process; charge("checkpoint restore", ...) did exactly
+    # that.  tools/check_orin_serving_checkpoint_accounting_negative.py stages the charge put back plus 14 other
+    # accounting defects and requires every one named.  Neither compiles anything: both read the source.
+    add_test(NAME orin_serving_checkpoint_accounting COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_orin_serving_checkpoint_accounting.py)
+    set_tests_properties(orin_serving_checkpoint_accounting PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_test(NAME orin_serving_checkpoint_accounting_negative COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_orin_serving_checkpoint_accounting_negative.py)
+    set_tests_properties(orin_serving_checkpoint_accounting_negative PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   else()
     add_test(NAME uma_cap_wiring_guard COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: uma_cap_wiring_guard needs python3, which this configure did not find")
     set_tests_properties(uma_cap_wiring_guard PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")
