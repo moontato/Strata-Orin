@@ -821,27 +821,27 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                encode_text=encode_text,
                                                progress_every_s=progress_every_s, progress_out=progress_out,
                                                request_timeout=request_timeout)
-                    if self.path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
-                        self._lease_route(body, cancel)
-                    elif self.path == '/v1/chat/completions':
+                    if path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
+                        self._lease_route(body, cancel, path)
+                    elif path == '/v1/chat/completions':
                         self._chat(body, cancel)
-                    elif self.path == '/v1/orin/batch':
+                    elif path == '/v1/orin/batch':
                         self._batch(body, cancel)
                     else:
                         self._error(404, 'Not found')
             except OSError:
                 self.close_connection = True
 
-        def _lease_route(self, body, cancel):
+        def _lease_route(self, body, cancel, path):
             lease = body.get('lease')
-            create = self.path == '/v1/orin/leases'
+            create = path == '/v1/orin/leases'
             if (create and body) or (not create and (set(body) != {'lease'} or not self._lease_id(lease))):
                 return self._error(400, 'Invalid lease request')
             fresh = None
             try:
                 if create:
                     fresh = lifecycle.create(timeout=request_timeout, cancel=cancel)
-                elif self.path.endswith('/reset'):
+                elif path.endswith('/reset'):
                     fresh = lifecycle.reset(lease, timeout=request_timeout, cancel=cancel)
                 else:
                     lifecycle.drop(lease, timeout=request_timeout, cancel=cancel)

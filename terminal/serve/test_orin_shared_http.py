@@ -1401,6 +1401,7 @@ def test_the_batch_route_stops_at_the_same_output_ceiling():
 
         assert request(server, 'POST', '/v1/orin/batch', batch(max_completion_tokens=MAX_OUTPUT_TOKENS))[0] == 200
         assert request(server, 'POST', '/v1/orin/batch', batch(max_tokens=MAX_OUTPUT_TOKENS))[0] == 200
+        assert request(server, 'POST', '/v1/orin/batch?beta=true', batch(max_tokens=8))[0] == 200
         assert request(server, 'POST', '/v1/orin/batch', batch(max_completion_tokens=MAX_OUTPUT_TOKENS + 1))[0] == 400
         assert request(server, 'POST', '/v1/orin/batch', batch(max_tokens=0))[0] == 400
         # One output limit per request, whichever name the client used.
@@ -2017,6 +2018,14 @@ def test_query_strings_do_not_change_which_route_answers(reading):
     assert json_get(server, '/v1/models/test-model?x=1')[1]['id'] == 'test-model'
     assert get(server, '/nope?x=1')[0] == 404
     assert get(server, '/metrics/prometheus?x=1')[0] == 200
+    assert request(server, 'POST', '/v1/chat/completions?beta=true', payload())[0] == 200
+    status, _, raw = request(server, 'POST', '/v1/orin/leases?x=1', {})
+    assert status == 201
+    lease = json.loads(raw)['lease']
+    status, _, raw = request(server, 'POST', '/v1/orin/leases/reset?x=1', {'lease': lease})
+    assert status == 200
+    lease = json.loads(raw)['lease']
+    assert request(server, 'POST', '/v1/orin/leases/drop?x=1', {'lease': lease})[0] == 200
 
 
 # ------------------------------------------------- the cap a request gets when it names none, and the fit
