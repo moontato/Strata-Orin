@@ -1,42 +1,48 @@
-"""Anthropic prompt token counting for the opt-in Orin shared server.
+"""Anthropic Messages and prompt token counting for the Orin shared server."""
+import codecs
+import time
 
-Counting renders the prompt but never acquires a lifecycle owner or runs the engine.
-"""
-from serve.frontend import _has_image, anthropic_to_messages
+from serve.frontend import _has_image, anthropic_to_messages, anthropic_tools, OutputParser, Event
+from serve.server_parts.anthropic_api import anthropic_collect
+from serve.server_parts.core import StopMatcher
+from .orin_shared_wire import Refused
 
 
-def handle_count_tokens(handler, body, *, model, render_prompt, render_thinking,
-                        render_tools, picture_stager, picture_thinking, picture_tools):
+class _BadRequest(ValueError):
+    pass
+
+
+def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
+             picture_stager, picture_thinking, picture_tools):
     if not isinstance(body, dict) or ('model' in body and body['model'] != model):
-        return handler._error(400, 'Invalid model or request')
+        raise _BadRequest('Invalid model or request')
     messages = body.get('messages')
     if (not isinstance(messages, list) or not messages or
             any(not isinstance(message, dict) or message.get('role') not in ('user', 'assistant', 'system')
                 or not isinstance(message.get('content'), (str, list)) for message in messages)):
-        return handler._error(400, 'Invalid messages')
+        raise _BadRequest('Invalid messages')
     try:
-        # The upstream converter adds derived fields to its request; keep this handler's body unchanged.
         converted, tools, kwargs = anthropic_to_messages(dict(body), True)
+        callable_tools, deferred = anthropic_tools(dict(body))
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return handler._error(400, 'Invalid messages or tools')
+        raise _BadRequest('Invalid messages or tools') from None
+    thinking = kwargs.get('enable_thinking', True)
+    pictures = any(_has_image(message.get('content')) for message in converted)
+    if pictures and picture_stager is None:
+        raise _BadRequest('Images are not enabled on this serving route')
+    render = picture_stager if pictures else render_prompt
+    supports_thinking = picture_thinking if pictures else render_thinking
+    supports_tools = picture_tools if pictures else render_tools
+    if tools and not supports_tools:
+        raise _BadRequest('Tool definitions are not supported by this renderer')
+    render_kwargs = {}
+    if thinking and supports_thinking:
+        render_kwargs['enable_thinking'] = True
+    if tools:
+        render_kwargs['tools'] = tools
     try:
-        thinking = kwargs.get('enable_thinking', True)
-        pictures = any(_has_image(message.get('content')) for message in converted)
-        if pictures and picture_stager is None:
-            return handler._error(400, 'Images are not enabled on this serving route')
-        render = picture_stager if pictures else render_prompt
-        supports_thinking = picture_thinking if pictures else render_thinking
-        supports_tools = picture_tools if pictures else render_tools
-        if tools and not supports_tools:
-            return handler._error(400, 'Tool definitions are not supported by this renderer')
-        render_kwargs = {}
-        if thinking and supports_thinking:
-            render_kwargs['enable_thinking'] = True
-        if tools:
-            render_kwargs['tools'] = tools
+        images = None
         if pictures:
-            # anthropic_to_messages has already flattened each image source to a string.  The Orin stager
-            # prepares raw image parts itself, so present that string in its accepted image_url form.
             staged_messages = []
             for message in converted:
                 content = message.get('content')
@@ -54,5 +60,184 @@ def handle_count_tokens(handler, body, *, model, render_prompt, render_thinking,
         if not isinstance(prompt, (list, tuple)) or not prompt:
             raise ValueError('invalid rendered prompt')
     except (ValueError, TypeError, RecursionError):
-        return handler._error(400, 'Could not render prompt or read its image')
+        raise _BadRequest('Could not render prompt or read its image') from None
+    return prompt, images, bool(thinking and supports_thinking), callable_tools, deferred
+
+
+def handle_count_tokens(handler, body, **options):
+    try:
+        prompt, _, _, _, _ = _prepare(body, **options)
+    except _BadRequest as exc:
+        return handler._error(400, str(exc))
     return handler._json(200, {'input_tokens': len(prompt)})
+
+
+def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, decoder, token_bytes,
+                         end_tokens, stops, cancel, progress, metrics, row):
+    """Translate the lifecycle stream through the upstream Anthropic event generator."""
+    from serve.server import anthropic_events
+
+    class Service:
+        def model_for(self, req):
+            return model
+
+        def run(self, ids, thinking, tools, max_new, req, cancel, **unused):
+            parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True,
+                                  deferred=deferred) if thinking or tools else None
+            matcher = StopMatcher(stops)
+            written = reasoning_tokens = 0
+            finish = 'length'
+            start = session.started_at if session.started_at is not None else time.perf_counter()
+            first = None
+            lead = '' if thinking else None
+
+            def parse(text, final=False):
+                nonlocal lead
+                if lead is not None:
+                    lead += text
+                    if not final and '<think>'.startswith(lead) and len(lead) < len('<think>'):
+                        return []
+                    text = lead[len('<think>'):] if lead.startswith('<think>') else lead
+                    lead = None
+                events = parser.feed(text) if parser is not None and text else ([Event('content', text)] if text else [])
+                if final and parser is not None:
+                    events.extend(parser.finish())
+                for event in events:
+                    progress.event(event.kind, getattr(event.call, 'name', None))
+                return events
+
+            with session:
+                event = session.event()
+                arrival = time.perf_counter()
+                while event.kind not in ('done', 'cancelled'):
+                    if cancel.is_set():
+                        raise TimeoutError('request cancelled')
+                    action = 'next'
+                    if event.kind == 'token':
+                        written += 1
+                        if first is None:
+                            first = arrival
+                            progress.first()
+                        if event.token in end_tokens:
+                            action, finish = 'finish', 'stop'
+                        else:
+                            if parser is not None:
+                                reasoning_tokens += bool(parser.state in ('reasoning', 'rcall') or
+                                                         getattr(parser, 'reasoning_now', False))
+                            text = matcher.push(decoder.decode(token_bytes(event.token), final=False))
+                            for parsed in parse(text):
+                                yield 'event', parsed
+                            if parser is not None:
+                                progress.state(parser.state)
+                            if matcher.hit is not None:
+                                action, finish = 'finish', 'stop'
+                    elif event.kind != 'poll':
+                        raise RuntimeError('unexpected lifecycle event')
+                    progress.tick(written)
+                    event = session.respond(action)
+                    arrival = time.perf_counter()
+                if event.kind == 'cancelled' or cancel.is_set():
+                    raise TimeoutError('request cancelled')
+                tail = '' if matcher.hit is not None else matcher.push(decoder.decode(b'', final=True)) + matcher.flush()
+                for parsed in parse(tail, final=True):
+                    yield 'event', parsed
+            prompt_ms = None if first is None else (first - start) * 1000
+            decode_ms = None if first is None else (arrival - first) * 1000
+            progress.done(event.generated, finish, False)
+            metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
+                           generated=event.generated, reasoning_tokens=reasoning_tokens,
+                           prompt_ms=prompt_ms, decode_ms=decode_ms,
+                           first_engine_token_s=None if first is None else first - start,
+                           unread=getattr(parser, 'unread', 0) or 0,
+                           args_repaired=len(getattr(parser, 'notes', None) or ()))
+            yield 'done', {'finish': finish, 'stop_sequence': matcher.hit, 'prompt_tokens': event.prompt,
+                           'reused': event.reused, 'completion_tokens': event.generated}
+
+    yield from anthropic_events(Service(), {}, prompt, thinking, tools, 0, cancel, deferred=deferred)
+
+
+def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
+                    picture_stager, picture_thinking, picture_tools, sampling_enabled, decoder_factory,
+                    token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout):
+    from .orin_shared_http import _Progress, _fit_output, _unsupported_chat_fields, serial_sampling
+
+    if not ready():
+        return handler._error(503, 'Engine unavailable', 'server_error')
+    if not isinstance(body, dict):
+        return handler._error(400, 'Invalid request')
+    if body.get('stream') is True:
+        return handler._error(400, 'Streaming on /v1/messages is not yet enabled')
+    if 'stream' in body and type(body['stream']) is not bool:
+        return handler._error(400, 'Invalid stream')
+    maximum = body.get('max_tokens')
+    if type(maximum) is not int or maximum <= 0:
+        return handler._error(400, 'Invalid output token limit')
+    stops = body.get('stop_sequences', [])
+    if not isinstance(stops, list) or any(not isinstance(s, str) or not s for s in stops):
+        return handler._error(400, 'Invalid stop_sequences')
+    supported = {'model', 'messages', 'system', 'tools', 'thinking', 'max_tokens', 'stream', 'stop_sequences',
+                 'temperature', 'top_p', 'top_k'}
+    if set(body) - supported:
+        return handler._error(400, 'Unsupported request field')
+    thinking = body.get('thinking')
+    if thinking is not None and (not isinstance(thinking, dict) or thinking.get('type') not in
+                                 ('enabled', 'adaptive', 'disabled') or set(thinking) - {'type'}):
+        return handler._error(400, 'Unsupported thinking control')
+    controls = {k: body[k] for k in ('temperature', 'top_p', 'top_k') if k in body}
+    if _unsupported_chat_fields(controls):
+        return handler._error(400, 'Invalid sampling parameters')
+    if not sampling_enabled and (controls.get('temperature', 0) not in (None, 0) or
+                                 controls.get('top_p', 1) not in (None, 1) or
+                                 controls.get('top_k', 0) not in (None, 0)):
+        return handler._error(400, 'Sampling is not enabled')
+    wanted, bad = serial_sampling(controls, lane_open=sampling_enabled)
+    if bad:
+        return handler._error(400, 'Invalid sampling parameters')
+    try:
+        prompt, images, enabled, tools, deferred = _prepare(
+            body, model=model, render_prompt=render_prompt, render_thinking=render_thinking,
+            render_tools=render_tools, picture_stager=picture_stager, picture_thinking=picture_thinking,
+            picture_tools=picture_tools)
+    except _BadRequest as exc:
+        return handler._error(400, str(exc))
+    maximum = _fit_output(len(prompt), maximum)
+    if maximum is None:
+        return handler._error(413, 'Request exceeds available context capacity')
+    row = metrics.begin(prompt_tokens=len(prompt), max_new=maximum)
+    progress = _Progress(len(prompt), maximum, every=progress_every_s, out=progress_out, row=row, metrics=metrics)
+    try:
+        session = lifecycle.run(None, prompt, maximum, timeout=request_timeout, cancel=cancel,
+                                images=images, sampling=wanted)
+    except Refused as exc:
+        metrics.abandon(row)
+        if exc.reason == 'capacity':
+            return handler._error(413, 'Request exceeds available context capacity')
+        if exc.reason == 'prefix':
+            return handler._error(409, 'Prompt does not extend the committed lease history')
+        return handler._error(400, 'Request refused by engine')
+    except TimeoutError:
+        metrics.abandon(row)
+        return handler._error(503, 'Engine unavailable', 'server_error')
+    except (RuntimeError, ValueError):
+        metrics.abandon(row)
+        return handler._error(503, 'Engine unavailable', 'server_error')
+    try:
+        with session:
+            row['slot'] = lifecycle.slot_of(session.lease) if hasattr(lifecycle, 'slot_of') else None
+            if getattr(session, 'submitted_cells', None):
+                metrics.note_prompt_total(row, session.submitted_cells)
+            decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
+            events = _iter_message_events(session=session, prompt=prompt, model=model, thinking=enabled, tools=tools,
+                                          deferred=deferred, decoder=decoder, token_bytes=token_bytes,
+                                          end_tokens=end_tokens, stops=stops, cancel=cancel, progress=progress,
+                                          metrics=metrics, row=row)
+            result = anthropic_collect(events)
+        return handler._json(200, result)
+    except TimeoutError:
+        progress.done(row['generated'], 'error', True)
+        metrics.finish(row, finish='error', generated=row['generated'])
+        return handler._error(504, 'Engine request timed out', 'server_error')
+    except Exception:
+        progress.done(row['generated'], 'error', True)
+        metrics.finish(row, finish='error', generated=row['generated'])
+        return handler._error(503, 'Generation failed', 'server_error')

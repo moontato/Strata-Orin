@@ -1,4 +1,4 @@
-"""Anthropic error envelopes on the shared route; Messages generation is not yet implemented."""
+"""Anthropic Messages, token counting and error envelopes on the shared route."""
 import http.client
 import json
 import threading
@@ -36,13 +36,11 @@ def test_anthropic_errors_before_route_dispatch(server, path):
     assert status == 413
     assert json.loads(raw)['error']['type'] == 'request_too_large'
 
-    # Generation stays unimplemented; the count route validates its body.
     status, _, raw = request(listener, 'POST', path, {}, auth=False,
                              headers={'x-api-key': 'secret'})
-    assert status == (400 if path.endswith('/count_tokens') else 404)
+    assert status == 400
     assert json.loads(raw)['type'] == 'error'
-    assert json.loads(raw)['error']['type'] == (
-        'invalid_request_error' if path.endswith('/count_tokens') else 'not_found_error')
+    assert json.loads(raw)['error']['type'] == 'invalid_request_error'
     conn = http.client.HTTPConnection(*listener.server_address, timeout=4)
     conn.request('POST', path, '{', {'Content-Type': 'application/json', 'x-api-key': 'secret'})
     response = conn.getresponse()
@@ -50,6 +48,157 @@ def test_anthropic_errors_before_route_dispatch(server, path):
     assert json.loads(response.read())['error']['type'] == 'invalid_request_error'
     conn.close()
     assert not wire.seen
+
+
+@pytest.mark.parametrize('path', ['/v1/messages', '/v1/v1/messages'])
+def test_messages_plain_and_stream_refusal(server, path):
+    listener, wire = server
+    body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 8,
+            'thinking': {'type': 'disabled'}}
+    status, _, raw = request(listener, 'POST', path, body, auth=False, headers={'x-api-key': 'secret'})
+    assert status == 200, raw
+    result = json.loads(raw)
+    assert result['type'] == 'message' and result['content'] == [{'type': 'text', 'text': 'hello'}]
+    assert result['stop_reason'] == 'end_turn'
+    assert result['usage']['cache_read_input_tokens'] == 0
+    assert len(wire.seen) == 1
+    status, _, raw = request(listener, 'POST', path, {**body, 'stream': True})
+    assert status == 400 and json.loads(raw)['error']['message'] == 'Streaming on /v1/messages is not yet enabled'
+
+
+def test_messages_thinking_and_tool_roundtrip(server):
+    listener, wire = server
+    wire.tokens = [11, 13, 12]
+    wire.token_data.update({11: b'private</think>answer', 13: b''})
+    body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 8,
+            'thinking': {'type': 'enabled'}}
+    status, _, raw = request(listener, 'POST', '/v1/messages', body)
+    assert status == 200, raw
+    assert json.loads(raw)['content'] == [{'type': 'thinking', 'thinking': 'private', 'signature': ''},
+                                          {'type': 'text', 'text': 'answer'}]
+    wire.tokens = [11, 13, 14, 12]
+    wire.token_data.update({11: b'<tool_ca', 13: b'll>\n<function=weather>\n<parameter=city>\n',
+                            14: b'Paris\n</parameter>\n</function>\n</tool_call>'})
+    tools = [{'name': 'weather', 'input_schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}]
+    body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 8,
+            'thinking': {'type': 'disabled'}, 'tools': tools}
+    status, _, raw = request(listener, 'POST', '/v1/messages', body)
+    assert status == 200, raw
+    result = json.loads(raw)
+    call = next(block for block in result['content'] if block['type'] == 'tool_use')
+    assert result['stop_reason'] == 'tool_use' and call['input'] == {'city': 'Paris'}
+    body['messages'] += [{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': call['id'], 'content': 'sunny'}]}]
+    status, _, raw = request(listener, 'POST', '/v1/messages', body)
+    assert status == 200, raw
+    assert any(m.get('role') == 'tool' and m['content'] == 'sunny' for m in wire.rendered_messages[-1])
+
+
+def test_messages_prefix_cache_reuse():
+    from serve.test_orin_shared_http import _long_turns
+    listener, wire, lifecycle, thread = _serve(False, prompt_of=_long_turns, prefix_cache=True)
+    try:
+        first = {'messages': [{'role': 'user', 'content': 'a'}], 'max_tokens': 2,
+                 'thinking': {'type': 'disabled'}}
+        status, _, raw = request(listener, 'POST', '/v1/messages', first)
+        assert status == 200, raw
+        assert json.loads(raw)['usage']['cache_read_input_tokens'] == 0
+        second = {**first, 'messages': first['messages'] + [
+            {'role': 'assistant', 'content': 'hello'}, {'role': 'user', 'content': 'b'}]}
+        status, _, raw = request(listener, 'POST', '/v1/messages', second)
+        assert status == 200, raw
+        usage = json.loads(raw)['usage']
+        assert usage['cache_read_input_tokens'] == 72
+        assert usage['cache_creation_input_tokens'] == 0 and wire.next == 1
+    finally:
+        listener.shutdown(); listener.server_close(); lifecycle.close(); thread.join()
+
+
+def test_messages_sampling():
+    listener, wire, lifecycle, thread = _serve(True)
+    try:
+        body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 2,
+                'thinking': {'type': 'disabled'}, 'temperature': .7, 'top_p': .8, 'top_k': 20}
+        status, _, raw = request(listener, 'POST', '/v1/messages', body)
+        assert status == 200, raw
+        assert wire.samplings[-1]['temperature'] == .7 and wire.samplings[-1]['top_k'] == 20
+    finally:
+        listener.shutdown(); listener.server_close(); lifecycle.close(); thread.join()
+
+
+def test_messages_image():
+    from serve.test_orin_shared_picture_lane import _serve as picture_serve, StubStager
+    stager = StubStager()
+    listener, wire, lifecycle, thread = picture_serve(stager)
+    try:
+        body = {'messages': [{'role': 'user', 'content': [{'type': 'image', 'source': {
+            'type': 'base64', 'media_type': 'image/png', 'data': 'AA=='}}]}], 'max_tokens': 2,
+                'thinking': {'type': 'disabled'}}
+        status, _, raw = request(listener, 'POST', '/v1/messages', body)
+        assert status == 200, raw
+        assert stager.seen and any(call[0] == 'attach' for call in wire.calls)
+    finally:
+        listener.shutdown(); listener.server_close(); lifecycle.close(); thread.join()
+
+
+@pytest.mark.parametrize('extra', [
+    {'max_tokens': 0}, {'stream': 'true'}, {'stop_sequences': ['']},
+    {'thinking': {'type': 'enabled', 'budget_tokens': 10}}, {'top_p': .5}, {'tool_choice': {'type': 'any'}},
+])
+def test_messages_unsupported_or_invalid_controls(server, extra):
+    listener, wire = server
+    body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 2, **extra}
+    status, _, raw = request(listener, 'POST', '/v1/messages', body)
+    assert status == 400 and json.loads(raw)['error']['type'] == 'invalid_request_error'
+    assert wire.seen == []
+
+
+@pytest.mark.parametrize(('reason', 'expected'), [('capacity', 413), ('prefix', 409), ('invalid_request', 400),
+                                                 ('closed', 503)])
+def test_messages_preflight_errors_do_not_leave_metrics_live(reason, expected):
+    from serve.server_parts.orin_shared_wire import Refused
+    class FailedLifecycle:
+        def run(self, *args, **kwargs):
+            if reason == 'closed':
+                raise RuntimeError('engine closed')
+            raise Refused(reason)
+    handler = create_handler(FailedLifecycle(), model='test-model', render_prompt=lambda m: [1],
+                             token_bytes=lambda t: b'', api_key='secret')
+    listener = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=listener.serve_forever, daemon=True); thread.start()
+    try:
+        body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1}
+        status, _, raw = request(listener, 'POST', '/v1/messages', body)
+        assert status == expected and json.loads(raw)['type'] == 'error'
+        assert not handler.metrics.live
+    finally:
+        listener.shutdown(); listener.server_close(); thread.join(); handler.metrics.close()
+
+
+def test_messages_prompt_capacity_refused_without_engine():
+    from serve.server_parts.orin_shared_lifecycle import OWNER_CELLS
+    handler = create_handler(object(), model='test-model', render_prompt=lambda m: [1] * OWNER_CELLS,
+                             token_bytes=lambda t: b'', api_key='secret')
+    listener = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=listener.serve_forever, daemon=True); thread.start()
+    try:
+        status, _, raw = request(listener, 'POST', '/v1/messages', {
+            'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1})
+        assert status == 413 and json.loads(raw)['type'] == 'error'
+        assert not handler.metrics.live
+    finally:
+        listener.shutdown(); listener.server_close(); thread.join(); handler.metrics.close()
+
+
+def test_messages_stop_sequence(server):
+    listener, _ = server
+    body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 8,
+            'thinking': {'type': 'disabled'}, 'stop_sequences': ['ll']}
+    status, _, raw = request(listener, 'POST', '/v1/messages', body)
+    assert status == 200, raw
+    result = json.loads(raw)
+    assert result['content'] == [{'type': 'text', 'text': 'he'}]
+    assert result['stop_reason'] == 'stop_sequence' and result['stop_sequence'] == 'll'
 
 
 @pytest.mark.parametrize('path', ['/v1/messages/count_tokens', '/v1/v1/messages/count_tokens'])

@@ -765,6 +765,16 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                picture_stager=picture_stager, picture_thinking=picture_thinking,
                                                picture_tools=picture_tools)
                 with self._watch() as cancel:
+                    if path == '/v1/messages':
+                        from .orin_shared_messages import handle_messages
+                        return handle_messages(self, body, lifecycle=lifecycle, ready=ready, cancel=cancel, model=model,
+                                               render_prompt=render_prompt, render_thinking=render_thinking,
+                                               render_tools=render_tools, picture_stager=picture_stager,
+                                               picture_thinking=picture_thinking, picture_tools=picture_tools,
+                                               sampling_enabled=sampling_open, decoder_factory=decoder_factory,
+                                               token_bytes=token_bytes, end_tokens=end, metrics=metrics,
+                                               progress_every_s=progress_every_s, progress_out=progress_out,
+                                               request_timeout=request_timeout)
                     if self.path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
                         self._lease_route(body, cancel)
                     elif self.path == '/v1/chat/completions':
