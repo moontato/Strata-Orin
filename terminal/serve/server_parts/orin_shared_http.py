@@ -746,7 +746,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             try:
                 if not self._authorized():
                     return
-                if not ready():
+                from serve.server_parts.base import V1_V1_ALIASES
+                path = urlsplit(self.path).path.rstrip('/')
+                path = V1_V1_ALIASES.get(path, path)
+                # Counting needs only the loaded renderer, not a ready engine or a lifecycle owner.
+                if path != '/v1/messages/count_tokens' and not ready():
                     return self._error(503, 'Engine unavailable', 'server_error')
                 try:
                     body = self._body()
@@ -754,6 +758,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     return self._error(413, 'Request body too large')
                 except (ValueError, RecursionError):
                     return self._error(400, 'Invalid JSON request')
+                if path == '/v1/messages/count_tokens':
+                    from .orin_shared_messages import handle_count_tokens
+                    return handle_count_tokens(self, body, model=model, render_prompt=render_prompt,
+                                               render_thinking=render_thinking, render_tools=render_tools,
+                                               picture_stager=picture_stager, picture_thinking=picture_thinking,
+                                               picture_tools=picture_tools)
                 with self._watch() as cancel:
                     if self.path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
                         self._lease_route(body, cancel)
