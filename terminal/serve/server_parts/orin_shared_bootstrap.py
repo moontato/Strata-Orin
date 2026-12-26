@@ -638,8 +638,12 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
             raise InterruptedError
         lifecycle = Lifecycle(client, queue_limit=16, io_timeout=120., prefix_cache=assets.prefix_cache)
 
+        tokenizer = binding[5] if len(binding) > 5 else None
+        encode_text = (lambda text: tokenizer.encode(text, parse_special=True)) if callable(
+            getattr(tokenizer, 'encode', None)) else None
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
-                                 token_bytes=token_bytes, eos_ids=end_ids, api_key=args.api_key, ready=ready,
+                                 token_bytes=token_bytes, encode_text=encode_text,
+                                 eos_ids=end_ids, api_key=args.api_key, ready=ready,
                                  continuation=compose, picture_stager=stage_pictures, sampling=assets.sampling,
                                  body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024),
                                  # the record the drain already writes into, not a second one for the routes to build

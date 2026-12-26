@@ -4,9 +4,10 @@ import json
 import time
 
 from serve import responses
-from serve.frontend import Event, OutputParser, _has_image
+from serve.frontend import Event, OutputParser, _has_image, tool_choice_of
 from serve.structured import StructuredOutputError, prepare_format, validated_json
 from .orin_shared_wire import Refused
+from .orin_shared_tools import append_force, select_tools
 
 
 class _Disconnected(Exception):
@@ -22,10 +23,11 @@ def stateless_not_found(handler):
 
 
 def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes, end_tokens,
-                          cancel, progress, metrics, row, validator=None, stream=False):
+                          cancel, progress, metrics, row, validator=None, force=None, stream=False):
     """Turn lifecycle tokens into Assembler events; no HTTP framing is done here."""
     yield from asm.start()
-    parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True) if thinking or tools else None
+    parser = (OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True, stream_tools=True)
+              if thinking or tools else None)
     lead = '' if thinking else None
     written = reasoning_tokens = 0
     finish = 'length'
@@ -50,6 +52,8 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
         return result
 
     with session:
+        if force:
+            yield from parse(force)
         event = session.event()
         arrival = time.perf_counter()
         while event.kind not in ('done', 'cancelled'):
@@ -98,7 +102,7 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
 
 def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
                      picture_stager, picture_thinking, picture_tools, sampling_enabled, decoder_factory,
-                     token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout):
+                     token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout, encode_text=None):
     from .orin_shared_http import _MAX_OUTPUT, _Progress, _fit_output, _unsupported_chat_fields, serial_sampling
 
     def error(status, message, kind='invalid_request_error', param=None, code=None):
@@ -112,23 +116,25 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             raise responses.ResponsesError('model not found', 'model', 'model_not_found')
         if 'stream' in body and type(body['stream']) is not bool:
             raise responses.ResponsesError('stream must be a boolean', 'stream')
-        if body.get('tool_choice') not in (None, 'auto', 'none'):
-            raise responses.ResponsesError('forced tool choice is not supported', 'tool_choice', 'unsupported_parameter')
         messages = responses.input_messages(body)
         if not messages:
             raise responses.ResponsesError('input must not be empty', 'input')
         tools, names, _skipped = responses.request_tools(body)
+        choice = body.get('tool_choice')
+        if tool_choice_of(choice)[0] == 'none':
+            tools = None
         try:
             messages, validator = prepare_format(responses.text_format(body), messages, with_tools=bool(tools))
         except ValueError as exc:
             raise responses.ResponsesError(str(exc).replace('response_format', 'text.format'), 'text.format') from None
-        shown = responses.prompt_tools(body, tools)
+        shown = None if tool_choice_of(choice)[0] == 'none' else responses.prompt_tools(body, tools)
         kwargs = responses.template_kwargs(body, {})
         found, found_names = responses.client_found_tools(body)
         callable_tools = tools
         if tools is not None and found:
             callable_tools = tools + [tool for tool in found if tool['name'] not in names]
             names = {**found_names, **names}
+        _, _, force = select_tools(choice, tools)
         controls = {key: body[key] for key in ('temperature', 'top_p') if key in body}
         if _unsupported_chat_fields(controls):
             raise responses.ResponsesError('invalid sampling parameters')
@@ -152,6 +158,9 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
     supports_thinking = picture_thinking if pictures else render_thinking
     supports_tools = picture_tools if pictures else render_tools
     thinking = (kwargs.get('enable_thinking') is True or kwargs.get('reasoning_effort') not in (None, 'none'))
+    # Forced calls skip thinking: the shared-KV wire cannot inject an opening partway through decoding.
+    if force:
+        thinking = False
     if thinking and not supports_thinking:
         return error(400, 'Thinking is not supported by this renderer', param='reasoning')
     if shown and not supports_tools:
@@ -186,6 +195,7 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             prompt = render_prompt(messages, **render_kwargs)
         if not isinstance(prompt, (list, tuple)) or not prompt:
             raise ValueError('invalid prompt')
+        prompt = append_force(prompt, force, encode_text)
     except (ValueError, TypeError, RecursionError):
         return error(400, 'Could not render prompt or read its image', param='input')
     requested = body.get('max_output_tokens')
@@ -221,7 +231,7 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             events = _iter_response_events(asm=asm, session=session, thinking=thinking, tools=callable_tools,
                                            decoder=decoder, token_bytes=token_bytes, end_tokens=end_tokens,
                                            cancel=cancel, progress=progress, metrics=metrics, row=row,
-                                           validator=validator, stream=stream)
+                                           validator=validator, force=force, stream=stream)
             if stream:
                 if cancel.is_set():
                     raise _Disconnected()

@@ -97,10 +97,7 @@ class _Progress:
         self.phase_from_events = True
 
     def state(self, state):
-        """Fallback phase from the parser's own state, used only while no event has named one.  This lane builds the
-        parser the way serve does except for stream_tools, and the streaming view (frontend.py:2470-2492) is what
-        emits tool_start with the call's name; without it a tool call is known only once it is complete, so the
-        phase here is the nameless form rather than a name invented from the request's tool list."""
+        """Fallback until an event names the phase; stream_tools supplies the name on tool_start."""
         if self.phase_from_events:
             return
         if state in ('reasoning', 'rcall'):
@@ -488,12 +485,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
                    continuation=None, picture_stager=None, sampling=False, progress_every_s=_PROGRESS_EVERY_S,
                    progress_out=None, metrics=None, cors_origins=(), chat_template=None, chat_template_caps=None,
-                   telemetry=False, family=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
+                   telemetry=False, family=None, encode_text=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
     """The caller owns a bounded listener, the resident Lifecycle, and readiness.
 
     `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
     conversation that carries pictures, encodes them, and stages what the engine reads.  With no stager the route
     is text-only and a request carrying a picture is refused by name, exactly as before.
+
+    `encode_text` encodes a forced tool opening. Without it forced calls are refused before admission. This shared-KV
+    lane cannot inject tokens after thinking, so forced tool calls skip thinking for that turn.
 
     `sampling` says the engine was started with --orin-shared-sampling, so a run may be given its own S_CFG frame.
     Left False (the default), every sampling control in a request is validated and then ignored and no frame is sent:
@@ -793,6 +793,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                 picture_thinking=picture_thinking, picture_tools=picture_tools,
                                                 sampling_enabled=sampling_open, decoder_factory=decoder_factory,
                                                 token_bytes=token_bytes, end_tokens=end, metrics=metrics,
+                                                encode_text=encode_text,
                                                 progress_every_s=progress_every_s, progress_out=progress_out,
                                                 request_timeout=request_timeout)
                     if path == '/v1/messages':
@@ -803,6 +804,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                picture_thinking=picture_thinking, picture_tools=picture_tools,
                                                sampling_enabled=sampling_open, decoder_factory=decoder_factory,
                                                token_bytes=token_bytes, end_tokens=end, metrics=metrics,
+                                               encode_text=encode_text,
                                                progress_every_s=progress_every_s, progress_out=progress_out,
                                                request_timeout=request_timeout)
                     if self.path in ('/v1/orin/leases', '/v1/orin/leases/reset', '/v1/orin/leases/drop'):
@@ -1020,10 +1022,17 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 print('Orin shared HTTP rejected sampling fields: '
                       + json.dumps(sorted(sampling_bad), ensure_ascii=True), file=sys.stderr, flush=True)
                 return self._error(400, 'Unsupported chat request field')
-            # The serial renderer has a thinking switch, not separate effort budgets.
+            # The shared wire cannot inject an opening after thinking; forced calls skip thinking for this turn.
+            from .orin_shared_tools import select_tools, append_force
             thinking = body.get('reasoning_effort') not in (None, 'none')
             tools = body.get('tools') or []
             schemas = [tool['function'] for tool in tools]
+            schemas, _, force = select_tools(body.get('tool_choice'), schemas)
+            if schemas is None:
+                tools = []
+                schemas = []
+            if force:
+                thinking = False
             from serve.structured import StructuredOutputError, prepare_format, validated_json
             try:
                 messages, validator = prepare_format(body.get('response_format'), messages, with_tools=bool(tools))
@@ -1055,6 +1064,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     prompt = render_prompt(messages, **kwargs)
                 if not isinstance(prompt, (list, tuple)) or not prompt:
                     raise ValueError
+                prompt = append_force(prompt, force, encode_text)
                 decoder = (decoder_factory or (lambda: codecs.getincrementaldecoder('utf-8')('replace')))()
             except (ValueError, RecursionError):
                 return self._error(400, 'Could not render prompt' if not pictures else
@@ -1129,8 +1139,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             # behind prose in the reasoning) and #10203 (a call whose parameters have no </parameter> closer)
             # are both gated on it.
             parser = (OutputParser(thinking=thinking and (picture_thinking if pictures else render_thinking),
-                                   tools=schemas, declared_only=True, recover=True) if thinking or tools else None)
+                                   tools=schemas, declared_only=True, recover=True, stream_tools=True)
+                      if thinking or tools else None)
             answer, reasoning, calls = [], [], []
+            streamed_calls = {}
+            tool_seen = False
             finish = 'length'
             # Generated tokens the parser was inside the thinking block for.  This is serve's rule for thinking_n
             # (server.py:6766): the parser's state as the token arrives, not the text it happens to turn into, so a
@@ -1156,7 +1169,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     self._sse_json(payload)
 
             def emit_events(events):
-                nonlocal finish, buffering
+                nonlocal finish, buffering, tool_seen
                 for parsed in events:
                     progress.event(parsed.kind, getattr(parsed.call, 'name', None))
                     if parsed.kind in ('content', 'reasoning') and parsed.text:
@@ -1164,19 +1177,38 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         (answer if parsed.kind == 'content' else reasoning).append(parsed.text)
                         if stream:
                             chunk({field: parsed.text})
-                    elif parsed.kind == 'tool_call':
-                        call = {'id': parsed.call.id, 'type': 'function',
-                                'function': {'name': parsed.call.name,
-                                             'arguments': json.dumps(parsed.call.arguments, ensure_ascii=True)}}
-                        calls.append(call)
-                        finish = 'tool_calls'
+                    elif parsed.kind == 'tool_start':
+                        tool_seen = True
+                        index = len(streamed_calls)
+                        streamed_calls[parsed.call.id] = index
                         if stream:
                             if buffering:
                                 buffering = False
                                 for item in buffered:
                                     self._sse_json(item)
                                 buffered.clear()
-                            chunk({'tool_calls': [{'index': len(calls) - 1, **call}]})
+                            chunk({'tool_calls': [{'index': index, 'id': parsed.call.id, 'type': 'function',
+                                                   'function': {'name': parsed.call.name, 'arguments': ''}}]})
+                    elif parsed.kind == 'tool_args':
+                        if stream and parsed.call.id in streamed_calls:
+                            chunk({'tool_calls': [{'index': streamed_calls[parsed.call.id],
+                                                   'function': {'arguments': parsed.text}}]})
+                    elif parsed.kind == 'tool_call':
+                        tool_seen = True
+                        call = {'id': parsed.call.id, 'type': 'function',
+                                'function': {'name': parsed.call.name,
+                                             'arguments': json.dumps(parsed.call.arguments, ensure_ascii=True)}}
+                        calls.append(call)
+                        finish = 'tool_calls'
+                        if stream and parsed.call.id not in streamed_calls:
+                            if buffering:
+                                buffering = False
+                                for item in buffered:
+                                    self._sse_json(item)
+                                buffered.clear()
+                            index = len(streamed_calls)
+                            streamed_calls[parsed.call.id] = index
+                            chunk({'tool_calls': [{'index': index, **call}]})
 
             def parse_text(text, final=False):
                 nonlocal lead
@@ -1237,6 +1269,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if stream:
                         self._start(200, 'text/event-stream', [('Cache-Control', 'no-cache')])
                         chunk({'role': 'assistant'})
+                    if force:
+                        emit_events(parser.feed(force))
                     event = session.event()
                     arrival = time.perf_counter()
                     while event.kind not in ('done', 'cancelled'):
@@ -1281,7 +1315,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         parse_text('', final=True)
                     else:
                         emit(decoder.decode(b'', final=True), final=True)
-                if validator is not None and not calls:
+                if validator is not None and not calls and (not stream or not tool_seen):
                     answer[:] = [validated_json(''.join(answer), validator, finish)]
                     if stream:
                         buffering = False

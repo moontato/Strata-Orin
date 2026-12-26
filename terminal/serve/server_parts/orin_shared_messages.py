@@ -7,6 +7,7 @@ from serve.frontend import _has_image, anthropic_to_messages, anthropic_tools, O
 from serve.server_parts.anthropic_api import anthropic_collect
 from serve.server_parts.core import StopMatcher
 from .orin_shared_wire import Refused
+from .orin_shared_tools import append_force, select_tools
 
 
 class _BadRequest(ValueError):
@@ -18,7 +19,7 @@ class _Disconnected(Exception):
 
 
 def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
-             picture_stager, picture_thinking, picture_tools):
+             picture_stager, picture_thinking, picture_tools, generation=False, encode_text=None):
     if not isinstance(body, dict) or ('model' in body and body['model'] != model):
         raise _BadRequest('Invalid model or request')
     messages = body.get('messages')
@@ -32,6 +33,14 @@ def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise _BadRequest('Invalid messages or tools') from None
     thinking = kwargs.get('enable_thinking', True)
+    force = None
+    if generation:
+        tools, callable_tools, force = select_tools(body.get('tool_choice'), tools, callable_tools)
+        if tools is None and callable_tools is None:
+            deferred = False
+        # The shared-KV wire cannot inject after thinking; a forced opening must begin this turn instead.
+        if force:
+            thinking = False
     pictures = any(_has_image(message.get('content')) for message in converted)
     if pictures and picture_stager is None:
         raise _BadRequest('Images are not enabled on this serving route')
@@ -64,21 +73,22 @@ def _prepare(body, *, model, render_prompt, render_thinking, render_tools,
             prompt = render(converted, **render_kwargs)
         if not isinstance(prompt, (list, tuple)) or not prompt:
             raise ValueError('invalid rendered prompt')
+        prompt = append_force(prompt, force, encode_text)
     except (ValueError, TypeError, RecursionError):
         raise _BadRequest('Could not render prompt or read its image') from None
-    return prompt, images, bool(thinking and supports_thinking), callable_tools, deferred
+    return prompt, images, bool(thinking and supports_thinking), callable_tools, deferred, force
 
 
 def handle_count_tokens(handler, body, **options):
     try:
-        prompt, _, _, _, _ = _prepare(body, **options)
+        prompt, _, _, _, _, _ = _prepare(body, **options)
     except _BadRequest as exc:
         return handler._error(400, str(exc))
     return handler._json(200, {'input_tokens': len(prompt)})
 
 
 def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, decoder, token_bytes,
-                         end_tokens, stops, cancel, progress, metrics, row, stream=False):
+                         end_tokens, stops, cancel, progress, metrics, row, force=None, stream=False):
     """Translate the lifecycle stream through the upstream Anthropic event generator."""
     from serve.server import anthropic_events
 
@@ -88,7 +98,7 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
 
         def run(self, ids, thinking, tools, max_new, req, cancel, **unused):
             parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True,
-                                  deferred=deferred) if thinking or tools else None
+                                  deferred=deferred, stream_tools=True) if thinking or tools else None
             matcher = StopMatcher(stops)
             written = reasoning_tokens = 0
             finish = 'length'
@@ -112,6 +122,10 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
                 return events
 
             with session:
+                if force:
+                    for parsed in parser.feed(force):
+                        progress.event(parsed.kind, getattr(parsed.call, 'name', None))
+                        yield 'event', parsed
                 event = session.event()
                 arrival = time.perf_counter()
                 while event.kind not in ('done', 'cancelled'):
@@ -166,7 +180,7 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
 
 def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_prompt, render_thinking, render_tools,
                     picture_stager, picture_thinking, picture_tools, sampling_enabled, decoder_factory,
-                    token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout):
+                    token_bytes, end_tokens, metrics, progress_every_s, progress_out, request_timeout, encode_text=None):
     from .orin_shared_http import _Progress, _fit_output, _unsupported_chat_fields, serial_sampling
 
     if not ready():
@@ -183,7 +197,7 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
     if not isinstance(stops, list) or any(not isinstance(s, str) or not s for s in stops):
         return handler._error(400, 'Invalid stop_sequences')
     supported = {'model', 'messages', 'system', 'tools', 'thinking', 'max_tokens', 'stream', 'stop_sequences',
-                 'temperature', 'top_p', 'top_k'}
+                 'temperature', 'top_p', 'top_k', 'tool_choice'}
     if set(body) - supported:
         return handler._error(400, 'Unsupported request field')
     thinking = body.get('thinking')
@@ -201,10 +215,10 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
     if bad:
         return handler._error(400, 'Invalid sampling parameters')
     try:
-        prompt, images, enabled, tools, deferred = _prepare(
+        prompt, images, enabled, tools, deferred, force = _prepare(
             body, model=model, render_prompt=render_prompt, render_thinking=render_thinking,
             render_tools=render_tools, picture_stager=picture_stager, picture_thinking=picture_thinking,
-            picture_tools=picture_tools)
+            picture_tools=picture_tools, generation=True, encode_text=encode_text)
     except _BadRequest as exc:
         return handler._error(400, str(exc))
     maximum = _fit_output(len(prompt), maximum)
@@ -237,7 +251,7 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
             events = _iter_message_events(session=session, prompt=prompt, model=model, thinking=enabled, tools=tools,
                                           deferred=deferred, decoder=decoder, token_bytes=token_bytes,
                                           end_tokens=end_tokens, stops=stops, cancel=cancel, progress=progress,
-                                          metrics=metrics, row=row, stream=stream)
+                                          metrics=metrics, row=row, force=force, stream=stream)
             if stream:
                 if cancel.is_set():
                     raise _Disconnected()
