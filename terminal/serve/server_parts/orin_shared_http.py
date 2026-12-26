@@ -513,7 +513,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     """
     if not isinstance(model, str) or not model:
         raise ValueError('model required')
-    secret = ('Bearer ' + api_key).encode('ascii') if api_key else None
+    secret = api_key.encode('ascii') if api_key else None
     origins = tuple(cors_origins or ())
     end = frozenset(eos_ids)
     metrics = metrics or OrinMetrics(
@@ -625,8 +625,14 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             if secret is None:
                 return True
             headers = self.headers.get_all('Authorization') or []
-            if len(headers) == 1 and secrets.compare_digest(headers[0].encode('latin1'), secret):
-                return True
+            keys = self.headers.get_all('x-api-key') or []
+            # As upstream, a Bearer credential takes precedence over x-api-key.  Reject duplicate
+            # credential headers rather than letting an intermediary choose a different value.
+            if len(headers) <= 1 and len(keys) <= 1:
+                auth = headers[0] if headers else ''
+                given = auth[7:].strip() if auth.lower().startswith('bearer ') else (keys[0] if keys else '')
+                if secrets.compare_digest(given.encode('latin1'), secret):
+                    return True
             self._error(401, 'Unauthorized', 'authentication_error')
             return False
 

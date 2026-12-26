@@ -464,6 +464,31 @@ def test_auth_header_bounds_and_unsupported_sampling(serving):
     response.read(); conn.close()
 
 
+@pytest.mark.parametrize('headers, status', [
+    ({'x-api-key': 'secret'}, 200),
+    ({'x-api-key': 'wrong'}, 401),
+    ({'Authorization': 'bearer secret'}, 200),
+    ({'Authorization': 'Bearer wrong', 'x-api-key': 'secret'}, 401),
+    ({'Authorization': 'Basic ignored', 'x-api-key': 'secret'}, 200),
+])
+def test_api_key_header_compatibility(serving, headers, status):
+    server, _ = serving
+    assert request(server, 'GET', '/v1/models', auth=False, headers=headers)[0] == status
+
+
+def test_duplicate_api_keys_are_rejected(serving):
+    server, _ = serving
+    conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+    conn.putrequest('GET', '/v1/models')
+    conn.putheader('x-api-key', 'wrong')
+    conn.putheader('x-api-key', 'secret')
+    conn.endheaders()
+    response = conn.getresponse()
+    assert response.status == 401
+    response.read()
+    conn.close()
+
+
 def test_webui_payload_streaming_usage_and_empty_tools(serving):
     server, wire = serving
     body = payload(model='test-model', stream=True, stream_options={'include_usage': True}, user='client',
