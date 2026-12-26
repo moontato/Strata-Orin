@@ -596,6 +596,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
         def _error(self, status, message, kind='invalid_request_error'):
             from serve.server_parts.base import V1_V1_ALIASES
             path = urlsplit(self.path).path.rstrip('/')
+            if path == '/v1/responses' or path.startswith('/v1/responses/'):
+                from serve.responses import error_body
+                return self._json(status, error_body(message, kind))
             if V1_V1_ALIASES.get(path, path) in ('/v1/messages', '/v1/messages/count_tokens'):
                 from serve.server_parts.http_api import anthropic_error_type
                 return self._json(status, {'type': 'error', 'error': {
@@ -664,6 +667,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # than quietly following serve.
                 if not self._authorized():
                     return
+                if path.startswith('/v1/responses/'):
+                    from .orin_shared_responses import stateless_not_found
+                    return stateless_not_found(self)
                 if path == '/api/health':
                     self._json(200, metrics.health())
                 elif path == '/metrics':
@@ -709,6 +715,17 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             except OSError:
                 self.close_connection = True
 
+        def do_DELETE(self):
+            path = urlsplit(self.path).path.rstrip('/')
+            if not path.startswith('/v1/responses/'):
+                return self.send_error(501, "Unsupported method ('DELETE')")
+            try:
+                if self._authorized():
+                    from .orin_shared_responses import stateless_not_found
+                    return stateless_not_found(self)
+            except OSError:
+                self.close_connection = True
+
         @contextmanager
         def _watch(self):
             # The listener bounds handler count, so the disconnect watchers are
@@ -749,6 +766,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 from serve.server_parts.base import V1_V1_ALIASES
                 path = urlsplit(self.path).path.rstrip('/')
                 path = V1_V1_ALIASES.get(path, path)
+                if path.startswith('/v1/responses/'):
+                    from .orin_shared_responses import stateless_not_found
+                    return stateless_not_found(self)
                 # Counting needs only the loaded renderer, not a ready engine or a lifecycle owner.
                 if path != '/v1/messages/count_tokens' and not ready():
                     return self._error(503, 'Engine unavailable', 'server_error')
@@ -765,6 +785,16 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                picture_stager=picture_stager, picture_thinking=picture_thinking,
                                                picture_tools=picture_tools)
                 with self._watch() as cancel:
+                    if path == '/v1/responses':
+                        from .orin_shared_responses import handle_responses
+                        return handle_responses(self, body, lifecycle=lifecycle, ready=ready, cancel=cancel, model=model,
+                                                render_prompt=render_prompt, render_thinking=render_thinking,
+                                                render_tools=render_tools, picture_stager=picture_stager,
+                                                picture_thinking=picture_thinking, picture_tools=picture_tools,
+                                                sampling_enabled=sampling_open, decoder_factory=decoder_factory,
+                                                token_bytes=token_bytes, end_tokens=end, metrics=metrics,
+                                                progress_every_s=progress_every_s, progress_out=progress_out,
+                                                request_timeout=request_timeout)
                     if path == '/v1/messages':
                         from .orin_shared_messages import handle_messages
                         return handle_messages(self, body, lifecycle=lifecycle, ready=ready, cancel=cancel, model=model,
