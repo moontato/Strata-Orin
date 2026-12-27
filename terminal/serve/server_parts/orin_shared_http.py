@@ -31,12 +31,56 @@ _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_com
             'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
             'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
-            'verbosity', 'response_format', 'logit_bias'} | set(BUDGET_FIELDS)
+            'verbosity', 'response_format', 'logit_bias', 'logprobs', 'top_logprobs'} | set(BUDGET_FIELDS)
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
                        'frequency_penalty', 'presence_penalty'}
 _MAX_OUTPUT = MAX_OUTPUT_TOKENS        # the owner's whole capacity; the prompt's cells come off per request below
+
+
+class _LogprobText:
+    """Match token-backed text to parser output without attributing a partial token to a stop cut."""
+    def __init__(self, token_bytes):
+        self.raw = token_bytes
+        self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self.pending = []
+
+    def add(self, token, clause):
+        raw = self.raw(token)
+        text = self.decoder.decode(raw, final=False)
+        entry = None
+        if clause is not None and clause != 'nan':
+            parts = clause.split(' ')
+            entry = {'token': text, 'logprob': float(parts[0]), 'bytes': list(raw), 'top_logprobs': []}
+            for pair in parts[1:]:
+                ident, value = pair.split(':')
+                alt = self.raw(int(ident))
+                entry['top_logprobs'].append({'token': alt.decode('utf-8', 'replace'),
+                                              'logprob': float(value), 'bytes': list(alt)})
+        self.pending.append((text, entry))
+
+    def take(self, text):
+        if not text:
+            return []
+        joined = ''.join(piece for piece, _ in self.pending)
+        start = joined.find(text)
+        if start < 0:
+            return []
+        end = start + len(text)
+        result, rest, offset = [], [], 0
+        for piece, entry in self.pending:
+            stop = offset + len(piece)
+            if entry is not None and offset >= start and stop <= end and (stop > start or not piece):
+                result.append(entry)
+            if stop > end:
+                if offset < end:
+                    rest.append((piece[end - offset:], None))
+                else:
+                    rest.append((piece, entry))
+            offset = stop
+        self.pending = rest
+        return result
 
 
 def _fit_output(prompt_tokens, max_new):
@@ -300,7 +344,7 @@ def _valid_stop(value):
 # as far as its type and then drops it - it does not act on any of them - exactly as it already drops `user`,
 # `chat_id`, `session_id`, `message_id` and `metadata`.  They are type-checked because a value that means something
 # somewhere else (`store: "false"`, `verbosity: 3`) has to be refused rather than read as something else. Structured
-# `response_format` and `logit_bias` are supported; `logprobs`, `top_logprobs`, and names outside _ALLOWED stay refused.
+# `response_format`, `logit_bias` and chat logprobs are supported; names outside _ALLOWED stay refused.
 _BOOL_OR_NONE = ('store',)
 _STR_OR_NONE = ('service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'verbosity')
 # `include_obfuscation` is the SDK-side scrambling of the final usage chunk; this lane's usage chunk has never been
@@ -1055,6 +1099,15 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, str(exc))
             if bias and (not sampling_open or not bias_supported):
                 return self._error(400, 'logit_bias requires --orin-shared-sampling and a supporting shared-KV lane')
+            requested_lp = body.get('logprobs')
+            top_lp = body.get('top_logprobs')
+            if requested_lp is not None and type(requested_lp) is not bool:
+                return self._error(400, 'logprobs must be a boolean')
+            if top_lp is not None and (type(top_lp) is not int or not 0 <= top_lp <= 20 or requested_lp is not True):
+                return self._error(400, 'top_logprobs requires logprobs=true and must be an integer from 0 to 20')
+            lp_k = (top_lp if top_lp is not None else 0) if requested_lp is True else None
+            if lp_k is not None and not getattr(lifecycle, 'supports_logprobs', False):
+                return self._error(400, 'logprobs is unavailable on this serving lane')
             # The shared wire cannot inject an opening after thinking; forced calls skip thinking for this turn.
             from .orin_shared_tools import select_tools, append_force
             budget = budget_of(body)
@@ -1152,6 +1205,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                'collect': lease is not None, 'images': images, 'sampling': wanted}
                 if bias:
                     run_options['logit_bias'] = bias
+                if lp_k is not None:
+                    run_options['logprobs'] = lp_k
                 session = lifecycle.run(lease, prompt, max_new, **run_options)
             except Refused as exc:
                 # A run the engine never accepted: not a finished request, and not in the totals.
@@ -1194,6 +1249,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             first_done = None
             wrapped = False
             answer, reasoning, calls = [], [], []
+            lp_text = _LogprobText(token_bytes) if lp_k is not None else None
+            lp_entries = {'content': [], 'reasoning_content': []}
             streamed_calls = {}
             tool_seen = False
             finish = 'length'
@@ -1210,9 +1267,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             buffered = []
             buffering = stream and validator is not None
 
-            def chunk(delta, reason=None):
-                payload = {**common, 'object': 'chat.completion.chunk',
-                           'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+            def chunk(delta, reason=None, logprobs=None):
+                choice = {'index': 0, 'delta': delta, 'finish_reason': reason}
+                if logprobs:
+                    choice['logprobs'] = logprobs
+                payload = {**common, 'object': 'chat.completion.chunk', 'choices': [choice]}
                 if include_usage:
                     payload['usage'] = None
                 if buffering:
@@ -1227,8 +1286,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if parsed.kind in ('content', 'reasoning') and parsed.text:
                         field = 'content' if parsed.kind == 'content' else 'reasoning_content'
                         (answer if parsed.kind == 'content' else reasoning).append(parsed.text)
+                        entries = lp_text.take(parsed.text) if lp_text else []
+                        lp_entries[field].extend(entries)
                         if stream:
-                            chunk({field: parsed.text})
+                            chunk({field: parsed.text}, logprobs={field: entries} if entries else None)
                     elif parsed.kind == 'tool_start':
                         tool_seen = True
                         index = len(streamed_calls)
@@ -1275,8 +1336,10 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     if text:
                         progress.event('content')
                         answer.append(text)
+                        entries = lp_text.take(text) if lp_text else []
+                        lp_entries['content'].extend(entries)
                         if stream:
-                            chunk({'content': text})
+                            chunk({'content': text}, logprobs={'content': entries} if entries else None)
                 else:
                     if text:
                         emit_events(parser.feed(text))
@@ -1344,6 +1407,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                 if parser is not None:
                                     reasoning_tokens += in_reasoning(parser)
                                 budget_control.count(parser)
+                                if lp_text:
+                                    lp_text.add(event.token, getattr(event, 'logprob', None))
                                 emit(decoder.decode(token_bytes(event.token), final=False))
                                 if parser is not None:
                                     # serve names the phase from the events this token produced and from the state it
@@ -1366,6 +1431,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                                 if stream:
                                                     row['generated'] = written
                                                 reasoning_tokens += in_reasoning(parser)
+                                                if lp_text:
+                                                    lp_text.add(token, None)
                                                 emit(decoder.decode(token_bytes(token), final=False))
                                                 if stop_hit:
                                                     break
@@ -1397,7 +1464,16 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                     else:
                         emit(decoder.decode(b'', final=True), final=True)
                 if validator is not None and not calls and (not stream or not tool_seen):
-                    answer[:] = [validated_json(''.join(answer), validator, finish)]
+                    raw_answer = ''.join(answer)
+                    content = validated_json(raw_answer, validator, finish)
+                    structured_lp = None
+                    if lp_text:
+                        from .openai_api import _structured_logprobs
+                        content, structured_lp = _structured_logprobs(
+                            {'message': {'content': raw_answer}, 'logprobs': lp_entries}, content)
+                        lp_entries = {'content': (structured_lp or {}).get('content', []),
+                                      'reasoning_content': (structured_lp or {}).get('reasoning_content', [])}
+                    answer[:] = [content]
                     if stream:
                         buffering = False
                         buffered.clear()
@@ -1405,7 +1481,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         delta = {'content': answer[0]}
                         if reasoning:
                             delta['reasoning_content'] = ''.join(reasoning)
-                        chunk(delta)
+                        chunk(delta, logprobs=structured_lp)
                 report = first_done or event
                 generated = written if wrapped else event.generated
                 progress.done(generated, finish, False)
@@ -1472,8 +1548,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         message['reasoning_content'] = ''.join(reasoning)
                     if calls:
                         message['tool_calls'] = calls
-                    body = {**common, 'object': 'chat.completion', 'choices': [{'index': 0,
-                               'message': message, 'finish_reason': finish}], 'usage': usage}
+                    choice = {'index': 0, 'message': message, 'finish_reason': finish}
+                    if lp_text and any(lp_entries.values()):
+                        choice['logprobs'] = {'content': lp_entries['content'], 'refusal': None}
+                        if lp_entries['reasoning_content']:
+                            choice['logprobs']['reasoning_content'] = lp_entries['reasoning_content']
+                    body = {**common, 'object': 'chat.completion', 'choices': [choice], 'usage': usage}
                     if timings:
                         body['timings'] = timings     # openai_api.openai_collect answers with it the same way
                     self._json(200, body)

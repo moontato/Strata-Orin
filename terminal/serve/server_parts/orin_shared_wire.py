@@ -10,6 +10,7 @@ caller. On any wire error the child is killed and this client cannot be reused.
 
 import math
 import os
+import re
 import select
 import subprocess
 import threading
@@ -35,7 +36,9 @@ OWNER_CELLS = 262144
 # taken here, and a prompt of OWNER_CELLS - 1 keeps the one token of room it is owed.
 MAX_OUTPUT_TOKENS = OWNER_CELLS
 _MAX_FRAME = 128
+_MAX_LP_FRAME = 1024
 _ERRORS = frozenset(("stale", "prefix", "capacity", "invalid_request"))
+_LP_NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
 
 
 class WireError(RuntimeError):
@@ -93,6 +96,7 @@ class Event:
     reused: int | None = None
     generated: int | None = None
     occupied: int | None = None
+    logprob: str | None = None
 
 
 # Sampling one lease's next run draws with: the same ten numbers, in the same order and with the same ranges, as the
@@ -152,6 +156,8 @@ class _Lease:
         self._bias_tainted = False
         self._sampling_pending = False
         self._sampling_tainted = False
+        self._lp_pending = False
+        self._lp_tainted = False
 
     @property
     def slot(self):
@@ -232,13 +238,13 @@ class Client:
                 self._fail("wire write failed")
             data = data[count:]
 
-    def _read(self, deadline):
+    def _read(self, deadline, limit=_MAX_FRAME):
         while b"\n" not in self._buffer:
-            if len(self._buffer) > _MAX_FRAME:
+            if len(self._buffer) > limit:
                 self._fail("oversized wire frame")
             self._wait(self._out, False, deadline)
             try:
-                chunk = os.read(self._out, _MAX_FRAME + 1 - len(self._buffer))
+                chunk = os.read(self._out, limit + 1 - len(self._buffer))
             except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
@@ -247,7 +253,7 @@ class Client:
                 self._fail("wire EOF")
             self._buffer += chunk
         line, self._buffer = self._buffer.split(b"\n", 1)
-        if len(line) > _MAX_FRAME:
+        if len(line) > limit:
             self._fail("oversized wire frame")
         try:
             return line.decode("ascii")
@@ -392,7 +398,20 @@ class Client:
         lease._bias_pending = True
         lease._bias_tainted = False
 
-    def run(self, lease, prompt, max_new, timeout, sampling=None, logit_bias=None):
+    def _send_logprobs(self, lease, top_k, deadline):
+        if type(top_k) is not int or not 0 <= top_k <= 20:
+            raise ValueError('invalid logprobs top_k')
+        suffix = f'{lease._slot} {lease._generation}'
+        self._write(f'S_LP {suffix} {top_k}', deadline)
+        reply = self._read(deadline)
+        if reply.startswith('S_ERR ') and reply[6:] in _ERRORS:
+            raise Refused(reply[6:])
+        if reply != f'S_LP {suffix}':
+            self._fail('invalid logprobs configuration frame')
+        lease._lp_pending = True
+        lease._lp_tainted = False
+
+    def run(self, lease, prompt, max_new, timeout, sampling=None, logit_bias=None, logprobs=None):
         deadline = self._enter(timeout)
         try:
             self._expect_idle()
@@ -406,30 +425,42 @@ class Client:
             if any(type(t) is not int or not 0 <= t < self._vocab_size for t in prompt):
                 raise ValueError("invalid prompt token")
             clause = bias_clause(logit_bias, self._vocab_size)
-            if (not clause and lease._bias_tainted) or (sampling is None and lease._sampling_tainted):
+            if logprobs is not None and (type(logprobs) is not int or not 0 <= logprobs <= 20):
+                raise ValueError('invalid logprobs top_k')
+            if ((not clause and lease._bias_tainted) or (sampling is None and lease._sampling_tainted)
+                    or (logprobs is None and lease._lp_tainted)):
                 # Refused preflight does not consume frames already installed on the owner.
                 raise Refused('invalid_request')
-            if sampling is not None:
-                # S_CFG first, then S_RUN: the frame names the lease's next run, and the run's own frames are
-                # untouched.  No sampling argument writes no frame at all.
-                self._send_sampling(lease, sampling, deadline)
-            if clause:
-                self._send_logit_bias(lease, logit_bias, deadline, clause=clause)
-            suffix = f"{lease._slot} {lease._generation}"
-            self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
-            reply = self._read(deadline)
-            if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
-                lease._bias_tainted = lease._bias_pending
-                if lease._bias_pending:
+            try:
+                if sampling is not None:
+                    self._send_sampling(lease, sampling, deadline)
+                if clause:
+                    self._send_logit_bias(lease, logit_bias, deadline, clause=clause)
+                if logprobs is not None:
+                    self._send_logprobs(lease, logprobs, deadline)
+                suffix = f"{lease._slot} {lease._generation}"
+                self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
+                reply = self._read(deadline)
+                if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+                    lease._bias_tainted = lease._bias_pending
+                    if lease._bias_pending:
+                        lease._sampling_tainted = lease._sampling_pending
+                    raise Refused(reply[6:])
+            except Refused:
+                if logprobs is not None or lease._lp_pending:
+                    lease._lp_tainted = lease._lp_pending
+                    lease._bias_tainted = lease._bias_pending
                     lease._sampling_tainted = lease._sampling_pending
-                raise Refused(reply[6:])
+                raise
             if reply != "S_ACCEPT " + suffix:
                 self._fail("invalid acceptance frame")
             lease._bias_pending = False
             lease._bias_tainted = False
             lease._sampling_pending = False
             lease._sampling_tainted = False
-            cursor = Run(self, lease, len(prompt), max_new)
+            lease._lp_pending = False
+            lease._lp_tainted = False
+            cursor = Run(self, lease, len(prompt), max_new, logprobs)
             self._run = cursor
             return cursor
         finally:
@@ -499,9 +530,10 @@ class Run:
     on timeout the transport fails closed. Never abandon an active cursor.
     """
 
-    def __init__(self, client, lease, prompt, max_new):
+    def __init__(self, client, lease, prompt, max_new, logprobs=None):
         self._client, self._lease = client, lease
         self._prompt, self._max_new = prompt, max_new
+        self._logprobs = logprobs
         # This run's clock, started the moment S_ACCEPT came back: the engine reads the prompt's fresh cells from
         # here on, and it is the only start point the serving route can see.  Every timing this lane reports -
         # prefill up to the first generated token, decode from that token to S_DONE - is measured from this instant.
@@ -566,7 +598,28 @@ class Run:
             self._started_tokens = True
             self._generated += 1
             self._pending = "token"
-            return Event("token", token=token)
+            clause = None
+            if self._logprobs is not None:
+                line = c._read(deadline, _MAX_LP_FRAME)
+                prefix = 'S_LP ' + ' '.join(suffix) + ' '
+                if not line.startswith(prefix):
+                    c._fail('mismatched logprobs frame')
+                clause = line[len(prefix):]
+                fields_lp = clause.split(' ')
+                try:
+                    if clause != 'nan':
+                        if (not _LP_NUMBER.fullmatch(fields_lp[0]) or not math.isfinite(float(fields_lp[0]))
+                                or len(fields_lp) - 1 > self._logprobs):
+                            raise ValueError
+                        for pair in fields_lp[1:]:
+                            ident, separator, number = pair.partition(':')
+                            if (not separator or not ident.isascii() or not ident.isdigit() or len(ident) > 10 or
+                                    int(ident) >= c._vocab_size or not _LP_NUMBER.fullmatch(number) or
+                                    not math.isfinite(float(number))):
+                                raise ValueError
+                except (ValueError, OverflowError):
+                    c._fail('invalid logprobs clause')
+            return Event("token", token=token, logprob=clause)
         if kind == "S_DONE" and len(fields) == 7 and previous == "token" and (action == "finish" or (action == "next" and self._generated == self._max_new)):
             prompt, reused, generated, occupied = [c._number(x, 0, OWNER_CELLS) for x in fields[3:]]
             min_polls = 2 if reused < prompt else 1

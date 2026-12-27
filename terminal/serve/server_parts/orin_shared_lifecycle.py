@@ -118,6 +118,12 @@ class Lifecycle:
                 inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         except (TypeError, ValueError, AttributeError):
             self.supports_logit_bias = False
+        try:
+            parameter = inspect.signature(client.run).parameters.get('logprobs')
+            self.supports_logprobs = parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        except (TypeError, ValueError, AttributeError):
+            self.supports_logprobs = False
         self._limit = queue_limit
         self._prefix = prefix_cache
         self._prefix_min = prefix_min_cells
@@ -451,7 +457,7 @@ class Lifecycle:
         return self._submit(op, timeout)
 
     def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False, images=None,
-            sampling=None, logit_bias=None):
+            sampling=None, logit_bias=None, logprobs=None):
         """Preflight a run on the worker and return once accepted.
 
         `prepare(record)` runs on the worker with this lease's retained history (or
@@ -483,6 +489,10 @@ class Lifecycle:
         answered 409 because of this process's own choice of owner.  A stateless run that ends cleanly is kept; one
         that is cancelled is not.
         """
+        if logprobs is not None and (type(logprobs) is not int or not 0 <= logprobs <= 20):
+            raise ValueError('invalid logprobs top_k')
+        if logprobs is not None and not self.supports_logprobs:
+            raise Refused('invalid_request')
         run_bias = normalize_logit_bias(logit_bias, getattr(self._client, '_vocab_size', None))
         if run_bias and not self.supports_logit_bias:
             raise Refused('invalid_request')
@@ -545,6 +555,8 @@ class Lifecycle:
                         kwargs['sampling'] = run_sampling
                     if run_bias:
                         kwargs['logit_bias'] = run_bias
+                    if logprobs is not None:
+                        kwargs['logprobs'] = logprobs
                     cursor = self._client.run(wire, chosen, limit, self._io, **kwargs)
                 except Refused as exc:
                     if exc.reason == 'stale':
@@ -593,7 +605,7 @@ class Lifecycle:
             session.submitted_cells = len(chosen)
             task.reply.put((True, session))
             session._serve(cursor, key, ephemeral, task.cancel, (collect or cached) and not ephemeral, cached,
-                           chosen, run_images, run_sampling, run_bias)
+                           chosen, run_images, run_sampling, run_bias, logprobs)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -800,7 +812,7 @@ class _Session:
         return self._key
 
     def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False, prompt=None, images=None,
-               sampling=None, logit_bias=None):
+               sampling=None, logit_bias=None, logprobs=None):
         current_prompt = list(prompt)
         pass_tokens = []             # even ephemeral runs need their exact generated prefix for continuation
         if cached:
@@ -841,6 +853,8 @@ class _Session:
                             kwargs['sampling'] = sampling
                         if logit_bias:
                             kwargs['logit_bias'] = logit_bias
+                        if logprobs is not None:
+                            kwargs['logprobs'] = logprobs
                         cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io, **kwargs)
                         current_prompt, pass_tokens = next_prompt, []
                         if collect and self._tokens is not None:
