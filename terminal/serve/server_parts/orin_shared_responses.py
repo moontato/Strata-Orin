@@ -8,7 +8,7 @@ from serve.frontend import Event, OutputParser, _has_image, tool_choice_of
 from serve.structured import StructuredOutputError, prepare_format, validated_json
 from .orin_shared_wire import Refused
 from .orin_shared_tools import append_force, select_tools
-from .orin_shared_reasoning import budget_of, reasoning
+from .orin_shared_reasoning import ThinkingBudget, budget_of, in_reasoning, reasoning, require_continuation_support
 
 
 class _Disconnected(Exception):
@@ -24,12 +24,16 @@ def stateless_not_found(handler):
 
 
 def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes, end_tokens,
-                          cancel, progress, metrics, row, validator=None, force=None, stream=False):
+                          cancel, progress, metrics, row, validator=None, force=None, stream=False,
+                          budget=None, maximum=0, encode_text=None):
     """Turn lifecycle tokens into Assembler events; no HTTP framing is done here."""
     yield from asm.start()
     parser = (OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True, stream_tools=True)
               if thinking or tools else None)
     lead = '' if thinking else None
+    budget_control = ThinkingBudget(budget, thinking, parser, encode_text, session)
+    first_done = None
+    wrapped = False
     written = reasoning_tokens = 0
     finish = 'length'
     first = None
@@ -73,11 +77,33 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
                     finish, action = 'stop', 'finish'
                 else:
                     if parser is not None:
-                        reasoning_tokens += bool(parser.state in ('reasoning', 'rcall') or
-                                                 getattr(parser, 'reasoning_now', False))
+                        reasoning_tokens += in_reasoning(parser)
+                    budget_control.count(parser)
                     yield from parse(decoder.decode(token_bytes(event.token), final=False))
                     if parser is not None:
                         progress.state(parser.state)
+                    wrap = budget_control.wrap(parser, decoder, written, maximum, held=bool(lead))
+                    if wrap is not None:
+                        extra, remaining = wrap
+                        if remaining < 1:
+                            action, finish = 'finish', 'length'
+                        else:
+                            wrapped = True
+                            for token in extra:
+                                written += 1
+                                if stream:
+                                    row['generated'] = written
+                                reasoning_tokens += in_reasoning(parser)
+                                yield from parse(decoder.decode(token_bytes(token), final=False))
+                            first_done, continued = session.continue_run(extra, remaining)
+                            progress.tick(written)
+                            arrival = time.perf_counter()
+                            if not continued:
+                                event, finish = first_done, 'length'
+                                break
+                            event = session.event()
+                            arrival = time.perf_counter()
+                            continue
             elif event.kind != 'poll':
                 raise RuntimeError('unexpected lifecycle event')
             progress.tick(written)
@@ -88,12 +114,14 @@ def _iter_response_events(*, asm, session, thinking, tools, decoder, token_bytes
         yield from parse(decoder.decode(b'', final=True), final=True)
     prompt_ms = None if first is None else (first - start) * 1000
     decode_ms = None if first is None else (arrival - first) * 1000
-    final_events = asm.finish({'finish': finish, 'prompt_tokens': event.prompt, 'reused': event.reused,
-                               'completion_tokens': event.generated, 'reasoning_tokens': reasoning_tokens},
+    report = first_done or event
+    generated = written if wrapped else event.generated
+    final_events = asm.finish({'finish': finish, 'prompt_tokens': report.prompt, 'reused': report.reused,
+                               'completion_tokens': generated, 'reasoning_tokens': reasoning_tokens},
                               lambda text, reason: validated_json(text, validator, reason))
-    progress.done(event.generated, finish, False)
-    metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
-                   generated=event.generated, reasoning_tokens=reasoning_tokens,
+    progress.done(generated, finish, False)
+    metrics.finish(row, finish=finish, prompt_tokens=report.prompt, reused=report.reused,
+                   generated=generated, reasoning_tokens=reasoning_tokens,
                    prompt_ms=prompt_ms, decode_ms=decode_ms,
                    first_engine_token_s=None if first is None else first - start,
                    unread=getattr(parser, 'unread', 0) or 0,
@@ -205,6 +233,10 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
         prompt = append_force(prompt, force, encode_text)
     except (ValueError, TypeError, RecursionError):
         return error(400, 'Could not render prompt or read its image', param='input')
+    try:
+        require_continuation_support(lifecycle, thinking, budget_of(body), encode_text)
+    except ValueError as exc:
+        return error(400, str(exc), param='reasoning_budget_tokens')
     requested = body.get('max_output_tokens')
     maximum = _MAX_OUTPUT if requested is None or requested <= 0 else int(requested)
     maximum = _fit_output(len(prompt), maximum)
@@ -238,7 +270,8 @@ def handle_responses(handler, body, *, lifecycle, ready, cancel, model, render_p
             events = _iter_response_events(asm=asm, session=session, thinking=thinking, tools=callable_tools,
                                            decoder=decoder, token_bytes=token_bytes, end_tokens=end_tokens,
                                            cancel=cancel, progress=progress, metrics=metrics, row=row,
-                                           validator=validator, force=force, stream=stream)
+                                           validator=validator, force=force, stream=stream,
+                                           budget=budget_of(body), maximum=maximum, encode_text=encode_text)
             if stream:
                 if cancel.is_set():
                     raise _Disconnected()

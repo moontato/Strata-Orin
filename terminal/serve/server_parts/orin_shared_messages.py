@@ -8,7 +8,7 @@ from serve.server_parts.anthropic_api import anthropic_collect
 from serve.server_parts.core import StopMatcher
 from .orin_shared_wire import Refused
 from .orin_shared_tools import append_force, select_tools
-from .orin_shared_reasoning import BUDGET_FIELDS, budget_of, reasoning
+from .orin_shared_reasoning import BUDGET_FIELDS, ThinkingBudget, budget_of, in_reasoning, reasoning, require_continuation_support
 
 
 class _BadRequest(ValueError):
@@ -109,7 +109,8 @@ def handle_count_tokens(handler, body, **options):
 
 
 def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, decoder, token_bytes,
-                         end_tokens, stops, cancel, progress, metrics, row, force=None, stream=False):
+                         end_tokens, stops, cancel, progress, metrics, row, force=None, stream=False,
+                         budget=None, maximum=0, encode_text=None):
     """Translate the lifecycle stream through the upstream Anthropic event generator."""
     from serve.server import anthropic_events
 
@@ -121,6 +122,9 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
             parser = OutputParser(thinking=thinking, tools=tools, declared_only=True, recover=True,
                                   deferred=deferred, stream_tools=True) if thinking or tools else None
             matcher = StopMatcher(stops)
+            budget_control = ThinkingBudget(budget, thinking, parser, encode_text, session)
+            first_done = None
+            wrapped = False
             written = reasoning_tokens = 0
             finish = 'length'
             start = session.started_at if session.started_at is not None else time.perf_counter()
@@ -165,8 +169,8 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
                             action, finish = 'finish', 'stop'
                         else:
                             if parser is not None:
-                                reasoning_tokens += bool(parser.state in ('reasoning', 'rcall') or
-                                                         getattr(parser, 'reasoning_now', False))
+                                reasoning_tokens += in_reasoning(parser)
+                            budget_control.count(parser)
                             text = matcher.push(decoder.decode(token_bytes(event.token), final=False))
                             for parsed in parse(text):
                                 yield 'event', parsed
@@ -174,6 +178,37 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
                                 progress.state(parser.state)
                             if matcher.hit is not None:
                                 action, finish = 'finish', 'stop'
+                            else:
+                                wrap = budget_control.wrap(parser, decoder, written, maximum,
+                                                           held=bool(lead or matcher.held))
+                                if wrap is not None:
+                                    extra, remaining = wrap
+                                    if remaining < 1:
+                                        action, finish = 'finish', 'length'
+                                    else:
+                                        wrapped = True
+                                        for token in extra:
+                                            written += 1
+                                            if stream:
+                                                row['generated'] = written
+                                            reasoning_tokens += in_reasoning(parser)
+                                            text = matcher.push(decoder.decode(token_bytes(token), final=False))
+                                            for parsed in parse(text):
+                                                yield 'event', parsed
+                                            if matcher.hit is not None:
+                                                break
+                                        if matcher.hit is not None:
+                                            action, finish = 'finish', 'stop'
+                                        else:
+                                            first_done, continued = session.continue_run(extra, remaining)
+                                            progress.tick(written)
+                                            arrival = time.perf_counter()
+                                            if not continued:
+                                                event, finish = first_done, 'length'
+                                                break
+                                            event = session.event()
+                                            arrival = time.perf_counter()
+                                            continue
                     elif event.kind != 'poll':
                         raise RuntimeError('unexpected lifecycle event')
                     progress.tick(written)
@@ -186,15 +221,17 @@ def _iter_message_events(*, session, prompt, model, thinking, tools, deferred, d
                     yield 'event', parsed
             prompt_ms = None if first is None else (first - start) * 1000
             decode_ms = None if first is None else (arrival - first) * 1000
-            progress.done(event.generated, finish, False)
-            metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
-                           generated=event.generated, reasoning_tokens=reasoning_tokens,
+            report = first_done or event
+            generated = written if wrapped else event.generated
+            progress.done(generated, finish, False)
+            metrics.finish(row, finish=finish, prompt_tokens=report.prompt, reused=report.reused,
+                           generated=generated, reasoning_tokens=reasoning_tokens,
                            prompt_ms=prompt_ms, decode_ms=decode_ms,
                            first_engine_token_s=None if first is None else first - start,
                            unread=getattr(parser, 'unread', 0) or 0,
                            args_repaired=len(getattr(parser, 'notes', None) or ()))
-            yield 'done', {'finish': finish, 'stop_sequence': matcher.hit, 'prompt_tokens': event.prompt,
-                           'reused': event.reused, 'completion_tokens': event.generated}
+            yield 'done', {'finish': finish, 'stop_sequence': matcher.hit, 'prompt_tokens': report.prompt,
+                           'reused': report.reused, 'completion_tokens': generated}
 
     yield from anthropic_events(Service(), {}, prompt, thinking, tools, 0, cancel, deferred=deferred)
 
@@ -240,6 +277,10 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
             generation=True, encode_text=encode_text)
     except _BadRequest as exc:
         return handler._error(400, str(exc))
+    try:
+        require_continuation_support(lifecycle, enabled, budget_of(body, body.get('thinking')), encode_text)
+    except ValueError as exc:
+        return handler._error(400, str(exc))
     maximum = _fit_output(len(prompt), maximum)
     if maximum is None:
         return handler._error(413, 'Request exceeds available context capacity')
@@ -270,7 +311,9 @@ def handle_messages(handler, body, *, lifecycle, ready, cancel, model, render_pr
             events = _iter_message_events(session=session, prompt=prompt, model=model, thinking=enabled, tools=tools,
                                           deferred=deferred, decoder=decoder, token_bytes=token_bytes,
                                           end_tokens=end_tokens, stops=stops, cancel=cancel, progress=progress,
-                                          metrics=metrics, row=row, force=force, stream=stream)
+                                          metrics=metrics, row=row, force=force, stream=stream,
+                                          budget=budget_of(body, body.get('thinking')), maximum=maximum,
+                                          encode_text=encode_text)
             if stream:
                 if cancel.is_set():
                     raise _Disconnected()

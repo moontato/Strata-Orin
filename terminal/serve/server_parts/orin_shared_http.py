@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
 from .orin_shared_metrics import OrinMetrics
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
-from .orin_shared_reasoning import BUDGET_FIELDS, budget_of, reasoning as resolve_reasoning
+from .orin_shared_reasoning import (BUDGET_FIELDS, ThinkingBudget, budget_of, in_reasoning,
+                                    reasoning as resolve_reasoning, require_continuation_support)
 
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
@@ -497,8 +498,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     conversation that carries pictures, encodes them, and stages what the engine reads.  With no stager the route
     is text-only and a request carrying a picture is refused by name, exactly as before.
 
-    `encode_text` encodes a forced tool opening. Without it forced calls are refused before admission. This shared-KV
-    lane cannot inject tokens after thinking, so forced tool calls skip thinking for that turn.
+    `encode_text` encodes forced tool openings and thinking-budget wrap-ups. Without it forced calls are refused before
+    admission, and budgets only steer reasoning effort. Forced tool calls still skip thinking for that turn.
 
     `sampling` says the engine was started with --orin-shared-sampling, so a run may be given its own S_CFG frame.
     Left False (the default), every sampling control in a request is validated and then ignored and no frame is sent:
@@ -1038,7 +1039,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 return self._error(400, 'Unsupported chat request field')
             # The shared wire cannot inject an opening after thinking; forced calls skip thinking for this turn.
             from .orin_shared_tools import select_tools, append_force
-            thinking, effort = resolve_reasoning(body.get('reasoning_effort'), budget_of(body))
+            budget = budget_of(body)
+            thinking, effort = resolve_reasoning(body.get('reasoning_effort'), budget)
             tools = body.get('tools') or []
             schemas = [tool['function'] for tool in tools]
             schemas, _, force = select_tools(body.get('tool_choice'), schemas)
@@ -1087,6 +1089,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             except (ValueError, RecursionError):
                 return self._error(400, 'Could not render prompt' if not pictures else
                                    'Could not read this request\'s prompt or its image')
+            try:
+                require_continuation_support(lifecycle, thinking and (picture_thinking if pictures else render_thinking),
+                                             budget, encode_text)
+            except ValueError as exc:
+                return self._error(400, str(exc))
             # The room is what this render left, in the owner's cells: text and picture prompts are both counted here
             # because the picture tokens are cells too.  A lease's continuation can compose a longer prompt on the
             # worker (below), and the wire's own `prompt + max_new <= OWNER_CELLS` check with it stays the last word -
@@ -1159,6 +1166,13 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             parser = (OutputParser(thinking=thinking and (picture_thinking if pictures else render_thinking),
                                    tools=schemas, declared_only=True, recover=True, stream_tools=True)
                       if thinking or tools else None)
+            budget_control = ThinkingBudget(budget, thinking and (picture_thinking if pictures else render_thinking),
+                                            parser, encode_text, session)
+            # A named lease may have submitted a longer prompt than the route rendered.
+            submitted_cells = getattr(session, 'submitted_cells', None)
+            effective_max = min(max_new, OWNER_CELLS - submitted_cells) if submitted_cells else max_new
+            first_done = None
+            wrapped = False
             answer, reasoning, calls = [], [], []
             streamed_calls = {}
             tool_seen = False
@@ -1308,8 +1322,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                     finish = 'stop'
                             else:
                                 if parser is not None:
-                                    reasoning_tokens += (parser.state in ('reasoning', 'rcall')
-                                                         or getattr(parser, 'reasoning_now', False))
+                                    reasoning_tokens += in_reasoning(parser)
+                                budget_control.count(parser)
                                 emit(decoder.decode(token_bytes(event.token), final=False))
                                 if parser is not None:
                                     # serve names the phase from the events this token produced and from the state it
@@ -1318,6 +1332,35 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                                     progress.state(parser.state)
                                 if stop_hit:
                                     action = 'finish'
+                                else:
+                                    wrap = budget_control.wrap(parser, decoder, written, effective_max,
+                                                               held=bool(lead or stop_buffer))
+                                    if wrap is not None:
+                                        extra, remaining = wrap
+                                        if remaining < 1:
+                                            action, finish = 'finish', 'length'
+                                        else:
+                                            wrapped = True
+                                            for token in extra:
+                                                written += 1
+                                                if stream:
+                                                    row['generated'] = written
+                                                reasoning_tokens += in_reasoning(parser)
+                                                emit(decoder.decode(token_bytes(token), final=False))
+                                                if stop_hit:
+                                                    break
+                                            if stop_hit:
+                                                action = 'finish'
+                                            else:
+                                                first_done, continued = session.continue_run(extra, remaining)
+                                                progress.tick(written)
+                                                arrival = time.perf_counter()
+                                                if not continued:
+                                                    event, finish = first_done, 'length'
+                                                    break
+                                                event = session.event()
+                                                arrival = time.perf_counter()
+                                                continue
                         elif event.kind != 'poll':
                             raise RuntimeError('unexpected lifecycle event')
                         # One line per step at serve's cadence: for a prefill chunk (S_POLL) the reading line, for a
@@ -1343,7 +1386,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                         if reasoning:
                             delta['reasoning_content'] = ''.join(reasoning)
                         chunk(delta)
-                progress.done(event.generated, finish, False)
+                report = first_done or event
+                generated = written if wrapped else event.generated
+                progress.done(generated, finish, False)
                 if (lease is not None and continuation is not None and not thinking and not tools and not stops
                         and validator is None):
                     # Thinking turns use a different template prefix. Do not publish continuation records for them;
@@ -1363,9 +1408,9 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # prompt the owner's session already held (S_DONE's reused field), the tokens written while thinking,
                 # and llama.cpp's timings, built by the same helper serve's own route calls
                 # (serve.server_parts.core.request_timings) from the run's clock and the wire's counters.
-                usage = {'prompt_tokens': event.prompt, 'completion_tokens': event.generated,
-                         'total_tokens': event.prompt + event.generated,
-                         'prompt_tokens_details': {'cached_tokens': event.reused or 0},
+                usage = {'prompt_tokens': report.prompt, 'completion_tokens': generated,
+                         'total_tokens': report.prompt + generated,
+                         'prompt_tokens_details': {'cached_tokens': report.reused or 0},
                          'completion_tokens_details': {'reasoning_tokens': reasoning_tokens}}
                 # The two spans this process measured, kept as measured and handed to both readers.  They used to
                 # be read back out of request_timings' reply, which names them llama.cpp's way (predicted_ms, not
@@ -1374,17 +1419,17 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 # the latency histogram saw a 0 s decode for every request.
                 prompt_ms = None if t_first is None else (t_first - t_start) * 1000.0
                 decode_ms = None if t_first is None else (arrival - t_first) * 1000.0
-                timings = request_timings(event.prompt, event.generated, {
+                timings = request_timings(report.prompt, generated, {
                     'prompt_ms': prompt_ms, 'decode_ms': decode_ms,
-                    'reused': event.reused, 'prompt_read': event.prompt - (event.reused or 0),
-                    'generated': event.generated, 'finish': finish}) if t_first is not None else None
+                    'reused': report.reused, 'prompt_read': report.prompt - (report.reused or 0),
+                    'generated': generated, 'finish': finish}) if t_first is not None else None
                 # This run's record: the cells the engine read and already held, the tokens it wrote, the tokens it
                 # wrote while thinking, the two spans the route's own clock measured, and what the parser had to read
                 # as text (parser.unread) or repair (parser.notes), which is what serve adds to its totals
                 # (server.py:7205, 7215).  Written before the reply leaves, so a client that drops the connection
                 # mid-write still leaves a finished request behind.
-                metrics.finish(row, finish=finish, prompt_tokens=event.prompt, reused=event.reused,
-                               generated=event.generated, reasoning_tokens=reasoning_tokens,
+                metrics.finish(row, finish=finish, prompt_tokens=report.prompt, reused=report.reused,
+                               generated=generated, reasoning_tokens=reasoning_tokens,
                                prompt_ms=prompt_ms, decode_ms=decode_ms,
                                first_engine_token_s=None if t_first is None else t_first - t_start, timings=timings,
                                unread=getattr(parser, 'unread', 0) or 0,
