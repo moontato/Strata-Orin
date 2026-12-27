@@ -16,6 +16,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from serve.logit_bias import normalize as normalize_logit_bias
+
 from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
 from .orin_shared_metrics import OrinMetrics
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
@@ -29,7 +31,7 @@ _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_com
             'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
             'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
-            'verbosity', 'response_format'} | set(BUDGET_FIELDS)
+            'verbosity', 'response_format', 'logit_bias'} | set(BUDGET_FIELDS)
 _BATCH_ALLOWED = {'model', 'requests'}
 _BATCH_ITEM_ALLOWED = {'messages', 'max_tokens', 'max_completion_tokens', 'strata_lease', 'seed', 'temperature',
                        'top_k', 'top_p', 'min_p', 'min_keep', 'penalty_last_n', 'repetition_penalty',
@@ -298,7 +300,7 @@ def _valid_stop(value):
 # as far as its type and then drops it - it does not act on any of them - exactly as it already drops `user`,
 # `chat_id`, `session_id`, `message_id` and `metadata`.  They are type-checked because a value that means something
 # somewhere else (`store: "false"`, `verbosity: 3`) has to be refused rather than read as something else. Structured
-# `response_format` is supported; `logprobs`, `top_logprobs`, `logit_bias`, and names outside _ALLOWED stay refused.
+# `response_format` and `logit_bias` are supported; `logprobs`, `top_logprobs`, and names outside _ALLOWED stay refused.
 _BOOL_OR_NONE = ('store',)
 _STR_OR_NONE = ('service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'verbosity')
 # `include_obfuscation` is the SDK-side scrambling of the final usage chunk; this lane's usage chunk has never been
@@ -491,7 +493,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                    decoder_factory=None, request_timeout=30., body_limit=1024 * 1024, ready=lambda: True,
                    continuation=None, picture_stager=None, sampling=False, progress_every_s=_PROGRESS_EVERY_S,
                    progress_out=None, metrics=None, cors_origins=(), chat_template=None, chat_template_caps=None,
-                   telemetry=False, family=None, encode_text=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
+                   telemetry=False, family=None, encode_text=None, vocab_size=None):   # progress_out(line): where the [strata] progress lines go (stdout by default)
     """The caller owns a bounded listener, the resident Lifecycle, and readiness.
 
     `picture_stager(messages) -> (token ids, [(image id, columns, rows), ...])` is the picture lane: it renders a
@@ -546,6 +548,16 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
     picture_effort = accepts_keyword(picture_stager, 'reasoning_effort')
 
     sampling_open = bool(sampling)
+    if vocab_size is None:
+        vocab_size = getattr(getattr(lifecycle, '_client', None), '_vocab_size', None)
+    bias_supported = getattr(lifecycle, 'supports_logit_bias', None)
+    if bias_supported is None:
+        try:
+            parameter = inspect.signature(lifecycle.run).parameters.get('logit_bias')
+            bias_supported = parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        except (TypeError, ValueError, AttributeError):
+            bias_supported = False
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -1037,6 +1049,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 print('Orin shared HTTP rejected sampling fields: '
                       + json.dumps(sorted(sampling_bad), ensure_ascii=True), file=sys.stderr, flush=True)
                 return self._error(400, 'Unsupported chat request field')
+            try:
+                bias = normalize_logit_bias(body.get('logit_bias'), vocab_size)
+            except (ValueError, TypeError, OverflowError) as exc:
+                return self._error(400, str(exc))
+            if bias and (not sampling_open or not bias_supported):
+                return self._error(400, 'logit_bias requires --orin-shared-sampling and a supporting shared-KV lane')
             # The shared wire cannot inject an opening after thinking; forced calls skip thinking for this turn.
             from .orin_shared_tools import select_tools, append_force
             budget = budget_of(body)
@@ -1130,9 +1148,11 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
             progress = _Progress(len(prompt), max_new, every=progress_every_s, out=progress_out,
                                  row=row, metrics=metrics)
             try:
-                session = lifecycle.run(lease, prompt, max_new, timeout=request_timeout, cancel=cancel,
-                                        prepare=prepare, collect=lease is not None, images=images,
-                                        sampling=wanted)
+                run_options = {'timeout': request_timeout, 'cancel': cancel, 'prepare': prepare,
+                               'collect': lease is not None, 'images': images, 'sampling': wanted}
+                if bias:
+                    run_options['logit_bias'] = bias
+                session = lifecycle.run(lease, prompt, max_new, **run_options)
             except Refused as exc:
                 # A run the engine never accepted: not a finished request, and not in the totals.
                 metrics.abandon(row)

@@ -657,7 +657,7 @@ def main(argv, *, lifecycle_event=None, interrupt_exit_code=0):
         encode_text = (lambda text: tokenizer.encode(text, parse_special=True)) if callable(
             getattr(tokenizer, 'encode', None)) else None
         handler = create_handler(lifecycle, model=args.model, render_prompt=render,
-                                 token_bytes=token_bytes, encode_text=encode_text,
+                                 token_bytes=token_bytes, encode_text=encode_text, vocab_size=vocab,
                                  eos_ids=end_ids, api_key=args.api_key, ready=ready,
                                  continuation=compose, picture_stager=stage_pictures, sampling=assets.sampling,
                                  body_limit=(32 * 1024 * 1024 if stage_pictures is not None else 1024 * 1024),

@@ -16,6 +16,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from serve.logit_bias import normalize as normalize_logit_bias
+
 
 # The geometry the engine names in its S_READY frame and the ledger behind it are built from: four owners of
 # 262,144 cells each over a pool of 1,048,576 physical cells, nothing shared between the owners.
@@ -54,6 +56,12 @@ IMAGE_ID_LENGTH = 16
 MAX_IMAGES_PER_OWNER = 8
 MAX_IMAGE_SIDE = 4096
 MAX_IMAGE_CELLS = 16384
+
+
+def bias_clause(logit_bias, vocab_size=None):
+    """Validate a request's token biases and spell the engine's S_BIAS clause."""
+    normalized = normalize_logit_bias(logit_bias, vocab_size)
+    return ','.join(f'{token}:{bias:g}' for token, bias in sorted(normalized.items()))
 
 
 def image_clause(images):
@@ -140,6 +148,10 @@ class _Lease:
     def __init__(self, owner, slot, generation):
         self._owner, self._slot, self._generation = owner, slot, generation
         self._live = True
+        self._bias_pending = False
+        self._bias_tainted = False
+        self._sampling_pending = False
+        self._sampling_tainted = False
 
     @property
     def slot(self):
@@ -344,11 +356,43 @@ class Client:
         self._write(f"S_CFG {suffix} {clause}", deadline)
         reply = self._read(deadline)
         if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+            if lease._bias_pending:
+                lease._bias_tainted = True
+                lease._sampling_tainted = lease._sampling_pending
             raise Refused(reply[6:])
         if reply != f"S_CFG {suffix}":
             self._fail("invalid sampling frame")
+        lease._sampling_pending = True
+        lease._sampling_tainted = False
 
-    def run(self, lease, prompt, max_new, timeout, sampling=None):
+    def bias(self, lease, logit_bias, timeout):
+        """Name the next run's bias; an empty value writes no frame."""
+        deadline = self._enter(timeout)
+        try:
+            self._expect_idle()
+            self._lease(lease)
+            self._send_logit_bias(lease, logit_bias, deadline)
+        finally:
+            self._lock.release()
+
+    def _send_logit_bias(self, lease, logit_bias, deadline, *, clause=None):
+        if clause is None:
+            clause = bias_clause(logit_bias, self._vocab_size)
+        if not clause:
+            return
+        suffix = f'{lease._slot} {lease._generation}'
+        self._write(f'S_BIAS {suffix} {clause}', deadline)
+        reply = self._read(deadline)
+        if reply.startswith('S_ERR ') and reply[6:] in _ERRORS:
+            lease._bias_tainted = lease._bias_pending
+            lease._sampling_tainted = lease._sampling_pending
+            raise Refused(reply[6:])
+        if reply != f'S_BIAS {suffix}':
+            self._fail('invalid logit bias frame')
+        lease._bias_pending = True
+        lease._bias_tainted = False
+
+    def run(self, lease, prompt, max_new, timeout, sampling=None, logit_bias=None):
         deadline = self._enter(timeout)
         try:
             self._expect_idle()
@@ -361,17 +405,30 @@ class Client:
                 raise Refused("capacity")
             if any(type(t) is not int or not 0 <= t < self._vocab_size for t in prompt):
                 raise ValueError("invalid prompt token")
+            clause = bias_clause(logit_bias, self._vocab_size)
+            if (not clause and lease._bias_tainted) or (sampling is None and lease._sampling_tainted):
+                # Refused preflight does not consume frames already installed on the owner.
+                raise Refused('invalid_request')
             if sampling is not None:
                 # S_CFG first, then S_RUN: the frame names the lease's next run, and the run's own frames are
                 # untouched.  No sampling argument writes no frame at all.
                 self._send_sampling(lease, sampling, deadline)
+            if clause:
+                self._send_logit_bias(lease, logit_bias, deadline, clause=clause)
             suffix = f"{lease._slot} {lease._generation}"
             self._write(f"S_RUN {suffix} {max_new} " + ",".join(map(str, prompt)), deadline)
             reply = self._read(deadline)
             if reply.startswith("S_ERR ") and reply[6:] in _ERRORS:
+                lease._bias_tainted = lease._bias_pending
+                if lease._bias_pending:
+                    lease._sampling_tainted = lease._sampling_pending
                 raise Refused(reply[6:])
             if reply != "S_ACCEPT " + suffix:
                 self._fail("invalid acceptance frame")
+            lease._bias_pending = False
+            lease._bias_tainted = False
+            lease._sampling_pending = False
+            lease._sampling_tainted = False
             cursor = Run(self, lease, len(prompt), max_new)
             self._run = cursor
             return cursor

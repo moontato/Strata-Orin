@@ -7,12 +7,15 @@ must be used as context managers. Closing rejects queued work and cooperatively
 cancels an active run. It waits at most `4 * io_timeout + 3` seconds.
 """
 from array import array
+import inspect
 import math
 import queue
 import secrets
 import threading
 import time
 from collections import OrderedDict, deque
+
+from serve.logit_bias import normalize as normalize_logit_bias
 
 from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, Refused, WireError, image_clause
 
@@ -109,6 +112,12 @@ class Lifecycle:
         if type(prefix_min_cells) is not int or not 1 <= prefix_min_cells <= OWNER_CELLS:
             raise ValueError('invalid prefix cache floor')
         self._client, self._io = client, io_timeout
+        try:
+            parameter = inspect.signature(client.run).parameters.get('logit_bias')
+            self.supports_logit_bias = parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        except (TypeError, ValueError, AttributeError):
+            self.supports_logit_bias = False
         self._limit = queue_limit
         self._prefix = prefix_cache
         self._prefix_min = prefix_min_cells
@@ -442,7 +451,7 @@ class Lifecycle:
         return self._submit(op, timeout)
 
     def run(self, lease, prompt, max_new, *, timeout=5, cancel=None, prepare=None, collect=False, images=None,
-            sampling=None):
+            sampling=None, logit_bias=None):
         """Preflight a run on the worker and return once accepted.
 
         `prepare(record)` runs on the worker with this lease's retained history (or
@@ -474,6 +483,9 @@ class Lifecycle:
         answered 409 because of this process's own choice of owner.  A stateless run that ends cleanly is kept; one
         that is cancelled is not.
         """
+        run_bias = normalize_logit_bias(logit_bias, getattr(self._client, '_vocab_size', None))
+        if run_bias and not self.supports_logit_bias:
+            raise Refused('invalid_request')
         session = _Session(self)
 
         def op(task):
@@ -528,12 +540,12 @@ class Lifecycle:
                         run_images = list(images)
                         # Named before the run, on the same worker, so no other owner's frame lands between them.
                         self._client.attach(wire, run_images, self._io)
-                    if run_sampling is None:
-                        # The call every request has always made, spelled exactly as it was: a client whose run takes no
-                        # sampling - the sampled-MTP batch client, for one - is not asked for one it does not have.
-                        cursor = self._client.run(wire, chosen, limit, self._io)
-                    else:
-                        cursor = self._client.run(wire, chosen, limit, self._io, sampling=run_sampling)
+                    kwargs = {}
+                    if run_sampling is not None:
+                        kwargs['sampling'] = run_sampling
+                    if run_bias:
+                        kwargs['logit_bias'] = run_bias
+                    cursor = self._client.run(wire, chosen, limit, self._io, **kwargs)
                 except Refused as exc:
                     if exc.reason == 'stale':
                         raise WireError('engine rejected a live lease') from exc
@@ -581,7 +593,7 @@ class Lifecycle:
             session.submitted_cells = len(chosen)
             task.reply.put((True, session))
             session._serve(cursor, key, ephemeral, task.cancel, (collect or cached) and not ephemeral, cached,
-                           chosen, run_images, run_sampling)
+                           chosen, run_images, run_sampling, run_bias)
 
         return self._submit(op, timeout, cancel, handoff=True)
 
@@ -787,7 +799,8 @@ class _Session:
         Read-only, for this process's own reporting; it is never put in a response body."""
         return self._key
 
-    def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False, prompt=None, images=None, sampling=None):
+    def _serve(self, cursor, key, ephemeral, cancel, collect=False, cached=False, prompt=None, images=None,
+               sampling=None, logit_bias=None):
         current_prompt = list(prompt)
         pass_tokens = []             # even ephemeral runs need their exact generated prefix for continuation
         if cached:
@@ -823,11 +836,12 @@ class _Session:
                         if images is not None:
                             self._lifecycle._client.attach(wire, list(images), self._lifecycle._io)
                         limit = min(maximum, room)
-                        if sampling is None:
-                            cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io)
-                        else:
-                            cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io,
-                                                                 sampling=sampling)
+                        kwargs = {}
+                        if sampling is not None:
+                            kwargs['sampling'] = sampling
+                        if logit_bias:
+                            kwargs['logit_bias'] = logit_bias
+                        cursor = self._lifecycle._client.run(wire, next_prompt, limit, self._lifecycle._io, **kwargs)
                         current_prompt, pass_tokens = next_prompt, []
                         if collect and self._tokens is not None:
                             if len(self._tokens) + len(extra) <= OWNER_CELLS:
