@@ -1,4 +1,6 @@
 #include "strata/program/orin_shared_serve.hpp"
+#include "strata/core/logit_bias.hpp"
+#include "strata/program/orin_shared_serve_checkpoints.hpp"
 
 #include <cassert>
 #include <sstream>
@@ -274,6 +276,102 @@ void sampling_frame_reaches_a_backend_that_has_it() {
     check(fake.events == std::vector<std::string>({"create:0", "sampling:0", "preflight:0", "prefill:0", "decode:0", "sampling:0"}));
 }
 
+struct FakeBias : FakeSampling {
+    std::vector<float> bias[4];
+    std::vector<bool> run_bias;
+    bool apply_logit_bias(uint32_t slot, uint64_t generation, std::string_view clause, int64_t vocab,
+                          Error& error, std::string& reply) {
+        if (current[slot] != generation) { error = Error::stale; return false; }
+        std::vector<float> parsed;
+        std::string why;
+        if (!strata::core::parse_logit_bias(std::string(clause), (int)vocab, parsed, why)) {
+            error = Error::invalid_request; return false;
+        }
+        bias[slot] = std::move(parsed);
+        reply = "S_BIAS " + std::to_string(slot) + " " + std::to_string(generation);
+        return true;
+    }
+    bool preflight(uint32_t slot, uint64_t gen, uint32_t max_new, std::string_view prompt,
+                   uint32_t capacity, int64_t vocab, Error& error, uint32_t& reuse) {
+        if (!Fake::preflight(slot, gen, max_new, prompt, capacity, vocab, error, reuse)) return false;
+        run_bias.push_back(!bias[slot].empty());
+        return true;
+    }
+    bool decode(uint32_t slot, uint64_t gen, int64_t& token) {
+        if (!Fake::decode(slot, gen, token)) return false;
+        token = 0; return true;
+    }
+    bool finish_run(uint32_t slot, uint64_t gen, uint32_t occupied) {
+        if (!Fake::finish_run(slot, gen, occupied)) return false;
+        bias[slot].clear(); return true;
+    }
+    bool drop(uint32_t slot, uint64_t gen) {
+        if (!Fake::drop(slot, gen)) return false;
+        bias[slot].clear(); return true;
+    }
+};
+
+void bias_reuse_guard() {
+    const std::vector<int64_t> prompt{1, 2, 3, 4};
+    ServingCheckpointSelection selected;
+    ServingCheckpointManager manager(1, ServingCheckpointConfig{true, 1, 3, 1, -1});
+    ServingCheckpointRecord short_record;
+    short_record.cells = 3; short_record.ids = {1, 2, 3}; short_record.pages = {0}; short_record.next = 5;
+    manager.insert(0, short_record);
+    ServingCheckpointRecord full;
+    full.cells = 4; full.ids = {1, 2, 3, 4}; full.pages = {0}; full.next = 6; full.next_biased = true;
+    manager.insert(0, full);
+    auto choose = [&](const ServingCheckpointManager* chain, uint32_t current, bool exact, bool bias, bool prior) {
+        return select_serving_reuse(chain, 0, prompt, current, current, exact, bias, prior, selected);
+    };
+    check(choose(nullptr, 4, true, false, false) == ServingReuse::exact);
+    check(choose(nullptr, 4, true, true, false) == ServingReuse::refused);
+    check(choose(nullptr, 4, true, false, true) == ServingReuse::refused);
+    check(choose(&manager, 4, true, true, false) == ServingReuse::checkpoint && selected.cells == 3);
+    check(choose(&manager, 4, true, false, true) == ServingReuse::checkpoint && selected.cells == 3);
+    check(choose(nullptr, 3, true, true, true) == ServingReuse::exact);
+    check(choose(&manager, 6, false, false, false) == ServingReuse::checkpoint && selected.cells == 3);
+    check(choose(&manager, 6, false, true, false) == ServingReuse::checkpoint && selected.cells == 3);
+    full.next_biased = false;
+    manager.insert(0, full);
+    check(choose(&manager, 6, false, false, false) == ServingReuse::checkpoint && selected.cells == 4);
+    ServingCheckpointManager only_full(1, ServingCheckpointConfig{true, 1, 3, 1, -1});
+    full.next_biased = true;
+    only_full.insert(0, full);
+    check(choose(&only_full, 6, false, false, false) == ServingReuse::refused);
+}
+
+void bias_protocol() {
+    Request r;
+    check(parse_request("S_BIAS 0 1 1:2.5,3:-100", r) && r.kind == Request::Kind::logit_bias &&
+          r.bias_clause == "1:2.5,3:-100");
+    for (const char* s : {"S_BIAS 0 1", "S_BIAS 0 1 ", "S_BIAS 0 1 1:2 3:4", "S_BIAS 0 1 1:2\t",
+                          "S_BIAS 0 1 1:", "S_BIAS 0 1 :2", "S_BIAS 0 1 1:2,", "S_BIAS 0 1 x:2"})
+        check(!parse_request(s, r));
+    Fake old;
+    std::istringstream old_in("S_BIAS 0 1 1:2\nS_QUIT\n");
+    std::ostringstream old_out;
+    check(pump(old_in, old_out, old, 8, 4, 256) == Status::quit);
+    check(old_out.str().find("S_ERR invalid_request\n") != std::string::npos);
+
+    FakeBias fake;
+    std::istringstream in(
+        "S_NEW 0\nS_BIAS 0 2 1:2\nS_BIAS 0 1 4:2\nS_BIAS 0 1 1:2,1:3\n"
+        "S_BIAS 0 1 1:101\nS_BIAS 0 1 0:-100,1:-100,2:-100,3:-100\n"
+        "S_BIAS 0 1 1:2\nS_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_CFG 0 1 0 0 0 1 0 1 0 1 0 0\nS_BIAS 0 1 2:3\nS_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_BIAS 0 1 2:3\nS_CFG 0 1 0 0 0 1 0 1 0 1 0 0\nS_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_BIAS 0 1 1:2\nS_DROP 0 1\nS_NEW 0\nS_RUN 0 2 1 1\nS_NEXT 0 2\nS_NEXT 0 2\nS_FINISH 0 2\nS_QUIT\n");
+    std::ostringstream out;
+    check(pump(in, out, fake, 8, 4, 256) == Status::quit);
+    check(fake.run_bias == std::vector<bool>({true, false, true, true, false}));
+    check(out.str().find("S_ERR stale\n") != std::string::npos);
+    size_t errors = 0, pos = 0;
+    while ((pos = out.str().find("S_ERR invalid_request\n", pos)) != std::string::npos) { ++errors; ++pos; }
+    check(errors == 4);
+}
+
 void sampling_frame_before_a_live_lease_is_refused_as_stale() {
     FakeSampling fake;
     std::istringstream input("S_CFG 0 1 7 0.7 40 0.9 0.05 2 64 1.1 -0.2 0.3\nS_QUIT\n");
@@ -300,4 +398,6 @@ int main() {
     sampling_frame_on_a_backend_without_sampling_is_a_named_refusal();
     sampling_frame_reaches_a_backend_that_has_it();
     sampling_frame_before_a_live_lease_is_refused_as_stale();
+    bias_protocol();
+    bias_reuse_guard();
 }

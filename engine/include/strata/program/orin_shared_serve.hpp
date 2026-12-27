@@ -7,6 +7,7 @@
 #include "strata/kernels/sampler.hpp"
 
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <istream>
@@ -21,7 +22,7 @@ namespace vision = strata::program::orin_shared_vision;
 enum class Status { quit, idle_eof, fatal };
 enum class Error { stale, prefix, capacity, invalid_request };
 struct Request {
-    enum class Kind { invalid, quit, create, drop, images, sampling, run } kind = Kind::invalid;
+    enum class Kind { invalid, quit, create, drop, images, sampling, logit_bias, run } kind = Kind::invalid;
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t max_new = 0;
@@ -36,6 +37,7 @@ struct Request {
     // see orin_shared_mtp_batch.hpp) so one set of ranges covers both lanes.  A run that receives no S_CFG is
     // configured exactly as it was before this frame existed: greedy, the launch profile's --temperature 0.
     strata::kernels::SamplerParams sampling;
+    std::string_view bias_clause;
 };
 
 // A number on this protocol that is not an integer: fully consumed, no trailing text, and finite - nan and inf are
@@ -89,6 +91,27 @@ inline bool parse_request(std::string_view line, Request& out) {
         if (!vision::parse_image_clause(line, sources) || sources.size() != out.image_count) return false;
         out.image_clause = line;
         out.kind = Request::Kind::images;
+        return true;
+    }
+    if (op == "S_BIAS") {
+        if (line.empty()) return false;
+        for (unsigned char c : line) if (std::isspace(c) || c == 0) return false;
+        // Check the entry shape here; the backend validates values and vocabulary.
+        auto rest = line;
+        while (!rest.empty()) {
+            auto comma = rest.find(',');
+            auto entry = rest.substr(0, comma);
+            auto colon = entry.find(':');
+            uint32_t id = 0;
+            float value = 0;
+            if (colon == entry.npos || !orin_four_slot::number(entry.substr(0, colon), id) ||
+                !parse_float(entry.substr(colon + 1), value)) return false;
+            if (comma == rest.npos) break;
+            rest.remove_prefix(comma + 1);
+            if (rest.empty()) return false;
+        }
+        out.bias_clause = line;
+        out.kind = Request::Kind::logit_bias;
         return true;
     }
     // S_CFG: the sampling of this lease's next run.  Ten numbers, the sampled-MTP clause's order and ranges
@@ -160,6 +183,14 @@ struct takes_sampling<Backend, std::void_t<decltype(std::declval<Backend&>().app
 
 template<class Backend>
 inline constexpr bool takes_sampling_v = takes_sampling<Backend>::value;
+
+template<class Backend, class = void> struct takes_logit_bias : std::false_type {};
+template<class Backend>
+struct takes_logit_bias<Backend, std::void_t<decltype(std::declval<Backend&>().apply_logit_bias(
+    std::declval<uint32_t>(), std::declval<uint64_t>(), std::declval<std::string_view>(),
+    std::declval<int64_t>(), std::declval<Error&>(), std::declval<std::string&>()))>> : std::true_type {};
+template<class Backend>
+inline constexpr bool takes_logit_bias_v = takes_logit_bias<Backend>::value;
 
 // What a lease draws with when no frame named a sampling: the greedy pick this lane pins at startup.  SamplerParams'
 // own defaults are a sampled configuration (top_k 20, top_p 0.95, temperature 1), so the greedy state has to be
@@ -305,6 +336,18 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             }
         }
 
+        if (request.kind == Request::Kind::logit_bias) {
+            if constexpr (!takes_logit_bias_v<Backend>) {
+                if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+            } else {
+                std::string reply;
+                Error error = Error::invalid_request;
+                if (!backend.apply_logit_bias(request.slot, request.generation, request.bias_clause, vocab, error, reply)) {
+                    if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
+                } else if (!write_line(output, reply)) return Status::fatal;
+            }
+            continue;
+        }
         if (request.prompt_tokens > capacity || request.max_new > capacity - request.prompt_tokens) {
             if (!write_line(output, "S_ERR capacity")) return Status::fatal;
             continue;

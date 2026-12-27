@@ -1,6 +1,7 @@
 // Serialized execution adapter; the caller owns model and CUDA resources.
 #pragma once
 
+#include "strata/core/logit_bias.hpp"
 #include "strata/program/orin_four_slot_cuda.hpp"
 #include "strata/program/orin_shared_serve.hpp"
 #include "strata/program/orin_shared_serve_checkpoints.hpp"
@@ -15,6 +16,7 @@
 #include <functional>
 #include <fstream>
 #include <memory>
+#include <limits>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -79,6 +81,8 @@ class Adapter {
         // when that run ends - see greedy_serving_sampling() in orin_shared_serve.hpp.
         strata::kernels::SamplerParams sampling = greedy_serving_sampling();
         bool sampling_named = false;
+        std::vector<float> logit_bias;
+        bool next_biased = false;
     };
     // The pictures one lease names for its next run: the grids from the wire, the rows read from the engine's
     // picture directory, and one identity per picture.
@@ -113,7 +117,7 @@ class Adapter {
     // remembers them); a run's admission installs them for that lease, and run_prompt_cells is that run's prompt
     // cells - the cell its reply begins at, which is what a penalty window counts from.
     using Configure = std::function<bool(uint32_t slot, uint64_t generation, uint32_t run_prompt_cells,
-                                         const strata::kernels::SamplerParams&)>;
+                                         const strata::kernels::SamplerParams&, const std::vector<float>&)>;
     Pool& pool_;
     const std::array<SessionState*, Pool::slot_count> views_;
     Reset reset_;
@@ -282,6 +286,7 @@ class Adapter {
         checkpoints_->record_restored(slot, run_checkpoint_.cells, current);
         owner.history.resize(run_checkpoint_.cells);
         owner.next = saved->next;
+        owner.next_biased = saved->next_biased;
         run_checkpoint_.restored = true;
         std::fprintf(stderr, "strata: Orin serving checkpoint restored slot=%u generation=%llu original_cells=%u "
                              "reused_cells=%u target_pages=%u freed_pages=%u chain_bytes=%zu targets=%zu\n",
@@ -331,6 +336,7 @@ class Adapter {
         ServingCheckpointRecord record;
         record.cells = cells;
         record.next = owner.next;
+        record.next_biased = owner.next_biased;
         record.ids.reserve(cells);
         for (const auto token : owner.history) {
             if (token < 0 || token > INT32_MAX) return false;
@@ -476,6 +482,7 @@ class Adapter {
         tx.finish();
         owner.history.push_back(token);
         owner.next = next;
+        owner.next_biased = !owner.logit_bias.empty();
         witness_(slot, owner.handle.generation, pos, pos + 1, nonidentity, pool_.allocated_pages());
         return check_memory("after serving step");
     }
@@ -517,6 +524,17 @@ public:
         if (run_.pool || !configure || configure_) return false;
         configure_ = std::move(configure);
         return true;
+    }
+    // Keep older host adapters usable; they have no bias installer and must not silently accept one.
+    template<class F, std::enable_if_t<std::is_invocable_r_v<bool, F&, uint32_t, uint64_t, uint32_t,
+                                      const strata::kernels::SamplerParams&> &&
+                                      !std::is_invocable_v<F&, uint32_t, uint64_t, uint32_t,
+                                      const strata::kernels::SamplerParams&, const std::vector<float>&>, int> = 0>
+    bool enable_sampling(F configure) {
+        return enable_sampling(Configure([configure = std::move(configure)](uint32_t slot, uint64_t gen,
+            uint32_t cells, const strata::kernels::SamplerParams& params, const std::vector<float>& bias) mutable {
+                return bias.empty() && configure(slot, gen, cells, params);
+            }));
     }
     bool sampling_enabled() const { return static_cast<bool>(configure_); }
 
@@ -563,7 +581,7 @@ public:
         // Installed where the sampler state lives, outside any captured graph.  This is also where a penalty window
         // the model side cannot supply is refused: sample_tokens exits the process if penalty_last_n > 0 reaches it
         // with no history, so a run that cannot install its history is refused before it starts.
-        if (!configure_(slot, gen, 0, fresh)) {
+        if (!configure_(slot, gen, 0, fresh, {})) {
             std::fprintf(stderr, "strata: Orin serving sampling refused for slot=%u generation=%llu: the model side "
                                  "cannot install these parameters (penalties need the penalty-history window this "
                                  "engine was started with)\n", slot, (unsigned long long) gen);
@@ -741,6 +759,24 @@ public:
         return true;
     }
 
+    bool apply_logit_bias(uint32_t slot, uint64_t gen, std::string_view clause, int64_t vocab,
+                          Error& error, std::string& reply) {
+        if (slot >= owners_.size() || run_.pool || !sampling_enabled()) {
+            error = Error::invalid_request; return false;
+        }
+        if (!live(slot, gen)) { error = Error::stale; return false; }
+        std::vector<float> parsed;
+        std::string parse_err;
+        if (vocab <= 0 || vocab > std::numeric_limits<int>::max() ||
+            !strata::core::parse_logit_bias(std::string(clause), static_cast<int>(vocab), parsed, parse_err)) {
+            std::fprintf(stderr, "strata: Orin serving logit bias refused: %s\n", parse_err.c_str());
+            error = Error::invalid_request; return false;
+        }
+        owners_[slot].logit_bias = std::move(parsed);
+        reply = "S_BIAS " + std::to_string(slot) + " " + std::to_string(gen);
+        return true;
+    }
+
     bool create(uint32_t slot, uint64_t& gen) {
         Pool::Ticket ticket;
         Pool::Handle handle;
@@ -751,6 +787,8 @@ public:
         tx.finish();
         auto& owner = owners_[slot];
         owner.handle = handle;
+        owner.logit_bias.clear();
+        owner.next_biased = false;
         owner.history.clear();
         owner.next = -1;
         owner.sampling = greedy_serving_sampling();
@@ -769,6 +807,8 @@ public:
         clear_slot(slot, tx);
         tx.finish();
         owner.handle = {};
+        owner.logit_bias.clear();
+        owner.next_biased = false;
         owner.history.clear();
         owner.next = -1;
         owner.sampling = greedy_serving_sampling();
@@ -816,11 +856,12 @@ public:
         run_checkpoint_ = {};
         uint32_t reused_cells = current;
         std::vector<uint64_t> held_keys;
-        if (!exact) {
-            if (!checkpoints_) { error = Error::prefix; return false; }
-            ServingCheckpointSelection selected;
-            const uint32_t selection_ceiling = std::min(current, picture_ceiling);
-            if (!checkpoints_->select(slot, prompt_, selection_ceiling, selected)) { error = Error::prefix; return false; }
+        ServingCheckpointSelection selected;
+        const auto reuse = orin_shared_serve::select_serving_reuse(
+            checkpoints_ ? &*checkpoints_ : nullptr, slot, prompt_, current, picture_ceiling,
+            exact, !owner.logit_bias.empty(), owner.next_biased, selected);
+        if (reuse == orin_shared_serve::ServingReuse::refused) { error = Error::prefix; return false; }
+        if (reuse == orin_shared_serve::ServingReuse::checkpoint) {
             if (!validate_checkpoint_pages(owner.handle, selected.pages))
                 orin_four_slot::failstop("serving checkpoint page identity changed");
             reused_cells = selected.cells;
@@ -914,7 +955,7 @@ public:
         // that named none.  Installed per run, from the lease, so a frame one lease sent cannot reach another's run.
         // It is host state outside every captured graph (verify.hpp: set_sampling and set_history run outside the
         // graph), so the graph witness counts this run reports do not move with it.
-        if (configure_ && !configure_(slot, gen, (uint32_t) prompt_.size(), owner.sampling)) {
+        if (configure_ && !configure_(slot, gen, (uint32_t) prompt_.size(), owner.sampling, owner.logit_bias)) {
             std::fprintf(stderr, "strata: Orin serving sampling could not be installed for slot=%u generation=%llu: "
                                  "the run is refused\n", slot, (unsigned long long) gen);
             run_checkpoint_ = {};
@@ -1007,6 +1048,7 @@ public:
             owner.sampling = greedy_serving_sampling();
             owner.sampling_named = false;
         }
+        owner.logit_bias.clear();
         end_run();
         return true;
     }

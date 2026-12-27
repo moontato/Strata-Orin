@@ -14773,14 +14773,41 @@ int main(int argc, char** argv) {
                 memory("after serving penalty history", backend.remaining, &hist_to);
                 charge("serving penalty history", 0, hist_from, hist_to, orin_hist_slots * sizeof(int32_t));
             }
+            float* d_orin_bias = nullptr;
+            std::vector<float> orin_bias_uploaded;
+            if (o.orin_shared_sampling) {
+                if (g.n_vocab <= 0) fatal("invalid serving vocabulary for logit bias");
+                const size_t bytes = (size_t) g.n_vocab * sizeof(float);
+                Facts bias_from{};
+                if (!memory("before serving logit bias", backend.remaining, &bias_from))
+                    fatal("serving logit bias admission");
+                const strata::core::OnDevice on_bias(primary_device);
+                if (cudaMalloc(&d_orin_bias, bytes) != cudaSuccess) fatal("serving logit bias allocation failed");
+                Facts bias_to{};
+                memory("after serving logit bias", backend.remaining, &bias_to);
+                charge("serving logit bias", 0, bias_from, bias_to, bytes);
+            }
             std::array<strata::kernels::SamplerParams, Pool::slot_count> orin_sampling{};
             std::array<uint32_t, Pool::slot_count> orin_reply0{};   // the cell this run's reply begins at
             std::array<std::vector<int32_t>, Pool::slot_count> orin_reply{};   // its tokens, in cell order
             for (auto& sp : orin_sampling) sp = serving::greedy_serving_sampling();
             auto orin_install = [&](uint32_t b, uint64_t generation, uint32_t run_prompt_cells,
-                                    const strata::kernels::SamplerParams& sp) -> bool {
+                                    const strata::kernels::SamplerParams& params,
+                                    const std::vector<float>& bias) -> bool {
                 if (b >= vf.size() || b >= orin_sampling.size()) return false;
+                auto sp = params;
                 if (sp.penalty_last_n > 0 && (!d_orin_hist || sp.penalty_last_n > kOrinPenaltyWindow)) return false;
+                sp.logit_bias = nullptr;
+                if (!bias.empty()) {
+                    if (!d_orin_bias || bias.size() != (size_t) g.n_vocab) return false;
+                    if (bias != orin_bias_uploaded) {
+                        const strata::core::OnDevice on_bias(primary_device);
+                        if (cudaMemcpy(d_orin_bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                            fatal("serving logit bias upload failed");
+                        orin_bias_uploaded = bias;
+                    }
+                    sp.logit_bias = d_orin_bias;
+                }
                 orin_sampling[b] = sp;
                 vf[b].set_sampling(sp);
                 const int rows = sp.penalty_last_n > 0 ? sp.penalty_last_n : 0;
@@ -14793,15 +14820,15 @@ int main(int argc, char** argv) {
                 // that run is admitted.  A greedy run with no penalties prints nothing, and the frame that merely
                 // named the parameters has already been witnessed by the adapter: the lane's log stays exactly what
                 // it was for every run that does not sample.
-                if (run_prompt_cells && (!sp.greedy || sp.penalty_last_n > 0))
+                if (run_prompt_cells && (!sp.greedy || sp.penalty_last_n > 0 || !bias.empty()))
                     std::fprintf(stderr, "strata: Orin serving draw slot=%u generation=%llu prompt_cells=%u "
                                          "greedy=%d temperature=%.9g top_k=%d top_p=%.9g min_p=%.9g min_keep=%d "
                                          "seed=%llu penalty_last_n=%d penalty_repeat=%.9g penalty_freq=%.9g "
-                                         "penalty_present=%.9g\n",
+                                         "penalty_present=%.9g bias_count=%zu\n",
                                  b, (unsigned long long) generation, run_prompt_cells, sp.greedy ? 1 : 0,
                                  (double) sp.temperature, sp.top_k, (double) sp.top_p, (double) sp.min_p, sp.min_keep,
                                  (unsigned long long) sp.seed, sp.penalty_last_n, (double) sp.penalty_repeat,
-                                 (double) sp.penalty_freq, (double) sp.penalty_present);
+                                 (double) sp.penalty_freq, (double) sp.penalty_present, bias.size());
                 return true;
             };
             auto clear_model = [&](unsigned, strata::core::SessionState& s) {
@@ -15061,6 +15088,7 @@ int main(int argc, char** argv) {
                     (unsigned long long) graph_witness_before_warmup,
                     (unsigned long long) graph_witness_ready,
                     (unsigned long long) Verifier::graphs_made());
+            if (d_orin_bias && cudaFree(d_orin_bias) != cudaSuccess) fatal("serving logit bias release");
             if (d_orin_hist && cudaFree(d_orin_hist) != cudaSuccess) fatal("serving penalty history release");
             d_orin_hist = nullptr;
             strata::core::session_graphs_free(gr);
