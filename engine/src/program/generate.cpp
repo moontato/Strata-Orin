@@ -14787,6 +14787,45 @@ int main(int argc, char** argv) {
                 memory("after serving logit bias", backend.remaining, &bias_to);
                 charge("serving logit bias", 0, bias_from, bias_to, bytes);
             }
+            if (g.n_vocab <= 0) fatal("invalid serving vocabulary for logprobs");
+            std::vector<float> orin_lp_row((size_t) g.n_vocab);
+            auto orin_logprobs = [&](uint32_t b, int64_t token, int top_k, std::string& out) -> bool {
+                out.clear();
+                if (b >= vf.size() || token < 0 || (size_t) token >= orin_lp_row.size() ||
+                    !vf[b].copy_logits(0, orin_lp_row.data())) {
+                    out = "nan";
+                    return true;
+                }
+                float mx = -INFINITY;
+                for (float v : orin_lp_row) mx = std::max(mx, v);
+                double se = 0.0;
+                for (float v : orin_lp_row) se += std::exp((double) v - (double) mx);
+                const double lse = (double) mx + std::log(se);
+                char text[128];
+                int n = std::snprintf(text, sizeof(text), "%.6f", (double) orin_lp_row[(size_t) token] - lse);
+                if (n < 0 || (size_t) n >= sizeof(text)) { out = "nan"; return true; }
+                out.append(text, (size_t) n);
+                std::array<int32_t, 20> top{};
+                int count = 0;
+                const int k = std::min<int>(top_k, (int) orin_lp_row.size());
+                for (size_t id = 0; id < orin_lp_row.size() && k > 0; ++id) {
+                    int at = 0;
+                    while (at < count && (orin_lp_row[(size_t) top[at]] > orin_lp_row[id] ||
+                           (orin_lp_row[(size_t) top[at]] == orin_lp_row[id] && (size_t) top[at] < id))) ++at;
+                    if (at >= k) continue;
+                    const int end = std::min(count, k - 1);
+                    for (int j = end; j > at; --j) top[j] = top[j - 1];
+                    top[at] = (int32_t) id;
+                    if (count < k) ++count;
+                }
+                for (int i = 0; i < count; ++i) {
+                    const int id = top[i];
+                    n = std::snprintf(text, sizeof(text), " %d:%.6f", id, (double) orin_lp_row[(size_t) id] - lse);
+                    if (n < 0 || (size_t) n >= sizeof(text)) { out = "nan"; return true; }
+                    out.append(text, (size_t) n);
+                }
+                return true;
+            };
             std::array<strata::kernels::SamplerParams, Pool::slot_count> orin_sampling{};
             std::array<uint32_t, Pool::slot_count> orin_reply0{};   // the cell this run's reply begins at
             std::array<std::vector<int32_t>, Pool::slot_count> orin_reply{};   // its tokens, in cell order
@@ -15053,6 +15092,7 @@ int main(int argc, char** argv) {
             };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,
                                           witness, std::move(map), picture_paths);
+            if (!adapter.enable_logprobs(orin_logprobs)) fatal("Orin serving logprobs lane refused");
             if (o.orin_shared_sampling) {
                 if (!adapter.enable_sampling(orin_install)) fatal("Orin serving sampling lane refused");
                 std::fprintf(stderr, "strata: Orin serving sampling lane wired: every lease gets its own S_CFG "

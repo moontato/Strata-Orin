@@ -22,7 +22,7 @@ namespace vision = strata::program::orin_shared_vision;
 enum class Status { quit, idle_eof, fatal };
 enum class Error { stale, prefix, capacity, invalid_request };
 struct Request {
-    enum class Kind { invalid, quit, create, drop, images, sampling, logit_bias, run } kind = Kind::invalid;
+    enum class Kind { invalid, quit, create, drop, images, sampling, logit_bias, logprobs, run } kind = Kind::invalid;
     uint32_t slot = 0;
     uint64_t generation = 0;
     uint32_t max_new = 0;
@@ -38,6 +38,7 @@ struct Request {
     // configured exactly as it was before this frame existed: greedy, the launch profile's --temperature 0.
     strata::kernels::SamplerParams sampling;
     std::string_view bias_clause;
+    int logprobs_top_k = -1;
 };
 
 // A number on this protocol that is not an integer: fully consumed, no trailing text, and finite - nan and inf are
@@ -91,6 +92,14 @@ inline bool parse_request(std::string_view line, Request& out) {
         if (!vision::parse_image_clause(line, sources) || sources.size() != out.image_count) return false;
         out.image_clause = line;
         out.kind = Request::Kind::images;
+        return true;
+    }
+    if (op == "S_LP") {
+        uint32_t top_k = 0;
+        std::string_view value;
+        if (!field(value) || !line.empty() || !orin_four_slot::number(value, top_k) || top_k > 20) return false;
+        out.logprobs_top_k = static_cast<int>(top_k);
+        out.kind = Request::Kind::logprobs;
         return true;
     }
     if (op == "S_BIAS") {
@@ -191,6 +200,19 @@ struct takes_logit_bias<Backend, std::void_t<decltype(std::declval<Backend&>().a
     std::declval<int64_t>(), std::declval<Error&>(), std::declval<std::string&>()))>> : std::true_type {};
 template<class Backend>
 inline constexpr bool takes_logit_bias_v = takes_logit_bias<Backend>::value;
+
+template<class Backend, class = void> struct takes_logprobs : std::false_type {};
+template<class Backend>
+struct takes_logprobs<Backend, std::void_t<decltype(std::declval<Backend&>().apply_logprobs(
+    std::declval<uint32_t>(), std::declval<uint64_t>(), std::declval<int>(),
+    std::declval<Error&>(), std::declval<std::string&>())),
+    decltype(std::declval<Backend&>().token_logprob(std::declval<uint32_t>(),
+    std::declval<uint64_t>(), std::declval<std::string&>()))>> : std::true_type {};
+template<class Backend>
+inline constexpr bool takes_logprobs_v = takes_logprobs<Backend>::value;
+
+// Preserve the score of the candidate about to be emitted while decode computes the following candidate.
+inline void handoff_token_logprob(std::string& next, std::string& emitted) { emitted.swap(next); }
 
 // What a lease draws with when no frame named a sampling: the greedy pick this lane pins at startup.  SamplerParams'
 // own defaults are a sampled configuration (top_k 20, top_p 0.95, temperature 1), so the greedy state has to be
@@ -336,6 +358,18 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             }
         }
 
+        if (request.kind == Request::Kind::logprobs) {
+            if constexpr (!takes_logprobs_v<Backend>) {
+                if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
+            } else {
+                std::string reply;
+                Error error = Error::invalid_request;
+                if (!backend.apply_logprobs(request.slot, request.generation, request.logprobs_top_k, error, reply)) {
+                    if (!valid_error(error) || !write_line(output, std::string("S_ERR ") + error_name(error))) return Status::fatal;
+                } else if (!write_line(output, reply)) return Status::fatal;
+            }
+            continue;
+        }
         if (request.kind == Request::Kind::logit_bias) {
             if constexpr (!takes_logit_bias_v<Backend>) {
                 if (!write_line(output, "S_ERR invalid_request")) return Status::fatal;
@@ -396,6 +430,7 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
         }
         if (control_line != decode_next) return Status::fatal;
         uint32_t produced = 0;
+        std::string lp_clause;
         bool terminal = false;
         bool decode_cancelled = false;
         while (produced < request.max_new) {
@@ -403,6 +438,11 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
             if (!backend.decode(request.slot, request.generation, token) || token < 0 || token >= vocab ||
                 !write_line(output, "S_T " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " + std::to_string(token))) return Status::fatal;
             ++produced;
+            if constexpr (takes_logprobs_v<Backend>) {
+                if (backend.token_logprob(request.slot, request.generation, lp_clause) &&
+                    !write_line(output, "S_LP " + std::to_string(request.slot) + " " +
+                               std::to_string(request.generation) + " " + lp_clause)) return Status::fatal;
+            }
             if (!read_bounded(input, control_line, line_limit)) return Status::fatal;
             const std::string expected_next = "S_NEXT " + std::to_string(request.slot) + " " + std::to_string(request.generation);
             const std::string expected_cancel = "S_CANCEL " + std::to_string(request.slot) + " " + std::to_string(request.generation);

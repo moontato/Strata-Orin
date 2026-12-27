@@ -83,6 +83,9 @@ class Adapter {
         bool sampling_named = false;
         std::vector<float> logit_bias;
         bool next_biased = false;
+        int logprobs_k = -1;
+        std::string next_lp;
+        std::string emitted_lp;
     };
     // The pictures one lease names for its next run: the grids from the wire, the rows read from the engine's
     // picture directory, and one identity per picture.
@@ -118,6 +121,7 @@ class Adapter {
     // cells - the cell its reply begins at, which is what a penalty window counts from.
     using Configure = std::function<bool(uint32_t slot, uint64_t generation, uint32_t run_prompt_cells,
                                          const strata::kernels::SamplerParams&, const std::vector<float>&)>;
+    using LogprobReader = std::function<bool(uint32_t, int64_t, int, std::string&)>;
     Pool& pool_;
     const std::array<SessionState*, Pool::slot_count> views_;
     Reset reset_;
@@ -151,6 +155,7 @@ class Adapter {
     CheckpointSave save_checkpoint_;
     CheckpointRestore restore_checkpoint_;
     Configure configure_;
+    LogprobReader logprob_reader_;
     static constexpr uint32_t chunk_ = 1024;
     // Put this run's pictures in front of the callback that is about to run a unit of them, then take them back.
     // A run with no picture hands over nothing, and a caller that asked for no handoff notices nothing: every
@@ -480,6 +485,13 @@ class Adapter {
         withdraw_pictures();
         if (!stepped || next < 0 || next >= vocab_) tx.fail("serving step result");
         tx.finish();
+        if (owner.logprobs_k >= 0) {
+            owner.next_lp.clear();
+            if (!logprob_reader_ || !logprob_reader_(slot, next, owner.logprobs_k, owner.next_lp) || owner.next_lp.empty())
+                owner.next_lp = "nan";
+        } else {
+            owner.next_lp.clear();
+        }
         owner.history.push_back(token);
         owner.next = next;
         owner.next_biased = !owner.logit_bias.empty();
@@ -497,7 +509,12 @@ public:
             std::any_of(views_.begin(), views_.end(), [](auto s) { return !s; }))
             throw std::invalid_argument("incompatible serving session views");
         prompt_.reserve(pool.geometry().per_slot);
-        for (auto& owner : owners_) owner.history.reserve(pool.geometry().per_slot);
+        for (auto& owner : owners_) {
+            owner.history.reserve(pool.geometry().per_slot);
+            // A formatted float plus twenty id/value pairs fits well within this bound.
+            owner.next_lp.reserve(2048);
+            owner.emitted_lp.reserve(2048);
+        }
     }
     Adapter(const Adapter&) = delete;
     Adapter& operator=(const Adapter&) = delete;
@@ -537,6 +554,29 @@ public:
             }));
     }
     bool sampling_enabled() const { return static_cast<bool>(configure_); }
+
+    bool enable_logprobs(LogprobReader reader) {
+        if (run_.pool || !reader || logprob_reader_) return false;
+        logprob_reader_ = std::move(reader);
+        return true;
+    }
+    bool logprobs_enabled() const { return static_cast<bool>(logprob_reader_); }
+
+    bool apply_logprobs(uint32_t slot, uint64_t gen, int top_k, Error& error, std::string& reply) {
+        if (slot >= owners_.size() || run_.pool || !logprobs_enabled() || top_k < 0 || top_k > 20) {
+            error = Error::invalid_request; return false;
+        }
+        if (!live(slot, gen)) { error = Error::stale; return false; }
+        owners_[slot].logprobs_k = top_k;
+        reply = "S_LP " + std::to_string(slot) + " " + std::to_string(gen);
+        return true;
+    }
+    bool token_logprob(uint32_t slot, uint64_t gen, std::string& clause) const {
+        if (!active(slot, gen) || owners_[slot].logprobs_k < 0) return false;
+        const auto& value = owners_[slot].emitted_lp;
+        clause = value.empty() ? "nan" : value;
+        return true;
+    }
 
     // S_CFG: the sampling this lease's next run draws with.  Nothing about the lease's cells, pictures or history
     // changes - only what its next decode draws - and the parameters belong to the lease, not to the pool: the run's
@@ -787,6 +827,9 @@ public:
         tx.finish();
         auto& owner = owners_[slot];
         owner.handle = handle;
+        owner.logprobs_k = -1;
+        owner.next_lp.clear();
+        owner.emitted_lp.clear();
         owner.logit_bias.clear();
         owner.next_biased = false;
         owner.history.clear();
@@ -807,6 +850,9 @@ public:
         clear_slot(slot, tx);
         tx.finish();
         owner.handle = {};
+        owner.logprobs_k = -1;
+        owner.next_lp.clear();
+        owner.emitted_lp.clear();
         owner.logit_bias.clear();
         owner.next_biased = false;
         owner.history.clear();
@@ -859,7 +905,7 @@ public:
         ServingCheckpointSelection selected;
         const auto reuse = orin_shared_serve::select_serving_reuse(
             checkpoints_ ? &*checkpoints_ : nullptr, slot, prompt_, current, picture_ceiling,
-            exact, !owner.logit_bias.empty(), owner.next_biased, selected);
+            exact, !owner.logit_bias.empty(), owner.next_biased, selected, owner.logprobs_k >= 0);
         if (reuse == orin_shared_serve::ServingReuse::refused) { error = Error::prefix; return false; }
         if (reuse == orin_shared_serve::ServingReuse::checkpoint) {
             if (!validate_checkpoint_pages(owner.handle, selected.pages))
@@ -1011,10 +1057,12 @@ public:
     bool decode(uint32_t slot, uint64_t gen, int64_t& token) {
         if (!active(slot, gen)) return false;
         if (run_checkpoint_.selected && !run_checkpoint_.restored && !restore_selected_checkpoint(slot, gen)) return false;
-        const auto& owner = owners_[slot];
+        auto& owner = owners_[slot];
         if (owner.history.size() < prompt_.size() || owner.history.size() >= limit_ ||
             owner.next < 0 || owner.next >= vocab_) return false;
         const auto candidate = owner.next;
+        // grow_step computes the *following* token, so keep the candidate's own score across that step.
+        if (owner.logprobs_k >= 0) orin_shared_serve::handoff_token_logprob(owner.next_lp, owner.emitted_lp);
         if (!grow_step(slot, candidate)) return false;
         token = candidate;
         return true;
@@ -1049,6 +1097,9 @@ public:
             owner.sampling_named = false;
         }
         owner.logit_bias.clear();
+        owner.logprobs_k = -1;
+        owner.next_lp.clear();
+        owner.emitted_lp.clear();
         end_run();
         return true;
     }

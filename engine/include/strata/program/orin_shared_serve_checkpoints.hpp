@@ -243,14 +243,14 @@ enum class ServingReuse { exact, checkpoint, refused };
 // select() uses an exclusive ceiling: prompt.size() admits at most prompt.size()-1 cells.
 inline ServingReuse select_serving_reuse(const ServingCheckpointManager* checkpoints, uint32_t slot,
     const std::vector<int64_t>& prompt, uint32_t current, uint32_t picture_ceiling,
-    bool exact, bool bias, bool next_biased, ServingCheckpointSelection& selected) {
+    bool exact, bool bias, bool next_biased, ServingCheckpointSelection& selected, bool logprobs = false) {
     selected = {};
     if (prompt.empty()) return ServingReuse::refused;
-    const bool unsafe_exact = exact && current == prompt.size() && (bias || next_biased);
+    const bool unsafe_exact = exact && current == prompt.size() && (bias || next_biased || logprobs);
     if (exact && !unsafe_exact) return ServingReuse::exact;
     if (!checkpoints) return ServingReuse::refused;
     uint32_t ceiling = std::min(current, picture_ceiling);
-    if (bias || unsafe_exact) ceiling = std::min(ceiling, static_cast<uint32_t>(prompt.size()));
+    if (bias || logprobs || unsafe_exact) ceiling = std::min(ceiling, static_cast<uint32_t>(prompt.size()));
     if (!checkpoints->select(slot, prompt, ceiling, selected)) return ServingReuse::refused;
     if (selected.cells == prompt.size()) {
         const auto* record = checkpoints->record(slot, selected.cells);

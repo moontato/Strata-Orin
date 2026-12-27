@@ -330,6 +330,12 @@ void bias_reuse_guard() {
     check(choose(&manager, 4, true, true, false) == ServingReuse::checkpoint && selected.cells == 3);
     check(choose(&manager, 4, true, false, true) == ServingReuse::checkpoint && selected.cells == 3);
     check(choose(nullptr, 3, true, true, true) == ServingReuse::exact);
+    check(select_serving_reuse(nullptr, 0, prompt, 4, 4, true, false, false, selected, true) == ServingReuse::refused);
+    check(select_serving_reuse(&manager, 0, prompt, 4, 4, true, false, false, selected, true) ==
+          ServingReuse::checkpoint && selected.cells == 3);
+    check(select_serving_reuse(nullptr, 0, prompt, 3, 3, true, false, false, selected, true) == ServingReuse::exact);
+    check(select_serving_reuse(&manager, 0, prompt, 6, 6, false, false, false, selected, true) ==
+          ServingReuse::checkpoint && selected.cells == 3);
     check(choose(&manager, 6, false, false, false) == ServingReuse::checkpoint && selected.cells == 3);
     check(choose(&manager, 6, false, true, false) == ServingReuse::checkpoint && selected.cells == 3);
     full.next_biased = false;
@@ -339,6 +345,63 @@ void bias_reuse_guard() {
     full.next_biased = true;
     only_full.insert(0, full);
     check(choose(&only_full, 6, false, false, false) == ServingReuse::refused);
+}
+
+struct FakeLogprobs : FakeBias {
+    int k[4] = {-1, -1, -1, -1};
+    bool apply_logprobs(uint32_t slot, uint64_t gen, int top_k, Error& error, std::string& reply) {
+        if (current[slot] != gen) { error = Error::stale; return false; }
+        k[slot] = top_k;
+        reply = "S_LP " + std::to_string(slot) + " " + std::to_string(gen);
+        return true;
+    }
+    bool token_logprob(uint32_t slot, uint64_t gen, std::string& clause) const {
+        if (current[slot] != gen || k[slot] < 0) return false;
+        clause = k[slot] == 0 ? "-0.100000" :
+                 decoded == 1 ? "-0.100000 0:-0.100000" : "-0.200000 0:-0.200000";
+        return true;
+    }
+    bool finish_run(uint32_t slot, uint64_t gen, uint32_t occupied) {
+        if (!FakeBias::finish_run(slot, gen, occupied)) return false;
+        k[slot] = -1;
+        return true;
+    }
+};
+
+void logprobs_protocol() {
+    std::string next = "candidate-1", emitted;
+    handoff_token_logprob(next, emitted);
+    next = "candidate-2";  // grow_step's result must not replace the score emitted with candidate 1.
+    check(emitted == "candidate-1");
+    handoff_token_logprob(next, emitted);
+    check(emitted == "candidate-2");
+    Request r;
+    check(parse_request("S_LP 0 1 0", r) && r.kind == Request::Kind::logprobs && r.logprobs_top_k == 0);
+    check(parse_request("S_LP 3 1 20", r) && r.logprobs_top_k == 20);
+    for (const char* bad : {"S_LP 0 1 -1", "S_LP 0 1 21", "S_LP 0 1", "S_LP 0 1 1 2", "S_LP 0 1 1 "})
+        check(!parse_request(bad, r));
+    Fake old;
+    std::istringstream old_in("S_LP 0 1 0\nS_QUIT\n");
+    std::ostringstream old_out;
+    check(pump(old_in, old_out, old, 8, 4, 256) == Status::quit);
+    check(old_out.str().find("S_ERR invalid_request\n") != std::string::npos);
+    FakeLogprobs fake;
+    std::istringstream in(
+        "S_NEW 0\nS_LP 0 2 0\nS_LP 0 1 20\nS_CFG 0 1 0 0 0 1 0 1 0 1 0 0\nS_BIAS 0 1 1:2\n"
+        "S_RUN 0 1 2 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_BIAS 0 1 1:2\nS_CFG 0 1 0 0 0 1 0 1 0 1 0 0\nS_LP 0 1 0\n"
+        "S_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\n"
+        "S_LP 0 1 0\nS_RUN 0 1 1 1\nS_NEXT 0 1\nS_NEXT 0 1\nS_FINISH 0 1\nS_QUIT\n");
+    std::ostringstream out;
+    check(pump(in, out, fake, 8, 4, 256) == Status::quit);
+    check(out.str().find("S_ERR stale\n") != std::string::npos);
+    check(out.str().find("S_T 0 1 0\nS_LP 0 1 -0.100000 0:-0.100000\n"
+                         "S_T 0 1 0\nS_LP 0 1 -0.200000 0:-0.200000\n") != std::string::npos);
+    check(out.str().find("S_DONE 0 1 1 0 2 3\nS_ACCEPT 0 1\nS_POLL 0 1\nS_POLL 0 1\n"
+                         "S_T 0 1 0\nS_DONE 0 1 1 0 1 2\n") != std::string::npos);
+    check(out.str().find("S_LP 0 1\nS_ACCEPT 0 1\n") != std::string::npos);
+    check(out.str().find("S_T 0 1 0\nS_LP 0 1 -0.100000\nS_DONE 0 1 1 0 1 2\n") != std::string::npos);
 }
 
 void bias_protocol() {
@@ -400,4 +463,5 @@ int main() {
     sampling_frame_before_a_live_lease_is_refused_as_stale();
     bias_protocol();
     bias_reuse_guard();
+    logprobs_protocol();
 }
