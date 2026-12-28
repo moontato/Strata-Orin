@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import glob
 import os
 from strata_control import sysinfo
 import re
@@ -1657,7 +1658,81 @@ class _IntelWin:
         return out
 
 
-def gpu_reader(index=0, amd=False):
+class _Jetson:
+    """Jetson GPU load and board rail sensors, optionally filling gaps in NVML.
+
+    Power is the named INA3221 rail, which can include CPU/SoC power; it is not
+    a GPU-only measurement. No memory or PCIe figures are inferred from sysfs.
+    """
+    integrated = True
+    note = "Jetson power is an INA3221 shared rail; idle temperature may use tj-thermal"
+
+    def __init__(self, index=0, sysfs=None, nv=None):
+        self.root = sysfs or SYSFS
+        self.nv = nv if nv is not None and nv.ok() else None
+        self.loads = []
+        if sys.platform.startswith("linux") and index == 0:
+            for pattern in ("devices/platform/*.gpu/load", "devices/platform/*/*.gpu/load",
+                            "class/devfreq/*.gpu/device/load", "class/devfreq/*.gpu/load",
+                            "devices/platform/gpu.0/load", "devices/gpu.0/load"):
+                for path in sorted(glob.glob(os.path.join(self.root, pattern))):
+                    if path not in self.loads:
+                        self.loads.append(path)
+
+    def ok(self):
+        return bool(self.loads)
+
+    def name(self):
+        return (self.nv.name() if self.nv else None) or "NVIDIA Jetson GPU"
+
+    def read(self):
+        out = dict(self.nv.read()) if self.nv else {}
+        out["unified"] = True
+        if out.get("util") is None:
+            for path in self.loads:
+                value = _Amd._int(path)
+                if value is not None:
+                    out["util"] = max(0.0, min(100.0, value / 10.0))
+                    break
+        if out.get("temp") is None:
+            zones = sorted(glob.glob(os.path.join(self.root, "class/thermal/thermal_zone*")))
+            gpu = [z for z in zones if (_Amd._read(z, "type") or "").lower() == "gpu-thermal"]
+            # Other GPU zones first, then the SoC junction if the GPU is power-gated at idle.
+            other = [z for z in zones if z not in gpu and "gpu" in (_Amd._read(z, "type") or "").lower()]
+            junction = [z for z in zones if (_Amd._read(z, "type") or "").lower() == "tj-thermal"]
+            for zone in gpu + other + junction:
+                value = _Amd._int(os.path.join(zone, "temp"))
+                if value is not None and 0 < value < 150000:
+                    out["temp"] = value / 1000.0
+                    break
+        if out.get("power") is None:
+            hwmons = sorted(glob.glob(os.path.join(self.root, "class/hwmon/hwmon*")))
+            for rail in ("VDD_GPU_SOC", "VDD_CPU_GPU_CV", "VDD_GPU"):
+                found = False
+                for hw in hwmons:
+                    if (_Amd._read(hw, "name") or "").lower() != "ina3221":
+                        continue
+                    for label in sorted(glob.glob(os.path.join(hw, "in*_label"))):
+                        if (_Amd._read(hw, os.path.basename(label)) or "").upper() != rail:
+                            continue
+                        channel = os.path.basename(label)[2:-6]
+                        value = _Amd._int(os.path.join(hw, "power%s_input" % channel))
+                        if value is None or value < 0:
+                            mv = _Amd._int(os.path.join(hw, "in%s_input" % channel))
+                            ma = _Amd._int(os.path.join(hw, "curr%s_input" % channel))
+                            value = mv * ma if mv is not None and ma is not None and mv >= 0 and ma >= 0 else None
+                        if value is not None and value >= 0:
+                            out["power"] = value / 1000000.0
+                            found = True
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+        return out
+
+
+def gpu_reader(index=0, amd=False, sysfs=None):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
     tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
@@ -1667,6 +1742,13 @@ def gpu_reader(index=0, amd=False):
     if sys.platform == "darwin":
         return _Metal(index)
     nv = _Nvml(index)
+    if sys.platform.startswith("linux") and index == 0:
+        # Never consult Jetson sysfs for a successfully identified discrete card.
+        name = nv.name() if nv.ok() else None
+        if not nv.ok() or (name and any(s in name.lower() for s in ("tegra", "nvgpu", "orin"))):
+            jetson = _Jetson(index, sysfs=sysfs, nv=nv)
+            if jetson.ok():
+                return jetson
     if not nv.ok() and sys.platform.startswith("linux"):
         intel = _Intel(index)
         if intel.ok():
