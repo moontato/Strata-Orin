@@ -70,13 +70,14 @@ bool VmmRange::reserve(uint64_t bytes) {
     h_.assign((size_t)n, 0);
     return true;
 }
-void VmmRange::release() {
-    if (base_ == 0) return;
+bool VmmRange::release() {
+    if (base_ == 0) return true;
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
     auto it = g_backing.find(base_);
     if (it != g_backing.end()) { delete it->second; g_backing.erase(it); }
     base_ = 0;
     h_.clear();
+    return true;
 }
 int64_t VmmRange::mapped_count() const {
     int64_t n = 0;

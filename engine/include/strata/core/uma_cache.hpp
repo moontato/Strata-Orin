@@ -6,10 +6,16 @@
 // more bytes than the OS has left - the OOM killer then takes the engine, or the desktop.  The auto cache is therefore sized from
 // min(what the GPU says is free, the RAM the OS says is available - a reserve for the desktop).  Only the AUTO size: --expert-cache N is
 // kept as asked (the engine warns).  STRATA_UMA_RESERVE_GIB=N sets the reserve (0 = no reserve: the old sizing).
+//
+// The same arithmetic is written out below as uma_cap_free_bytes so it can be applied to a CUDA integrated device (a Jetson Orin, a
+// DGX Spark) as well as to the HIP APU path that reads it today, and so that what a start needs - uma_slot_budget - can be checked
+// before anything is allocated.
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace strata::core {
 
@@ -29,6 +35,176 @@ inline uint64_t uma_desktop_reserve_bytes(uint64_t total_ram, const char* env_gi
 /// The bytes the auto cache may use: the RAM available now, less the reserve (0 when that is already gone).
 inline uint64_t uma_cache_room_bytes(uint64_t available, uint64_t reserve) {
     return available > reserve ? available - reserve : 0;
+}
+
+/// THE CUDA-LINUX INTEGRATED CASE (a Jetson Orin, a DGX Spark): the same arithmetic as above, applied to the figure
+/// the engine sizes from.  `device_free_bytes()` (src/core/expert_cache.cpp) reads a unified-memory device with
+/// `cudaDevAttrIntegrated` and then RAISES CUDA's free figure to `MemAvailable - headroom` when the OS has more
+/// than the driver reports.  It never lowers it.  On a board whose graphics memory IS the system RAM the driver's
+/// figure is the aperture, not a second pool: what other processes hold, and what this process has already pinned,
+/// is RAM the driver does not subtract.  So the raise-only rule can leave a plan priced against bytes nobody has.
+/// Measured on an AGX Orin (61 GiB RAM, CUDA 13.2.86, aarch64, 2026-12-12 operator report): the engine's process
+/// RSS 53.4 GiB with 41.2 GiB mapped through NvMap, and 5.4 GiB of MemAvailable left - a device-side figure of
+/// "free" on such a board says nothing about those 5.4 GiB.  The cap prices the plan against the smaller of the two.
+/// Only the AUTO sizing: `--expert-cache N` is kept as asked, as above.
+inline uint64_t uma_cap_free_bytes(uint64_t gpu_free, uint64_t host_available, uint64_t reserve) {
+    const uint64_t room = uma_cache_room_bytes(host_available, reserve);
+    return gpu_free < room ? gpu_free : room;
+}
+
+/// Whether the cap is the binding number (it lowers what the GPU reported): the condition for saying so in the log.
+/// With no reserve and more RAM available than the driver reports it does not bind, which is the old sizing.
+inline bool uma_cap_binds(uint64_t gpu_free, uint64_t host_available, uint64_t reserve) {
+    return uma_cap_free_bytes(gpu_free, host_available, reserve) < gpu_free;
+}
+
+/// THE SAME FLOOR, COUNTED ONCE.  The cap above keeps `reserve` bytes of the shared pool for the OS.  The engine's
+/// `--vram-reserve-mib` keeps bytes of that SAME pool free for what it allocates after the cache.  On a board whose
+/// graphics memory is system RAM the two claims are not two reserves, and subtracting both from a figure the cap has
+/// already lowered keeps the floor out twice.
+/// Measured on an AGX Orin (61 GiB, CUDA 13.2.86, aarch64, the operator's run of 2026-12-13 against `7816738ee`):
+/// 14.81 GiB reported free, 14.83 GiB MemAvailable, the cap's 8 GiB leaving 6.83 GiB, and a second 8,192 MiB on top of
+/// it left a cache budget under zero - 0 resident expert slots, 48.3% of routing on the CPU, 25.2 tok/s aggregate
+/// against the same build uncapped at 3,045 resident slots, 75.8% on the GPU and 33.0 tok/s.
+/// The rule is the larger claim, not the sum of them: the floor is `max(taken, asked)`, and what the sizing still has
+/// to keep out itself is the part of its own reserve that the cap did not already keep.  Everything the engine really
+/// allocates after the cache - the prompt path's buffers, the drafter's bind, the late allocations - is a different
+/// kind of claim and stays deducted in full; this function is given only the keep-free figures.
+struct SharedFloor {
+    uint64_t taken_bytes = 0;       ///< the observed UMA reserve already applied to the host-available budget (not the CUDA/host gap)
+    uint64_t asked_bytes = 0;       ///< what the sizing's own reserve asks to keep out
+    uint64_t overlap_bytes = 0;     ///< the part of the sizing's reserve that is the same claim
+    uint64_t remaining_bytes = 0;   ///< what the sizing must still keep out, of its own
+    uint64_t floor_bytes = 0;       ///< max(taken, asked): the pool protected, once
+};
+
+inline SharedFloor shared_floor_once(uint64_t already_protected, uint64_t reserve_asked) {
+    SharedFloor s;
+    s.taken_bytes = already_protected;
+    s.asked_bytes = reserve_asked;
+    s.overlap_bytes = already_protected < reserve_asked ? already_protected : reserve_asked;
+    s.remaining_bytes = reserve_asked > already_protected ? reserve_asked - already_protected : 0;
+    s.floor_bytes = already_protected > reserve_asked ? already_protected : reserve_asked;
+    return s;
+}
+
+/// The reserve, in the MiB the sizing works in, after the floor the cap already protected.  With nothing protected it
+/// is the reserve as asked, which is every path that does not opt into the cap.
+inline int64_t shared_floor_reserve_mib(int64_t reserve_asked_mib, uint64_t already_protected) {
+    const uint64_t asked = reserve_asked_mib > 0 ? (uint64_t) reserve_asked_mib : 0ull;
+    const SharedFloor s = shared_floor_once(already_protected, asked << 20);
+    const uint64_t keep = s.remaining_bytes >> 20;   // a partial MiB is rounded down: the floor is never rounded up
+    return keep > (uint64_t) 0x7fffffff ? (int64_t) 0x7fffffff : (int64_t) keep;
+}
+
+/// ONE OBSERVATION, BOTH FIGURES.  A cache sizing needs two numbers from the same instant: what the board has free to
+/// price against, and what the sizing must keep out of it.  They used to be computed separately - the free figure
+/// falling back to the raw device reading when the shared-RAM reading failed, while the reserve kept the discount a
+/// previous successful reading had earned - and the pair then described no instant at all: raw bytes with a reserve
+/// already lowered by a floor this reading did not confirm, which on the board this cap exists for is a budget bigger
+/// than the pool.  A caller gets both from this function, once per observation, and re-calls it at every re-read.
+struct SharedCacheBudget {
+    uint64_t free_bytes = 0;      ///< what a sizing may price against in this observation
+    uint64_t taken_bytes = 0;     ///< actual shared reserve already applied (not the delta from the raw device figure)
+    uint64_t floor_bytes = 0;     ///< max(taken, asked): the pool this observation holds for the system
+    int64_t reserve_mib = 0;      ///< what the sizing still has to keep out of `free_bytes` itself
+    bool binds = false;           ///< the shared floor is the binding number in this observation
+};
+
+/// The pair as one shared-RAM observation gives it: `device_free` (what the device reports free), `host_available`
+/// (MemAvailable as this build reads it), `desktop_reserve` (STRATA_UMA_RESERVE_GIB or its default) and
+/// `reserve_asked_mib` (the engine's --vram-reserve-mib).  When the floor does not bind in this observation the pair is
+/// the device's own figure with the reserve asked in full: a cap that binds nothing takes nothing.
+inline SharedCacheBudget shared_cache_budget(uint64_t device_free, uint64_t host_available, uint64_t desktop_reserve,
+                                             int64_t reserve_asked_mib) {
+    SharedCacheBudget b;
+    const uint64_t asked = (uint64_t) (reserve_asked_mib > 0 ? reserve_asked_mib : 0);
+    if (desktop_reserve == 0 || !uma_cap_binds(device_free, host_available, desktop_reserve)) {
+        b.free_bytes = device_free;
+        b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);
+        return b;
+    }
+    const uint64_t capped = uma_cap_free_bytes(device_free, host_available, desktop_reserve);
+    // Only the actual UMA reserve is already protected by the host-available cap. The difference between CUDA free
+    // and `capped` can also include a stale aperture/host-availability gap; it is not reserve credit for the VRAM ask.
+    const SharedFloor sf = shared_floor_once(desktop_reserve, asked << 20);
+    b.binds = true;
+    b.free_bytes = capped;
+    b.taken_bytes = sf.taken_bytes;
+    b.floor_bytes = sf.floor_bytes;
+    b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, sf.taken_bytes);
+    return b;
+}
+
+/// The pair when the shared-RAM observation could not be made at all: the device's raw figure and its reserve asked in
+/// FULL.  It is the sizing the engine had before this cap existed, and it is the only pair an unconfirmed floor may
+/// produce - the raw figure with the reserve already discounted is a budget that was never observed by anything.
+inline SharedCacheBudget shared_cache_budget_unobserved(uint64_t device_free, int64_t reserve_asked_mib) {
+    SharedCacheBudget b;
+    b.free_bytes = device_free;
+    b.reserve_mib = shared_floor_reserve_mib(reserve_asked_mib, 0);
+    return b;
+}
+
+/// WHAT A START WITH SEVERAL SESSIONS OF ONE LONG CONTEXT COSTS on such a board, and whether the shared pool has it.
+/// `bytes_per_token` is the KV cost of one session's token (the caller's own figure: for the Q4 GGUF engine's INT8 KV
+/// it is 2 * n_head_kv * head_dim bytes plus one fp16 scale per 64 elements, in the QSA layers only - 10,560 B/token
+/// for q4_lite: 10 of its 40 layers, n_head_kv 2, head_dim 256; the indexer's pooled keys and the GDN state are not
+/// in that number and are added by the caller when it has them).  Saturating: a product that would wrap reports the
+/// wrap as "no session fits", never as a small number.
+struct UmaSlotBudget {
+    uint64_t bytes_per_session = 0;   ///< bytes_per_token * max_context, saturated
+    uint64_t total = 0;               ///< that many sessions, saturated
+    uint64_t budget = 0;              ///< what the shared pool can give
+    uint64_t sessions_fit = 0;        ///< how many sessions the budget holds
+    bool wrapped = false;             ///< the estimate could not be formed without wrapping
+    bool fits = false;                ///< all `sessions` fit in `budget`
+};
+
+inline UmaSlotBudget uma_slot_budget(uint64_t budget, uint64_t bytes_per_token, uint64_t max_context, uint64_t sessions) {
+    UmaSlotBudget b;
+    b.budget = budget;
+    constexpr uint64_t kMax = ~uint64_t{0};
+    if (bytes_per_token == 0 || max_context == 0 || sessions == 0) return b;   // nothing asked: nothing to fit
+    if (bytes_per_token > kMax / max_context) { b.wrapped = true; return b; }
+    b.bytes_per_session = bytes_per_token * max_context;
+    if (b.bytes_per_session > kMax / sessions) { b.wrapped = true; b.total = kMax; return b; }
+    b.total = b.bytes_per_session * sessions;
+    b.sessions_fit = b.bytes_per_session ? budget / b.bytes_per_session : 0;
+    b.fits = b.total <= budget;
+    return b;
+}
+
+/// The admission line: the pool, the demand, and what it says about this start.  Names the arithmetic it used.
+inline std::string uma_slot_budget_line(const UmaSlotBudget& b, const char* what, uint64_t bytes_per_token,
+                                        uint64_t max_context, uint64_t sessions) {
+    constexpr double GiB = 1073741824.0;
+    char buf[512];
+    if (b.wrapped) {
+        std::snprintf(buf, sizeof buf,
+                      "strata: %s: the shared-pool estimate for %llu session(s) of %llu tokens at %llu B/token "
+                      "overflows 64 bits; refusing to plan against it",
+                      what, (unsigned long long) sessions, (unsigned long long) max_context,
+                      (unsigned long long) bytes_per_token);
+        return buf;
+    }
+    if (b.fits) {
+        std::snprintf(buf, sizeof buf,
+                      "strata: %s: %llu session(s) x %llu tokens at %llu B/token = %.2f GiB of the %.2f GiB this "
+                      "shared pool can give (%.2f GiB left); the board's RAM and its graphics memory are one pool",
+                      what, (unsigned long long) sessions, (unsigned long long) max_context,
+                      (unsigned long long) bytes_per_token, b.total / GiB, b.budget / GiB,
+                      (b.budget > b.total ? (b.budget - b.total) / GiB : 0.0));
+        return buf;
+    }
+    std::snprintf(buf, sizeof buf,
+                  "strata: %s: %llu session(s) x %llu tokens at %llu B/token = %.2f GiB, the shared pool has "
+                  "%.2f GiB: room for %llu session(s) of this context. A smaller --max-context, fewer --batch slots, "
+                  "a smaller expert cache or a denser --kv fits",
+                  what, (unsigned long long) sessions, (unsigned long long) max_context,
+                  (unsigned long long) bytes_per_token, b.total / GiB, b.budget / GiB,
+                  (unsigned long long) b.sessions_fit);
+    return buf;
 }
 
 /// G16 (Q4-P8, 2026-11-08): the reserve the auto cache keeps free on Windows HIP when none was given.  A DISCRETE card of 15 GiB or more gets the floor (#1376: a

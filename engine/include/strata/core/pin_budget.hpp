@@ -22,6 +22,7 @@
 // outstanding, which is what the WDDM ceiling does on Windows.  It lets Linux reproduce the exhaustion.
 #pragma once
 
+#include "strata/core/cleanup_failstop.hpp"
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -82,7 +83,8 @@ inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags
 }
 inline void free_locked(State& s, void* p) {
     if (p == nullptr) return;
-    (void) cudaFreeHost(p);
+    const cudaError_t result = cudaFreeHost(p);
+    if (result != cudaSuccess) cleanup_failstop("cudaFreeHost", (unsigned long long)(uintptr_t)p, (long long)result);
     sim_uncharge(s, p);
 }
 

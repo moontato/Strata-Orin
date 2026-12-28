@@ -11,6 +11,8 @@
 //     `vmm_available() == false` so the engine uses its standard static/paged KV path.
 //   - `STRATA_SYCL_VMM=0` disables Level Zero VMM explicitly.
 #include "strata/core/vmm.hpp"
+#include "strata/core/cleanup_failstop.hpp"
+#include <limits>
 #include "strata/ze_abi.hpp"
 
 #include <dpct/dpct.hpp>
@@ -68,16 +70,20 @@ const L0VmmState& state() {
             pdesc.size = gran;
             ze_physical_mem_handle_t ph = nullptr;
             if (z.physicalMemCreate(zctx, zdev, &pdesc, &ph) != ZE_RESULT_SUCCESS || ph == nullptr) {
-                z.virtualMemFree(zctx, probe_va, gran);
+                const ze_result_t e = z.virtualMemFree(zctx, probe_va, gran);
+                if (e != ZE_RESULT_SUCCESS) cleanup_failstop("zeVirtualMemFree probe", (unsigned long long)(uintptr_t)probe_va, (long long)e);
                 return;
             }
             const ze_result_t mr = z.virtualMemMap(
                 zctx, probe_va, gran, ph, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
             if (mr == ZE_RESULT_SUCCESS) {
-                z.virtualMemUnmap(zctx, probe_va, gran);
+                const ze_result_t e = z.virtualMemUnmap(zctx, probe_va, gran);
+                if (e != ZE_RESULT_SUCCESS) cleanup_failstop("zeVirtualMemUnmap probe", (unsigned long long)(uintptr_t)probe_va, (long long)e);
             }
-            z.physicalMemDestroy(zctx, ph);
-            z.virtualMemFree(zctx, probe_va, gran);
+            const ze_result_t de = z.physicalMemDestroy(zctx, ph);
+            if (de != ZE_RESULT_SUCCESS) cleanup_failstop("zePhysicalMemDestroy probe", (unsigned long long)(uintptr_t)ph, (long long)de);
+            const ze_result_t fe = z.virtualMemFree(zctx, probe_va, gran);
+            if (fe != ZE_RESULT_SUCCESS) cleanup_failstop("zeVirtualMemFree probe", (unsigned long long)(uintptr_t)probe_va, (long long)fe);
             if (mr != ZE_RESULT_SUCCESS) return;
 
             st.ctx = zctx;
@@ -114,37 +120,41 @@ VmmChunk vmm_chunk_new() {
 void vmm_chunk_free(VmmChunk h) {
     if (h == 0) return;
     const L0VmmState& st = state();
-    if (!st.ok) return;
-    strata::ze::api().physicalMemDestroy(st.ctx, reinterpret_cast<ze_physical_mem_handle_t>(static_cast<uintptr_t>(h)));
+    if (!st.ok) cleanup_failstop("zePhysicalMemDestroy unavailable", h, -1);
+    const ze_result_t e = strata::ze::api().physicalMemDestroy(st.ctx, reinterpret_cast<ze_physical_mem_handle_t>(static_cast<uintptr_t>(h)));
+    if (e != ZE_RESULT_SUCCESS) cleanup_failstop("zePhysicalMemDestroy", h, (long long)e);
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
-    release();
+    if (!release()) return false;
     const L0VmmState& st = state();
-    if (!st.ok || bytes == 0) return false;
+    if (!st.ok || bytes == 0 || bytes > std::numeric_limits<uint64_t>::max() - (st.gran - 1)) return false;
     const uint64_t n = (bytes + st.gran - 1) / st.gran;
+    if (n > std::numeric_limits<size_t>::max() / st.gran || n > (uint64_t)std::numeric_limits<int64_t>::max()) return false;
+    std::vector<VmmChunk> handles(static_cast<size_t>(n), 0);
     void* va = nullptr;
     if (strata::ze::api().virtualMemReserve(st.ctx, nullptr, static_cast<size_t>(n * st.gran), &va) != ZE_RESULT_SUCCESS ||
         va == nullptr) {
         return false;
     }
     base_ = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(va));
-    h_.assign(static_cast<size_t>(n), 0);
+    h_.swap(handles);
     return true;
 }
 
-void VmmRange::release() {
-    if (base_ == 0) return;
+bool VmmRange::release() {
+    if (base_ == 0) return true;
     const L0VmmState& st = state();
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    if (st.ok) {
-        strata::ze::api().virtualMemFree(
-            st.ctx,
-            reinterpret_cast<const void*>(static_cast<uintptr_t>(base_)),
-            static_cast<size_t>(static_cast<uint64_t>(h_.size()) * st.gran));
-    }
+    if (!st.ok) cleanup_failstop("zeVirtualMemFree unavailable", base_, -1);
+    const ze_result_t e = strata::ze::api().virtualMemFree(
+        st.ctx, reinterpret_cast<const void*>(static_cast<uintptr_t>(base_)),
+        static_cast<size_t>(static_cast<uint64_t>(h_.size()) * st.gran));
+    if (e != ZE_RESULT_SUCCESS) cleanup_failstop("zeVirtualMemFree", base_, (long long)e);
     base_ = 0;
     h_.clear();
+    poisoned_ = false;
+    return true;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -191,8 +201,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
     const L0VmmState& st = state();
     const VmmChunk h = h_[static_cast<size_t>(i)];
     const void* addr = reinterpret_cast<const void*>(static_cast<uintptr_t>(base_ + static_cast<uint64_t>(i) * st.gran));
-    if (!st.ok || strata::ze::api().virtualMemUnmap(st.ctx, addr, static_cast<size_t>(st.gran)) != ZE_RESULT_SUCCESS)
-        return 0;
+    if (!st.ok) cleanup_failstop("zeVirtualMemUnmap unavailable", (unsigned long long)(uintptr_t)addr, -1);
+    const ze_result_t e = strata::ze::api().virtualMemUnmap(st.ctx, addr, static_cast<size_t>(st.gran));
+    if (e != ZE_RESULT_SUCCESS) cleanup_failstop("zeVirtualMemUnmap", (unsigned long long)(uintptr_t)addr, (long long)e);
     h_[static_cast<size_t>(i)] = 0;
     return h;
 }

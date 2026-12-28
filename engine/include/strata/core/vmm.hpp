@@ -59,8 +59,9 @@ public:
 
     /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.
     bool reserve(uint64_t bytes);
-    /// Unmaps and frees every chunk, then the addresses.
-    void release();
+    /// Unmaps and frees every chunk, then the addresses. A driver cleanup
+    /// refusal terminates the process; it must not continue with lost ownership.
+    bool release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
@@ -80,9 +81,11 @@ private:
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
+    bool poisoned_ = false;     // failed access followed by failed unmap: do not treat it as usable
 };
 
 template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {
+    if (poisoned_) return false;
     lo = lo < 0 ? 0 : lo;
     hi = hi > chunks() ? chunks() : hi;
     int64_t run = -1;   // access is set once per run of newly mapped chunks (it costs as much as the map)
