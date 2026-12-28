@@ -21,6 +21,7 @@
 
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_head_rule.hpp"
+#include "strata/core/mtp_shared_load_price.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
@@ -127,6 +128,9 @@ public:
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
     bool owns_arena() const { return owns_arena_; }
+    /// Price another load with the same geometry, max_t, attention window, expert format and k,
+    /// sharing this loaded drafter's weights and using fully resident KV. Bind/graphs are separate.
+    const MtpSharedLoadPrice& shared_load_price() const { return shared_load_price_; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -157,6 +161,12 @@ public:
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
+    /// Allocate an owned residual staging window for an isolated opt-in serving drafter.
+#if defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    bool allocate_window_R(std::string& err) { err = "mtp: owned residual windows are not supported on SYCL"; return false; }
+#else
+    bool allocate_window_R(std::string& err);
+#endif
     void set_window_R(const float* window_R) { window_R_ = window_R; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
@@ -220,10 +230,13 @@ public:
     /// Executes one batched multi-slot draft round (`n_drafts` in 1..3 drafts per slot) on this drafter's stream and workspace.
     bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err, int n_drafts = 1);
 
-    /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
-    /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
-    /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
-    /// greedy one keeps the argmax drafts and their graphs.  A no-op when the switch is off.
+    /// Opt into coupled sampler setup even when the process environment switch is absent. Call before bind_bytes()/bind(); off by default.
+    void enable_coupled_draft(bool on) { coupled_requested_ = on; }
+    /// Opt into proposal-probability storage independently of STRATA_SPEC_PROB, before bind_bytes()/bind().
+    void enable_spec_prob(bool on) { spec_prob_requested_ = on; }
+    /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1 or explicit opt-in, set up by bind()):
+    /// the request's sampling. A sampled request (temperature > 0, not greedy) then drafts by sampling with the target's
+    /// chain and Philox draw for the verifying row; a greedy one keeps argmax drafts and their graphs. A no-op when off.
     void set_draft_sampling(const strata::kernels::SamplerParams& sp);
     /// Coupled mode with penalties: the history the next draft() chain starts from - what the session holds after the
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
@@ -247,7 +260,17 @@ public:
     /// The rows the next round reads (null: the bound `window_R`), copied into the bound buffer before the round.
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
+    /// When coupled sampling was set up by bind(), capture its separate graph bank as well as the greedy bank.
+    /// Passing `capture_coupled=true` requires that setup.
     bool prepare_chain(std::string& err);
+#if defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    bool prepare_chain(std::string& err, bool capture_coupled) {
+        if (capture_coupled) { err = "mtp: coupled chain graphs are not supported on SYCL"; return false; }
+        return prepare_chain(err);
+    }
+#else
+    bool prepare_chain(std::string& err, bool capture_coupled);
+#endif
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
@@ -374,7 +397,7 @@ private:
     bool setup_coupled(std::string& err);
     cudaGraphExec_t round_exec_c_[2][kMtpGraphT] = {};
     cudaGraphExec_t step_exec_c_[2][kMtpGraphT] = {};
-    bool coupled_ok_ = false, coupled_active_ = false;
+    bool coupled_ok_ = false, coupled_active_ = false, coupled_requested_ = false, spec_prob_requested_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
     int select_j_ = -1;
@@ -393,6 +416,7 @@ private:
     const WeightTable* wt_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
+    float* owned_window_R_ = nullptr;
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
@@ -412,7 +436,7 @@ private:
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
-    bool force_on_ = false, chain_live_ = false;
+    bool force_on_ = false, chain_live_ = false, chain_coupled_ = false;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
@@ -422,6 +446,7 @@ private:
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    MtpSharedLoadPrice shared_load_price_{UINT64_MAX};
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[kMtpGraphT] = {};
     cudaGraphExec_t prefill_dev_exec_[kMtpGraphT] = {};

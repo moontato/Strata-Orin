@@ -2,6 +2,7 @@
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/batch_wide_groups.hpp"
+#include "strata/core/cleanup_failstop.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/mtp_indirect_contract.hpp"
@@ -330,6 +331,7 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (owns_arena_ && arena_) cudaFree(arena_);
     if (owns_head_logits_ && head_logits_) cudaFree(head_logits_);
+    if (owned_window_R_) cudaFree(owned_window_R_);
     if (owns_draft_head_ && dhead_) {
         strata::kernels::native_q6_k_unpack(dhead_);
         strata::kernels::native_q8_0_sm60_release(dhead_);
@@ -437,6 +439,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
+    shared_load_price_.state = std::numeric_limits<uint64_t>::max();
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     rt_dir_ = rt_dir;
@@ -769,6 +772,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
     if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
     const bool slim = strata::core::mtp_slim_enabled();
+    if (ss.qsa_states[ss.qsa_primary()].kv_shared_q8 &&
+        ((shared != nullptr && shared->kv_arena_ != nullptr) || shared_kv_cells_ > 0)) {
+        err = "mtp: upstream shared KV arena cannot be combined with Orin shared Q8 session backing";
+        return false;
+    }
     int64_t ring = strata::core::mtp_slim_ring_arg(slim, window, max_cells, max_t);
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
@@ -776,6 +784,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+    const uint64_t shared_private_state_bytes = (qsa_kv_elastic() || qsa_slot_kv_elastic())
+        ? std::numeric_limits<uint64_t>::max()
+        : qsa_state_bytes(g, max_cells, false, strata::core::mtp_slim_ring_fallback_arg(slim));
+    auto release_failed_arena = [&] {
+        if (state_arena_ == nullptr) return;
+        const cudaError_t e = cudaFree(state_arena_);
+        if (e != cudaSuccess)
+            cleanup_failstop("cudaFree MTP failed state arena", (unsigned long long)(uintptr_t)state_arena_, (long long)e);
+        state_arena_ = nullptr;
+    };
     if (shared != nullptr && shared->kv_arena_ != nullptr) {
         kv_arena_ = shared->kv_arena_;
     } else if (shared == nullptr && shared_kv_cells_ > 0) {
@@ -831,8 +849,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 return false;
             }
             if (qsa_state_init(g, ring_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], -1) == 0) {
-                cudaFree(state_arena_);
-                state_arena_ = nullptr;
+                release_failed_arena();
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: ring state init failed";
@@ -857,6 +874,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             std::shared_ptr<SharedKvBinding> mtp_bind;
             if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring,
                                kv_arena_, &mtp_bind, 0) == 0) {
+                release_failed_arena();
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: shared K/V state init failed";
@@ -870,8 +888,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 err = "mtp: the K/V state does not fit";
                 return false;
             }
+            const bool can_retry = qsa_state_host_bytes(g, max_cells, ring) != 0;
             if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-                if (st_.kv_mode == 0) {
+                if (!can_retry) {
+                    release_failed_arena();
                     qsa_set_kv_int8(kv_int8_was);
                     qsa_set_kv_hybrid(kv_hybrid_was);
                     err = "mtp: state init failed";
@@ -879,8 +899,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
                 std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
                 cudaGetLastError();
-                cudaFree(state_arena_);
-                state_arena_ = nullptr;
+                release_failed_arena();
                 st_ = QsaState{};
                 ring = strata::core::mtp_slim_ring_fallback_arg(slim);   // fully resident (still no indexer when slim)
                 sb = qsa_state_bytes(g, max_cells, false, ring);
@@ -891,6 +910,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+                    release_failed_arena();
                     qsa_set_kv_int8(kv_int8_was);
                     qsa_set_kv_hybrid(kv_hybrid_was);
                     err = "mtp: state init failed";
@@ -1050,6 +1070,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
         }
     }
+    // Conservative price for a further fully resident private state and scratch arena.
+    shared_load_price_.state = shared_private_state_bytes;
+    shared_load_price_.arena = MtpSharedLoadPrice::sum({share_arena_bytes, strata::kernels::kMtpTop4ScratchBytes});
+    // Upstream also maps two top-4 result buffers for each drafter.
+    const uint64_t top4_mapped = ((kTop4MaxSteps * 4ull * 4ull + 64 + 65535ull) & ~65535ull);
+    shared_load_price_.staging = MtpSharedLoadPrice::sum({
+        MtpSharedLoadPrice::host_staging(T, NH, strata::kernels::qsa_step_bytes(), force_on_, floor_on_),
+        top4_mapped, top4_mapped});
+    shared_load_price_.temporary = W * (uint64_t) cap_ * sizeof(int32_t);
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
@@ -1269,10 +1298,15 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     }
     uint64_t bytes = (head_logits_ ? 0 : strata::core::mtp_slim_bind_logits_bytes(slim, owns_arena_, wt_rows, n_vocab, dvocab_n)) +
                      dhead_bytes;
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
-    // the split scratch (64 lists of 64 entries at most) and the parameters
-    if (coupled_draft_env() && cparams_ == nullptr)
+    // Coupled draft sampling (environment or explicit opt-in): an upper bound on sampler allocations.
+    if ((coupled_draft_env() || coupled_requested_ || spec_prob_requested_) && cparams_ == nullptr)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
+    if (spec_prob_requested_ && h_q_ == nullptr) {
+        const uint64_t q = (uint64_t) max_t_ * (uint64_t) kSpecQStride * sizeof(int32_t);
+        // In the explicit shared-serving mode the sampler also owns two mapped host buffers
+        // (parameters and history); unlike the device sampler above, these are not in its byte estimate.
+        bytes += ((q + 65535ull) & ~65535ull) + 2ull * 65536ull;
+    }
     return bytes;
 }
 
@@ -1293,8 +1327,8 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
-                             "argmax drafts\n", (long long) nv);
+        std::fprintf(stderr, "strata mtp: %lld draft logits are too wide for the coupled sampler; argmax drafts\n",
+                     (long long) nv);
         return true;
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
@@ -1305,7 +1339,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
         return false;
     }
-    if (spec_prob_env() &&
+    if ((spec_prob_env() || spec_prob_requested_) &&
         !mapped((size_t) max_t_ * (size_t) kSpecQStride * sizeof(int32_t), (void**) &h_q_, (void**) &m_q_)) {
         err = "mtp: the draft distributions' buffer does not fit";
         return false;
@@ -1330,15 +1364,15 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         return false;
     }
     coupled_ok_ = true;
-    if (spec_prob_env())
-        std::fprintf(stderr, "strata mtp: probabilistic draft acceptance on (STRATA_SPEC_PROB): sampled requests draft by "
+    if (spec_prob_env() || spec_prob_requested_)
+        std::fprintf(stderr, "strata mtp: probabilistic draft acceptance on: sampled requests draft by "
                              "sampling the draft head's distribution over %lld tokens; %s\n", (long long) nv,
                      spec_gate_pick()
                          ? "pick gate: masked mu offers, min(1, p/mu) acceptance and (p-mu)+ rejection/NULL residuals"
                          : "top gate (compatibility): q offers, min(1, p/q) acceptance and (p-q)+ rejection residuals");
     else
-        std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
-                             "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+        std::fprintf(stderr, "strata mtp: coupled draft sampling on: sampled requests draft with the target's chain and "
+                             "Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
 
@@ -1424,6 +1458,28 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }
 }  // namespace
 
+bool MtpDrafter::allocate_window_R(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    err = "mtp: owned residual windows are not supported on Metal";
+    return false;
+#else
+    const OnDevice on_device(device_);
+    if (owned_window_R_ != nullptr) return true;
+    if (g_ == nullptr || max_t_ <= 0 || window_R_ != nullptr ||
+        (uint64_t) max_t_ > UINT64_MAX / ((uint64_t) g_->hc_dim() * sizeof(float))) {
+        err = "mtp: cannot allocate an owned residual window for this drafter";
+        return false;
+    }
+    const uint64_t bytes = (uint64_t) max_t_ * (uint64_t) g_->hc_dim() * sizeof(float);
+    if (cudaMalloc((void**) &owned_window_R_, (size_t) bytes) != cudaSuccess) {
+        err = "mtp: the owned residual staging window does not fit";
+        return false;
+    }
+    window_R_ = owned_window_R_;
+    return true;
+#endif
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
@@ -1433,7 +1489,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
-    window_R_ = window_R;
+    if (window_R != nullptr || owned_window_R_ == nullptr) window_R_ = window_R;
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -1634,7 +1690,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                                  : "installed draft_vocab.bin is single-tier or too small to split"),
                      dhead_ == nullptr ? "full" : "subset");
     }
-    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    if ((coupled_draft_env() || coupled_requested_ || spec_prob_requested_) && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
 
@@ -3272,6 +3328,10 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
 }
 
 bool MtpDrafter::prepare_chain(std::string& err) {
+    return prepare_chain(err, false);
+}
+
+bool MtpDrafter::prepare_chain(std::string& err, bool capture_coupled) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
@@ -3279,12 +3339,17 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     if (!drain_pending(err)) return false;
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
     if (!owns_arena_) { err = "mtp: async chains require a private scratch arena"; return false; }
+    if (capture_coupled && !coupled_ok_) { err = "mtp: coupled chain graphs need coupled sampling setup"; return false; }
     const int n_tiers = vocab_tier_.enabled() ? 2 : 1;
     for (int tr = 0; tr < n_tiers; ++tr) {
-        for (int T = 1; T <= max_t_; ++T)
+        for (int T = 1; T <= max_t_; ++T) {
             if (!capture_round(T, false, tr, err)) return false;
-        for (int j = 1; j <= max_t_ - 2; ++j)
+            if (coupled_ok_ && !capture_round(T, true, tr, err)) return false;
+        }
+        for (int j = 1; j <= max_t_ - 2; ++j) {
             if (!capture_step(j, false, tr, err)) return false;
+            if (coupled_ok_ && !capture_step(j, true, tr, err)) return false;
+        }
     }
     if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: event creation failed";
@@ -3315,9 +3380,17 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         return false;
     }
     const int tier = vocab_tier_.step_round(tokens, T);
-    if (round_exec_[tier][T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    const bool cp = coupled_active_;
+    if (cp && n_force != 0) { err = "mtp: coupled chains do not accept forced draft tokens"; return false; }
+    if ((cp ? round_exec_c_[tier][T] : round_exec_[tier][T]) == nullptr) {
+        err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+        return false;
+    }
     for (int j = 1; j < n_out; ++j)
-        if (step_exec_[tier][j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if ((cp ? step_exec_c_[tier][j] : step_exec_[tier][j]) == nullptr) {
+            err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+            return false;
+        }
     const Clock::time_point t0 = Clock::now();
     if (st_.shared_kv) {
         const int64_t end_c = std::min<int64_t>(st_.max_cells, std::max<int64_t>(p + T, p + a + max_t_ - 1));
@@ -3345,10 +3418,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!stage_source_R(T, err)) return false;
     chain_tier_ = tier;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[tier][T], cs_) == cudaSuccess;
+    bool ok = cudaGraphLaunch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[tier][j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) == cudaSuccess;
         if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
@@ -3359,6 +3432,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
+    chain_coupled_ = cp;
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
@@ -3372,13 +3446,18 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
     if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    const bool cp = chain_coupled_;
     for (int j = chain_n_; j < n_out; ++j)
-        if (step_exec_[chain_tier_][j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+        if ((cp ? step_exec_c_[chain_tier_][j] : step_exec_[chain_tier_][j]) == nullptr) {
+            err = cp ? "mtp: coupled chain graphs not prepared" : "mtp: chain graphs not prepared";
+            return false;
+        }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[chain_tier_][j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        ok = cudaGraphLaunch((cp ? step_exec_c_[chain_tier_][j] : step_exec_[chain_tier_][j]), cs_) == cudaSuccess &&
+             cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
