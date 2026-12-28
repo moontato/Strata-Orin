@@ -187,7 +187,13 @@ int main() {
             ConversationSpill s;
             check(s.open(proot, cap, e, &cleaned, &A, &adopted) && s.persistent() && adopted == 0 && cleaned == 1, "persist: model A's start removes B's folder");
             check(!fs::exists(proot / spill_detail::persist_name(B.model)) && s.dir().filename() == spill_detail::persist_name(A.model), "persist: B's folder gone, A's is fp-<hex>");
-            check(s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3, "persist: three entries written");
+            SavedConversation learned = img({1, 2, 3, 4}, 7);
+            learned.policy_learned.count = 1;
+            learned.policy_learned.target[0] = 8192;
+            learned.policy_learned.observed = 4;
+            learned.policy_learned.repeats = 1;
+            check(s.put(learned, A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3,
+                  "persist: three entries written; the running entry has process-local learning");
             ConversationSpill other;   // a second live engine of the same model: falls back to its own per-process folder
             check(other.open(proot, cap, e, nullptr, &A, &adopted) && !other.persistent() && adopted == 0 && other.dir() != s.dir(), "persist: a second engine of the model gets its own folder");
             other.close();
@@ -208,7 +214,9 @@ int main() {
                 check(s.size() == 3 && s.find(m.serial), "RAM refusal: the entry stays");
             }
             check(s.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({1, 2, 3, 4}) &&
-                  back.live.gdn == std::vector<uint8_t>(1 << 20, 7), "restart: read back byte for byte");
+                  back.live.gdn == std::vector<uint8_t>(1 << 20, 7) && back.policy_learned.count == 0 &&
+                  back.policy_learned.observed == 0 && back.policy_learned.repeats == 0,
+                  "restart: read the session byte for byte, but do not invent policy state absent from the persistent index");
             check(s.size() == 3 && s.find(m.serial), "a read leaves the entry in place");
             // least recently USED goes at the cap: {10,11} was written after {1,2,3,4} but the read made {1,2,3,4} the freshest
             check(s.put(img({30, 31}, 4), A, e) && s.size() == 3, "LRU: a fourth at the cap");
@@ -437,7 +445,14 @@ int main() {
         ConversationSpill sp;
         // room for two entries of ~2 MiB each (1 MiB payload + the 1 MiB margin per write)
         check(sp.open(root, (uint64_t(7) << 19), err) && sp.enabled(), "the tier opens");
-        check(sp.put(img({1, 2, 3, 4}, 7, {1, 2}), id, err) && sp.put(img({5, 6, 7}, 9), id, err) && sp.size() == 2, "two entries written");
+        SavedConversation first_image = img({1, 2, 3, 4}, 7, {1, 2});
+        SavedConversation second_image = img({5, 6, 7}, 9);
+        second_image.policy_learned.count = 1;
+        second_image.policy_learned.target[0] = 8192;
+        second_image.policy_learned.observed = 4;
+        second_image.policy_learned.repeats = 1;
+        check(sp.put(first_image, id, err) && sp.put(second_image, id, err) && sp.size() == 2,
+              "two entries written, one with its own learned retention target");
         const fs::path first = sp.entry(0).file;
         check(fs::exists(first) && fs::exists(sp.entry(1).file), "their files exist");
         check(sp.bytes() == sp.entry(0).bytes + sp.entry(1).bytes && sp.budget().reserved == 0, "the budget counts what is written");
@@ -449,7 +464,10 @@ int main() {
         SavedConversation back;
         const fs::path taken = sp.entry(m.index).file;
         check(sp.take(m.index, id, {}, back, err) && back.live.ids == std::vector<int32_t>({5, 6, 7}) &&
-              back.live.gdn == std::vector<uint8_t>(1 << 20, 9), "taken back byte for byte");
+              back.live.gdn == std::vector<uint8_t>(1 << 20, 9) && back.policy_learned.count == 1 &&
+              back.policy_learned.target[0] == 8192 && back.policy_learned.observed == 4 &&
+              back.policy_learned.repeats == 1,
+              "taken back byte for byte, including process-local policy state held beside the session file");
         check(sp.size() == 1 && !fs::exists(taken) && sp.bytes() == sp.entry(0).bytes, "a taken entry leaves the tier");
         // a checkpoint match
         check(sp.put(img({20, 21, 22, 23}, 5, {20, 21}), id, err), "an entry with a checkpoint");

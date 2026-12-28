@@ -319,6 +319,9 @@ public:
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
         bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
+        // Process-local retention metadata travels with this entry while it is spilled; the session file and persistent
+        // index do not serialize it, so an entry adopted after restart correctly starts with the plain rule.
+        checkpoint_policy::LearnedPlain policy_learned;
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
@@ -421,6 +424,7 @@ public:
 #else
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
+            e.policy_learned = image.policy_learned;
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
@@ -483,6 +487,7 @@ public:
         if (ram_short) *ram_short = false;
         std::filesystem::path f;
         bool peer = false, keep = false;
+        checkpoint_policy::LearnedPlain policy_learned;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
@@ -490,6 +495,7 @@ public:
             f = entries_[i].file;
             peer = entries_[i].peer;
             keep = peer || ns_.persistent();
+            policy_learned = entries_[i].policy_learned;
             entries_[i].used = ++tick_;
             if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
@@ -523,7 +529,10 @@ public:
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
-        if (ok) out = std::move(image);
+        if (ok) {
+            image.policy_learned = policy_learned;   // process-local metadata kept beside the spilled session file
+            out = std::move(image);
+        }
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/ckpt_cow.hpp"
+#include "strata/core/checkpoint_policy.hpp"
 #include "strata/core/conversation_buffer.hpp"
 
 #include <algorithm>
@@ -237,6 +238,12 @@ struct SavedConversation {
     int64_t layer_lo = 0, layer_hi = 0;
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
+    // --checkpoint-policy adaptive: the positions THIS conversation's requests stopped reusing at, learned from the
+    // chain above (checkpoint_policy.hpp).  It travels with the chain it was learned from: a park carries it, a restore
+    // from RAM gives it back, and a record dropped or superseded takes it along.  In-memory only - the session-file
+    // and SSD formats below have no field for it - so a conversation read back from disk starts with nothing learned,
+    // which is the plain rule rather than a half-remembered one.
+    checkpoint_policy::LearnedPlain policy_learned;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
 #ifdef STRATA_WITH_LOOP
