@@ -142,7 +142,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
                            ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
-                           ext_kv ? (int32_t) j : -1) == 0)
+                           ext_kv ? (int32_t) j : -1, true, false) == 0)
             return 0;
     }
     s.shared_kv = binding;
@@ -171,14 +171,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
+    if (s.qsa_alloc > 0 && !qsa_rope_publish_registration(g, s.qsa_states[s.qsa_ord0])) return 0;
     return used;
 }
 
 void session_release(SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
+            QsaState& qs = s.qsa_states[s.qsa_ord0 + j];
+            // The caller must quiesce graph and kernel users before teardown.
+            strata::kernels::rope_table_release(qs.cos_tab);
+            qsa_rope_release_registration(qs);
         }
 }
 

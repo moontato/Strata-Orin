@@ -432,6 +432,13 @@ struct GpuPlanSink {
     unsigned long long* dst2 = nullptr;
     unsigned long long staging = 0;
     int64_t staging_cap = 0;
+    /// The expert groups one window-layer can put on the device.  A group consumes a staging blob only when the mode
+    /// stages it (pcie_mode 0: the copy engine; 2: a copy kernel inside the graph), so those modes are bounded by
+    /// `staging_cap`.  In direct mode (1) the grouped kernel reads the blob through its device alias and no staging
+    /// slot is taken, so a window that routes more distinct experts than the verifier has staging blobs - a window
+    /// wider than one row's experts over a cold expert cache - states its own bound here.  0 keeps `staging_cap`,
+    /// which is what every plan that does not ask gets.  pcie_group_limit() is the bound the dispatch applies.
+    int64_t pcie_group_cap = 0;
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
@@ -449,6 +456,24 @@ struct GpuPlanSink {
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
+
+/// The expert-group tables expert_pool_dispatch_multi indexes this window's layer through (`dma_src`, `mapped_src`,
+/// `pcie_i0`).  A window's groups are at most its routed entries, and its entries are at most kMaxWindowEntries;
+/// 128 covers a build with STRATA_VERIFY_MAX_T 8 (8 rows x the 10 experts a row routes = 80 groups).  It is a table
+/// size, not a policy: a plan that needs fewer groups gets fewer, exactly as before.
+inline constexpr int64_t kMaxPcieGroups = 128;
+
+/// How many expert groups this plan can hand the device for one window-layer: the mode's own capacity - the staging
+/// blobs when a group consumes one, the plan's requested bound when it does not - never more than the plan's group
+/// capacity (a group holds at least one entry) nor the dispatch's group tables.
+inline int64_t pcie_group_limit(const GpuPlanSink& P) {
+    if (P.cap <= 0) return 0;   // a plan with no group arrays hands the device no groups
+    int64_t cap = P.pcie_mode == 1 && P.pcie_group_cap > 0 ? P.pcie_group_cap : P.staging_cap;
+    if (cap < 0) cap = 0;
+    if (cap > P.cap) cap = P.cap;               // a group holds at least one entry: the plan's arrays bound it
+    if (cap > kMaxPcieGroups) cap = kMaxPcieGroups;
+    return cap;
+}
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
 /// forgetting): the CPU pool's time with n_c CPU and n_p PCIe experts, a + c n_c + d n_p (none: p0) - d is the PCIe
@@ -667,6 +692,11 @@ struct ExpertDispatch {
     int pcie_num = 0;
     PcieModel pcie_model;          ///< Verifier::set_pcie_balance: the PCIe count from measured costs
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    /// A miss the plan could not give the device, counted by why it could not: `miss_no_group` - the window's group
+    /// list (pcie_group_limit) was full; `miss_no_alias` - the blob is unpinned, or direct mode found no device alias
+    /// for it.  Both end up as CPU jobs beside `multi_entries`; the counts say which one a refusal came from.
+    int64_t miss_no_group = 0;
+    int64_t miss_no_alias = 0;
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;

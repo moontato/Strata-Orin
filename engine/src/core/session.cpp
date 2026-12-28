@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
@@ -236,9 +237,46 @@ uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_
     return q_alloc > 0 ? (uint64_t) q_alloc * qsa_state_host_bytes(g, max_cells) : 0;
 }
 
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
+uint64_t session_qsa_state_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (g.n_layers <= 0 || g.qsa_interval <= 0 || max_cells <= 0) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    if (layer_lo > layer_hi || g.n_qsa_layers() <= 0) return 0;
+    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / interval - layer_lo / interval;
+#ifdef STRATA_WITH_LOOP
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, interval);
+    const int64_t q_n = std::max<int64_t>(q_n_range, 1) + extra_q;
+#else
+    const int64_t q_n = std::max<int64_t>(q_n_range, 1);
+#endif
+    const uint64_t first = qsa_state_bytes(g, max_cells, true);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    const uint64_t count = (uint64_t) (q_n - 1);
+    const uint64_t limit = std::numeric_limits<uint64_t>::max();
+    if (rest && count > (limit - first) / rest) return 0;
+    return first + count * rest;
+}
+
+uint64_t session_execution_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                       int64_t layer_lo, int64_t layer_hi) {
+    const uint64_t qsa = session_qsa_state_arena_bytes(g, max_cells, layer_lo, layer_hi);
+    if (!qsa || k <= 0) return 0;
+    const uint64_t whole = session_bytes(g, max_cells, k, layer_lo, layer_hi);
+    if (qsa > whole) return 0;
+    // Subtract only complete aligned blocks: at most 255 extra bytes remain, preserving the old carve's slack.
+    return whole - (qsa & ~(SESSION_STATE_ALIGN - 1));
+}
+
+static uint64_t session_init_impl(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv,
+                      void* external_qsa, void* shared_q8) {
+    if ((external_qsa || shared_q8) && (shared_kv || s.shared_kv)) {
+        std::fprintf(stderr, "session_init: upstream shared KV and Orin external QSA/Q8 are mutually exclusive\n");
+        return 0;
+    }
 #if defined(STRATA_GPU_METAL)
+    if (external_qsa || shared_q8) return 0;
     (void) shared_kv;
     if (base == nullptr) return 0;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
@@ -279,6 +317,23 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.R = nullptr;  // The Metal window owns the residual and all per-layer state.
     return 1;
 #else
+    std::lock_guard<std::recursive_mutex> init_lock(qsa_init_mutex());
+    struct InitRollback {
+        QsaInitMark mark;
+        SessionState& s;
+        QsaState* created = nullptr;
+        int64_t initialized = 0;
+        bool committed = false;
+        ~InitRollback() {
+            if (committed) return;
+            for (int64_t j = 0; j < initialized; ++j)
+                qsa_kv_host_release(created[s.qsa_ord0 + j]);
+            qsa_init_rollback(mark);
+            session_gdn_elastic_release(s);
+            delete[] created;
+            if (created) { s.qsa_states = nullptr; s.qsa_state_arena = nullptr; }
+        }
+    } rollback{qsa_init_mark(), s};
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -357,15 +412,19 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
-    const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true, ext_idx);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    const uint64_t first = shared_q8 ? qsa_shared_q8_state_bytes(g, max_cells, true)
+                                     : qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true, ext_idx);
+    const uint64_t rest = shared_q8 ? qsa_shared_q8_state_bytes(g, max_cells, false)
+                                    : qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
+    s.qsa_state_arena = external_qsa ? external_qsa :
+        take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
 #else
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
 #endif
+    rollback.created = s.qsa_states;
     s.qsa_buf_arena = omit_scr ? nullptr : take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -374,13 +433,16 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     std::shared_ptr<SharedKvBinding> binding;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         const QsaState* rope_src = j == 0 ? ext_rope : &s.qsa_states[s.qsa_ord0];
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
-                           ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
-                           ext_kv ? (int32_t) j : -1) == 0) {
-            for (int64_t r = 0; r < j; ++r) qsa_kv_host_release(s.qsa_states[s.qsa_ord0 + r]);
-            return 0;
-        }
+        void* state_base = qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest);
+        const uint64_t layer_bytes = 2ull * strata::core::kOrinSharedKvCells * g.n_head_kv * g.head_dim * 33 / 32;
+        const uint64_t initialized = shared_q8
+            ? qsa_shared_q8_state_init(g, max_cells, state_base, s.qsa_states[s.qsa_ord0 + j], rope_src,
+                                       static_cast<uint8_t*>(shared_q8) + (uint64_t) j * layer_bytes)
+            : qsa_state_init(g, max_cells, state_base, s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
+                             ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
+                             ext_kv ? (int32_t) j : -1, true, false);
+        if (!initialized) return 0;
+        ++rollback.initialized;
     }
     s.shared_kv = binding;
     if (scr_owner != nullptr) {
@@ -409,6 +471,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.meta_only = false;
+    if (s.qsa_alloc > 0 && !qsa_rope_publish_registration(g, s.qsa_states[s.qsa_ord0])) return 0;
+    rollback.committed = true;
     return used;
 #endif
 }
@@ -499,6 +563,85 @@ bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, Ses
     return true;
 }
 
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
+    return session_init_impl(g, max_cells, k, base, s, layer_lo, layer_hi, shared_kv, nullptr, nullptr);
+}
+
+uint64_t session_init_external_qsa(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                   void* base, uint64_t base_bytes, void* qsa_base, uint64_t qsa_bytes,
+                                   SessionState& s, int64_t layer_lo, int64_t layer_hi) {
+    const uint64_t need_base = session_execution_arena_bytes(g, max_cells, k, layer_lo, layer_hi);
+    const uint64_t need_qsa = session_qsa_state_arena_bytes(g, max_cells, layer_lo, layer_hi);
+    if (!base || !qsa_base || !need_base || !need_qsa || s.qsa_states || s.qsa_state_arena ||
+        base_bytes < need_base || qsa_bytes < need_qsa) return 0;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base), q = reinterpret_cast<uintptr_t>(qsa_base);
+    const uintptr_t limit = std::numeric_limits<uintptr_t>::max();
+    if ((b % SESSION_STATE_ALIGN) || (q % SESSION_STATE_ALIGN) ||
+        base_bytes > limit - b || qsa_bytes > limit - q || (b < q + qsa_bytes && q < b + base_bytes)) return 0;
+    return session_init_impl(g, max_cells, k, base, s, layer_lo, layer_hi, nullptr, qsa_base, nullptr);
+}
+
+namespace {
+bool orin_q4_lite(const ModelGeometry& g) {
+    ModelGeometry expected;
+    expected.n_embd = 2048; expected.n_layers = 40; expected.n_head = 16;
+    expected.ssm_v_heads = 32; expected.ssm_conv_channels = 8192; expected.ssm_value_dim = 4096;
+    expected.hc_lr = 256; expected.n_expert = 256; expected.n_expert_used = 8;
+    expected.n_ff = 512; expected.n_ff_shexp = 512; expected.n_mtp_layers = 1;
+#define SAME(field) (g.field == expected.field)
+    return SAME(n_embd) && SAME(n_layers) && SAME(qsa_interval) && SAME(n_vocab) && SAME(rms_eps) &&
+        SAME(ssm_state_size) && SAME(ssm_k_heads) && SAME(ssm_v_heads) && SAME(ssm_d_conv) &&
+        SAME(ssm_conv_channels) && SAME(ssm_value_dim) && SAME(n_head) && SAME(n_head_kv) &&
+        SAME(head_dim) && SAME(n_rot) && SAME(idx_q_heads) && SAME(idx_key_dim) && SAME(idx_block) &&
+        SAME(idx_top_k) && SAME(hc) && SAME(hc_lr) && SAME(n_expert) && SAME(n_expert_used) &&
+        SAME(n_ff) && SAME(n_ff_shexp) && SAME(family) &&
+        (g.n_mtp_layers == 0 || g.n_mtp_layers == expected.n_mtp_layers);
+#undef SAME
+}
+bool orin_shared_compatible(const ModelGeometry& g, int64_t max_cells, int64_t k) {
+    if (!orin_q4_lite(g) || max_cells <= 0 || max_cells > 262144 || k <= 0 || k > g.n_expert ||
+        qsa_shapes(g).page_size != 4) return false;
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval) ||
+        strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval)) return false;
+#endif
+    return true;
+}
+}  // namespace
+
+uint64_t orin_shared_q8_payload_bytes(const ModelGeometry& g) {
+    // cells x the per-cell figure the pool was measured with, in include/strata/core/orin_shared_q8.hpp
+    return orin_q4_lite(g) ? strata::core::kOrinSharedQ8PayloadBytes : 0;
+}
+uint64_t session_shared_q8_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
+    if (!orin_shared_compatible(g, max_cells, k)) return 0;
+    uint64_t n = 0;
+    auto add = [&](uint64_t bytes) { n = align_up(n + bytes, SESSION_STATE_ALIGN); };
+    add(gdn_buffers_bytes(g));
+    add((uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4);
+    add(qsa_shared_q8_state_bytes(g, max_cells, true) +
+        (uint64_t)(g.n_qsa_layers() - 1) * qsa_shared_q8_state_bytes(g, max_cells, false));
+    add(qsa_buffers_bytes(g, max_cells));
+    add(moe_buffers_bytes(g, k));
+    add(block_buffers_bytes(g));
+    add(ple_hist_bytes());
+    return n;
+}
+uint64_t session_init_shared_q8(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                void* base, uint64_t base_bytes, const OrinSharedQ8Backing& backing,
+                                SessionState& s) {
+    const uint64_t need = session_shared_q8_bytes(g, max_cells, k);
+    const uint64_t payload = orin_shared_q8_payload_bytes(g);
+    if (!need || !payload || !base || !backing.base || base_bytes < need || backing.bytes < payload ||
+        s.qsa_states || s.qsa_state_arena || s.gdn_defer) return 0;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base), q = reinterpret_cast<uintptr_t>(backing.base);
+    const uintptr_t limit = std::numeric_limits<uintptr_t>::max();
+    if (b % SESSION_STATE_ALIGN || q % SESSION_STATE_ALIGN || base_bytes > limit - b ||
+        backing.bytes > limit - q || (b < q + backing.bytes && q < b + base_bytes)) return 0;
+    return session_init_impl(g, max_cells, k, base, s, 0, -1, nullptr, nullptr, backing.base);
+}
+
 bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // the wave64 build has no deferred-GDN kernels
     (void) g; (void) device; error = "deferred GDN is CUDA-only"; return false;
@@ -583,8 +726,9 @@ void session_release(SessionState& s) {
         QsaState& qs = s.qsa_states[s.qsa_ord0 + j];
         qsa_kv_host_release(qs);
         if (qs.owns_rope) {
+            // The caller must quiesce graph and kernel users before teardown.
             strata::kernels::rope_table_release(qs.cos_tab);
-            qs.owns_rope = false;
+            qsa_rope_release_registration(qs);
         }
         qsa_state_elastic_release(qs);
     }
@@ -618,20 +762,24 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     return;
 #endif
     cudaStream_t cs = (cudaStream_t) stream;
+    const bool shared_q8 = s.qsa_states && s.qsa_alloc > 0 && s.qsa_states[s.qsa_ord0].kv_shared_q8;
+    auto check_reset = [&](cudaError_t rc, const void* dst) {
+        if (shared_q8 && rc != cudaSuccess) cleanup_failstop("shared Q8 session reset", (uintptr_t) dst, (long long) rc);
+    };
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
     if (!s.borrowed_scratch && s.block.R != nullptr) {
         if (R_init != nullptr) {
             for (int64_t c = 0; c < g.hc; ++c)
-                cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
-                                cudaMemcpyDeviceToDevice, cs);
+                check_reset(cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
+                                            cudaMemcpyDeviceToDevice, cs), s.block.R);
         } else {
-            cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+            check_reset(cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs), s.block.R);
         }
     }
-    // every owned GDN layer's recurrence and conv history (skip unmapped elastic VMM GDN; zeroed on map)
+    // Every owned GDN layer, excluding an unmapped elastic VMM range.
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s))
-        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+        check_reset(cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs), s.gdn_state);
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
@@ -640,7 +788,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    check_reset(cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs), s.ple_hist);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;

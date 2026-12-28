@@ -193,11 +193,7 @@ void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store
 const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
 namespace {
 // #280: the float64 angle table of each device, set at session init (before any graph is captured)
-struct RopeReg {
-    RopeTab tab;
-    RopeScaling scaling;
-};
-RopeReg rope_tab[kMropeDevices] = {};
+RopeRegistry<RopeTab, RopeScaling, kMropeDevices> rope_tab;
 bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
     return a.type == b.type && a.freq_base == b.freq_base && a.factor == b.factor && a.freq_scale_in == b.freq_scale_in &&
            a.orig_ctx == b.orig_ctx && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
@@ -213,17 +209,17 @@ bool rope_table_enabled() {
 }
 }  // namespace
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
-    rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
+    (void) rope_tab.set(mrope_dev(), RopeTab{cos_tab, sin_tab, max_pos}, scaling, true);
 }
-void rope_table_release(const float* cos_tab) {
-    // every device's entry that points at it (the caller may free it from another current device)
-    for (RopeReg& r : rope_tab)
-        if (cos_tab != nullptr && r.tab.cos == cos_tab) r = RopeReg{};
+void rope_table_release(const float* cos_tab) { rope_tab.release_legacy(cos_tab); }
+RopeRegistrationToken rope_table_register_owned(const float* cos_tab, const float* sin_tab, int max_pos,
+                                                const RopeScaling& scaling) {
+    return rope_tab.set(mrope_dev(), RopeTab{cos_tab, sin_tab, max_pos}, scaling, false);
 }
+void rope_table_release_owned(RopeRegistrationToken token) { rope_tab.release(token); }
 RopeTab rope_table_for(const RopeScaling& scaling) {
     if (!rope_table_enabled()) return {};
-    const RopeReg& r = rope_tab[mrope_dev()];
-    return r.tab.cos != nullptr && same_scaling(r.scaling, scaling) ? r.tab : RopeTab{};
+    return rope_tab.get(mrope_dev(), scaling, same_scaling);
 }
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }

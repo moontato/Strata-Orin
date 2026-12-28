@@ -16,6 +16,7 @@
 
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/orin_shared_q8.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
@@ -128,6 +129,28 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// KV/GDN/scratch allocations and ZERO RoPE ownership (`owns_rope = false`), for STRATA_BATCH_DIRECT_SLOT=1.
 bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
                        const SessionState& prototype, int64_t layer_lo = 0, int64_t layer_hi = -1);
+/// Experimental split carve: QSA state (including K/V, indexer state and RoPE, not just K/V) is initialized in a
+/// separate caller-owned device arena. Neither arena is owned or freed by SessionState. This is NOT a shared-KV or
+/// two-owner execution mode; qsa_state_init writes the supplied arena, so it must not alias any active session.
+uint64_t session_qsa_state_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0,
+                                       int64_t layer_hi = -1);
+uint64_t session_execution_arena_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
+                                       int64_t layer_hi = -1);
+/// Both device arenas must be 256-byte aligned, disjoint and at least the sizes reported above; `s` must be fresh.
+/// Returns zero on invalid arguments or initialization failure. An initialization failure can leave `s` partially
+/// initialized: call session_release before freeing either caller-owned arena, including after such a failure.
+uint64_t session_init_external_qsa(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                   void* base, uint64_t base_bytes, void* qsa_base, uint64_t qsa_bytes,
+                                   SessionState& s, int64_t layer_lo = 0, int64_t layer_hi = -1);
+/// Startup-only, full-model Q4-Lite carve. The caller owns both disjoint, 256-byte-aligned
+/// device allocations, initializes one device, and keeps them alive through graph teardown.
+/// The shared payload is never initialized or cleared here; each private map starts at -1.
+/// Returns zero for invalid input or initialization failure. A failed initialization leaves
+/// the session safe to release, but it must not be reused without reconstructing it.
+uint64_t session_shared_q8_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
+uint64_t session_init_shared_q8(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                void* base, uint64_t base_bytes, const OrinSharedQ8Backing& backing,
+                                SessionState& s);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

@@ -5,6 +5,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/qsa_rope_registration.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -804,9 +805,39 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     return align_up16(n) + 256;
 }
 
+namespace {
+using QsaRopeOwnerEntry = std::pair<const QsaState*, QsaRopeRegistration>;
+std::vector<QsaRopeOwnerEntry>& qsa_rope_owners() {
+    static auto* owners = new std::vector<QsaRopeOwnerEntry>();
+    return *owners;
+}
+std::mutex& qsa_rope_owners_mutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+}
+
+bool qsa_rope_publish_registration(const ModelGeometry& g, QsaState& st) {
+    if (!st.owns_rope || qsa_shapes(g).n_rot != 64) return true;
+    std::lock_guard<std::mutex> lock(qsa_rope_owners_mutex());
+    auto& owners = qsa_rope_owners();
+    for (auto& entry : owners)
+        if (entry.first == &st)
+            return entry.second.register_table(st.cos_tab, st.sin_tab, (int) st.max_cells, strata::kernels::rope_scaling());
+    owners.emplace_back(&st, QsaRopeRegistration{});
+    return owners.back().second.register_table(st.cos_tab, st.sin_tab, (int) st.max_cells, strata::kernels::rope_scaling());
+}
+
+void qsa_rope_release_registration(QsaState& st) {
+    std::lock_guard<std::mutex> lock(qsa_rope_owners_mutex());
+    for (auto& entry : qsa_rope_owners()) if (entry.first == &st) { entry.second.reset(); break; }
+    st.owns_rope = false;
+}
+
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, const std::shared_ptr<SharedKvArena>& shared_arena,
-                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx, bool with_indexer) {
+                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx, bool with_indexer,
+                        bool publish_rope) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;
@@ -1015,8 +1046,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             .memcpy(st.sin_tab, hs.data(), hs.size() * 4)
             .wait();
         st.owns_rope = true;
-        if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
-            strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
@@ -1034,6 +1063,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     dpct::get_current_device().queues_wait_and_throw();
+    if (publish_rope && !qsa_rope_publish_registration(g, st)) return 0;
     return c.used;
 }
 

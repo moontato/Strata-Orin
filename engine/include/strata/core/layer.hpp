@@ -43,6 +43,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <mutex>
 
 #include "strata/core/vmm.hpp"
 #include "strata/core/shared_kv_pool.hpp"
@@ -215,6 +216,7 @@ struct QsaState {
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
     bool kv_int8 = false;
+    bool kv_shared_q8 = false;  ///< borrowed startup-only payload; never cleared by a session
     int8_t* k_q = nullptr;
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
@@ -247,8 +249,9 @@ struct QsaState {
     std::shared_ptr<SharedKvBinding> shared_kv;
     int32_t shared_kv_layer_idx = -1;
     strata::kernels::KvHostPools host;
-    // The device aliases in `host` are not necessarily CPU addresses.  These
-    // bounds identify the allocation from which those aliases were carved.
+    // Non-owning views: the streaming-host owner is retained separately in
+    // layer.cpp. The device aliases in `host` are not necessarily CPU addresses.
+    // These bounds identify the allocation from which those aliases were carved.
     uint8_t* host_cpu_base = nullptr;
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
@@ -270,7 +273,7 @@ struct QsaState {
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
-    bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    bool owns_rope = false;          ///< table was built here; registration owner is separate from this view
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -290,8 +293,8 @@ struct QsaState {
     ///
     /// Pinned as well as fixed, because a pageable source would make `cudaMemcpyAsync` a synchronous staged
     /// copy and give back the overlap the doorbell protocol exists for.
-    int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
-    int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+    int32_t* host_step = nullptr;    ///< non-owning (kStepCount + 1,) pinned; final element is attention status
+    int32_t* host_pos = nullptr;     ///< non-owning (n_head,) pinned; owners are held separately
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
@@ -400,13 +403,28 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
-                        int32_t shared_layer_idx = -1, bool with_indexer = true);
+                        int32_t shared_layer_idx = -1, bool with_indexer = true, bool publish_rope = true);
+// Internal session carve: payload points at this layer's four native-smoke arrays.
+uint64_t qsa_shared_q8_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope);
+uint64_t qsa_shared_q8_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                                  const QsaState* share_rope, void* payload);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
+// Session initialization is serialized with other QSA initialization. The
+// checkpoint covers only owners appended during an uncommitted session.
+std::recursive_mutex& qsa_init_mutex();
+struct QsaInitMark { size_t staging, streaming, pools; };
+QsaInitMark qsa_init_mark();
+void qsa_init_rollback(QsaInitMark mark);
+// Publish a successfully initialized owned table; borrowed states are a no-op.
+bool qsa_rope_publish_registration(const ModelGeometry& g, QsaState& st);
+// Registry-only release; does not free table backing or synchronize graph users.
+// The owner must first ensure that all kernels and captured graphs are quiescent.
+void qsa_rope_release_registration(QsaState& st);
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================

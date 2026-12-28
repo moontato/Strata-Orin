@@ -6068,11 +6068,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        const uint8_t* dma_src[64];
-        int64_t pcie_i0[64];
+        const uint8_t* dma_src[kMaxPcieGroups];
+        const uint8_t* mapped_src[kMaxPcieGroups];
+        int64_t pcie_i0[kMaxPcieGroups];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        // Preserve the upstream bound for ordinary and adaptive-fetch plans.
+        // Only explicitly sized direct-mode plans can use a wider group table.
+        const int64_t group_cap = (!fetch_on && P.pcie_mode == 1 && P.pcie_group_cap > 0)
+                                      ? pcie_group_limit(P) : std::min<int64_t>(P.staging_cap, 64);
         // Reject incompatible dispatch before publishing any groups to the GPU.
         if (reference && (tail_rank || !pcie_ok || d.pcie_num != 256 || d.pcie_model.on || m != nmiss ||
                           d.peer || d.remote_count || d.fs || d.fetch_admit || fetch_on)) {
@@ -6100,6 +6105,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         void* fs_wait_evs[64];
         int32_t fs_wait_exp[64];
         int fs_waits = 0;
+        auto select_pcie = [&](int q, int64_t i0, int32_t e) {
+            const bool in_share = fetch_on ? pick[q] : miss_rank >= nmiss - m;
+            ++miss_rank;
+            if (!in_share) return false;
+            if (fetches >= group_cap) { ++d.miss_no_group; return false; }
+            const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+            const uint8_t* mapped = src && P.pcie_mode != 0 ? d.src->device_alias(d.layers, e) : nullptr;
+            if (!src || (P.pcie_mode != 0 && !mapped)) { ++d.miss_no_alias; return false; }
+            dma_src[fetches] = src;
+            mapped_src[fetches] = mapped;
+            pcie_i0[fetches++] = i0;
+            return true;
+        };
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -6135,28 +6153,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         }
                     } else {
                         d.fs->note_miss(d.src, d.layers, e);
-                        if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                            const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
-                            if (src != nullptr) {
-                                kd = 1;
-                                dma_src[fetches] = src;
-                                pcie_i0[fetches] = i0;
-                                ++fetches;
-                            }
-                        }
-                        ++miss_rank;
+                        if (select_pcie(q, i0, e)) kd = 1;
                     }
                 } else {
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
-                        if (src != nullptr) {
-                            kd = 1;
-                            dma_src[fetches] = src;
-                            pcie_i0[fetches] = i0;
-                            ++fetches;
-                        }
-                    }
-                    ++miss_rank;
+                    if (select_pcie(q, i0, e)) kd = 1;
                 }
             }
             for (int64_t i = i0; i < n; ++i)
@@ -6176,7 +6176,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) mapped_src[q]
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
@@ -6188,7 +6188,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.pcie_experts;
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
-            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
+            for (int q = 0; q < fetches && q < P.staging_cap; ++q) P.dst2[q] = 0;   // staging
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert

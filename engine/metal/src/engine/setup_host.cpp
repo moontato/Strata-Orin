@@ -9,6 +9,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
@@ -150,6 +151,8 @@ void build_rope_table(int n_rot, const RopeScaling& sc, int max_pos, float* cos_
 }
 void rope_table_set(const float*, const float*, int, const RopeScaling&) {}   // the window keeps its own table
 void rope_table_release(const float*) {}
+RopeRegistrationToken rope_table_register_owned(const float*, const float*, int, const RopeScaling&) { return {1, 0}; }
+void rope_table_release_owned(RopeRegistrationToken) {}
 bool rope_table_opted_in() { return false; }
 void native_q6_k_unpack(const void*) {}   // nothing packed on Metal
 
