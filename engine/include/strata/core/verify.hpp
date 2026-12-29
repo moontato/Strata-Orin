@@ -145,6 +145,20 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
+    /// Count the base arena and base mapped staging for a fresh serial CUDA verifier, not total admission:
+    /// optional buffers, graph captures, driver allocations and runtime growth require separate accounting.
+#if defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    bool price_serial_init(const WeightTable&, const ModelGeometry&, SessionState&, const VerifyHits&,
+                           const NativeHead*, int, uint64_t& bytes, std::string& err) {
+        bytes = 0;
+        err = "verify: serial init pricing is unavailable on SYCL";
+        return false;
+    }
+#else
+    bool price_serial_init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+                           const NativeHead* head, int max_t, uint64_t& bytes, std::string& err);
+#endif
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
@@ -199,7 +213,7 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
-        sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.logit_bias = logit_bias_host_.empty() ? sp.logit_bias : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
@@ -590,6 +604,14 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// Direct alias mode may request more routed groups than staging blobs; 0 retains the default limit.
+    /// Set before running; staging modes remain bounded by their available blobs.
+    void set_pcie_group_cap(int64_t groups) { pcie_group_cap_ = groups; sink_.pcie_group_cap = groups; }
+    int64_t pcie_group_cap() const { return pcie_group_cap_; }
+    int64_t window_group_limit() const { return strata::core::pcie_group_limit(sink_); }
+    int64_t staging_blobs() const { return sink_.staging_cap; }
+    int64_t plan_group_capacity() const { return sink_.cap; }
+    int expert_route_mode() const { return sink_.pcie_mode; }
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).
@@ -638,6 +660,8 @@ public:
     std::string route_stats_report();
 
 private:
+    bool init_impl(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+                   const NativeHead* head, int max_t, std::string& err, uint64_t* bytes_only);
     const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
@@ -1075,6 +1099,7 @@ private:
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
+    int64_t pcie_group_cap_ = 0;
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
