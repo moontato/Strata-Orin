@@ -66,7 +66,7 @@ constexpr Tuning tuning_for(int cc, int processors) noexcept {
     case 70: return Tuning::volta;
     case 75: return Tuning::turing;
     case 80: return Tuning::sm80;
-    case 86: return Tuning::sm86;
+    case 86: case 87: return Tuning::sm86; // Orin shares the provider's Ampere tuning identity, not its device code.
     case 89: return Tuning::ada;
     case 90: return Tuning::hopper;
     case 100:

@@ -25,6 +25,7 @@ static_assert(std::string_view{PROVIDER_TEST_STRINGIFY(DeviceCapabilities)} == "
 #include "../src/backends/cuda/prepared_moe.hpp"
 #include "../src/backends/cuda/schedule_scope.hpp"
 #include "strata/core/layer_ar_plan.hpp"
+#include "strata/core/geometry.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -63,7 +64,7 @@ int main() {
         CHECK(!accepts(other, {13000, Image::family120f, true}));
         CHECK(!accepts(other, {13000, Image::portable, true}));
     }
-    for (int cc : {52, 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121}) {
+    for (int cc : {52, 60, 61, 70, 75, 80, 86, 87, 89, 90, 100, 103, 120, 121}) {
         const auto p = snapshot({Backend::cuda, cc, limits, false}, {});
         CHECK(p.tuning != Tuning::unsupported);
         CHECK(p.dp4a == (cc >= 61));
@@ -73,6 +74,43 @@ int main() {
     }
     CHECK(snapshot({Backend::cuda, 80, limits, false}, {}).tuning !=
           snapshot({Backend::cuda, 86, limits, false}, {}).tuning);
+    // Runtime passes the actual integrated device, toolkit and compiled expert count.
+    const DeviceLimits orin_limits{16, 48, 167936, 163840, 0, 0, 1024};
+    const DeviceCapabilities orin{Backend::cuda, 87, orin_limits, true};
+    ExpertDefaults orin_settings{};
+    orin_settings.legacy_routes = true; // runtime.hpp: non-SM120 uses the existing launcher.
+    const auto orin_owner = make_cuda_provider({orin, {}, orin_settings, true, 13020, 8, false, false, Tier::portable});
+    CHECK(orin_owner.has_value()); // q4_lite uses eight experts per token.
+    const auto& orin_profile = orin_owner->profile();
+    CHECK(orin_profile.tuning == Tuning::sm86 && orin_profile.hardware_code == 87 && orin_profile.policy_code == 87);
+    CHECK(orin_profile.device.unified_memory && !orin_profile.emulated && orin_profile.dp4a && orin_profile.turing_mma);
+    CHECK(block_limit(87) == 101376 && orin_profile.shared_per_block == orin_limits.shared_per_block);
+    CHECK(orin_owner->policy().ceiling == Tier::portable && orin_owner->policy().expert_mode == 0);
+    CHECK(accepts(orin_profile, {13020, Image::portable, true}));
+    CHECK(!accepts(orin_profile, {13020, Image::specific120a, true}));
+    CHECK(!accepts(orin_profile, {13020, Image::specific121a, true}));
+    CHECK(!accepts(orin_profile, {13020, Image::family120f, true}));
+    CHECK(!qualify_paired(true, 32, 87, 16, 13020, 1, 163840));
+    CHECK((DenseDevice{13020, 87, 87, 16, false, true}.qualify() == DenseReason::hardware));
+    CHECK(!qualify_schedule({true, true}, {87, 16, 13020, true, false, false, 163840}).any());
+    CHECK(snapshot(orin, {false, 86}).shared_per_block == block_limit(86));
+    CHECK(snapshot(orin, {false, 89}).tuning == Tuning::unsupported);
+    CHECK(make_cuda_provider({orin, {}, orin_settings, true, 13020,
+                              static_cast<int>(strata::core::kCompiledGeometry.n_expert_used),
+                              false, false, Tier::portable}).has_value());
+    auto orin_cfg = CudaExecutionConfig{orin, {}, orin_settings, true, 13020, 8, false, false, Tier::portable};
+    orin_cfg.toolkit = 0;
+    CHECK(!make_cuda_provider(orin_cfg));
+    orin_cfg.toolkit = 13020; orin_cfg.routes = 0;
+    CHECK(!make_cuda_provider(orin_cfg));
+    orin_cfg.routes = 8; orin_cfg.settings.malformed = true;
+    CHECK(!make_cuda_provider(orin_cfg));
+    orin_cfg.settings.malformed = false; orin_cfg.settings.requested = 9;
+    CHECK(!make_cuda_provider(orin_cfg));
+    orin_cfg.settings.requested = -1; orin_cfg.settings.table = 9;
+    CHECK(!make_cuda_provider(orin_cfg));
+    orin_cfg.settings.table = -1; orin_cfg.settings.nt512 = 2;
+    CHECK(!make_cuda_provider(orin_cfg));
     const DeviceCapabilities turing{Backend::cuda, 75, limits, false};
     const auto startup = parse_startup("120", nullptr, nullptr, nullptr, "v1", nullptr);
     CHECK(startup.compatibility.emulate == 0 && startup.compatibility.volta_forever);
@@ -287,6 +325,9 @@ int main() {
     // Exercise prepared_moe, dense, paired_q8, and schedule_scope seam headers on CPU.
     MoEBlockDesc prepared_op = op;
     prepared_op.contract = NumericalContract::stock(Backend::cuda, true);
+    const auto orin_prepared = prepare_moe(*orin_owner, prepared_op, true);
+    CHECK(orin_prepared.decision.reason == Reason::eligible && orin_prepared.decision.kernel == GatedKernel::scalar);
+    CHECK(!orin_prepared.resident_route.claimed()); // Non-SM120 remains on the legacy routed launcher.
     const auto prepared = prepare_moe(provider, prepared_op, true);
     CHECK(prepared.decision.reason == Reason::eligible && prepared.decision.kernel == GatedKernel::vector4);
     CHECK(prepared.resident_route.claimed() && prepared.resident_route.path == RoutedPath::fused_gu_m8);
