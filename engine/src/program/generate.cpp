@@ -18284,10 +18284,11 @@ int main(int argc, char** argv) {
             };
             std::array<strata::kernels::SamplerParams, Pool::slot_count> orin_sampling{};
             std::array<uint32_t, Pool::slot_count> orin_reply0{};   // the cell this run's reply begins at
-            std::array<std::vector<int32_t>, Pool::slot_count> orin_reply{};   // its tokens, in cell order
+            // The penalty tail begins with this run's final prompt token, followed by committed reply cells.
+            std::array<std::vector<int32_t>, Pool::slot_count> orin_reply{};
             for (auto& sp : orin_sampling) sp = serving::greedy_serving_sampling();
             auto orin_install = [&](uint32_t b, uint64_t generation, uint32_t run_prompt_cells,
-                                    const strata::kernels::SamplerParams& params,
+                                    int64_t last_prompt_token, const strata::kernels::SamplerParams& params,
                                     const std::vector<float>& bias) -> bool {
                 if (b >= vf.size() || b >= orin_sampling.size()) return false;
                 auto sp = params;
@@ -18308,8 +18309,11 @@ int main(int argc, char** argv) {
                 const int rows = sp.penalty_last_n > 0 ? sp.penalty_last_n : 0;
                 vf[b].set_history(rows ? d_orin_hist : nullptr, rows);
                 if (run_prompt_cells) {
+                    if (last_prompt_token < 0 || last_prompt_token >= g.n_vocab || last_prompt_token > INT32_MAX)
+                        return false;
                     orin_reply0[b] = run_prompt_cells;
                     orin_reply[b].clear();
+                    if (sp.penalty_last_n > 0) orin_reply[b].push_back(static_cast<int32_t>(last_prompt_token));
                 }
                 // What a run that changes the draw actually got, named with the lease it belongs to, printed when
                 // that run is admitted.  A greedy run with no penalties prints nothing, and the frame that merely
@@ -18395,24 +18399,23 @@ int main(int argc, char** argv) {
                 // The cell this step writes keeps its logical KV cell index; only its rotary coordinates come from
                 // the owner's table, which is what keeps two owners' KV apart while each sees its own picture layout.
                 if (!mrope_unit_begin()) return false;
-                // A run that named penalties counts the tokens its own reply has written (issue #4590): the tail is
-                // this run's reply cells so far and the window is the token being fed, exactly the one row
-                // penalty_rows builds for a one-row window.  The prompt's last cell (pos just below the run's
-                // prompt end) belongs to reading the prompt, so it keeps the empty tail the solo route gives it.
+                // The tail starts with the final prompt cell, then the committed reply cells. On the first
+                // pick the final prompt token is supplied as the window rather than also as the saved tail.
                 const int penalty_rows_wide = orin_sampling[b].penalty_last_n;
                 if (penalty_rows_wide > 0) {
                     const int32_t feed = static_cast<int32_t>(token);
                     if ((uint64_t) pos + 1 < orin_reply0[b]) return false;   // a cell before this run's prompt end
                     const bool in_reply = (uint64_t) pos >= orin_reply0[b];
-                    if (in_reply && (size_t) ((uint64_t) pos - orin_reply0[b]) != orin_reply[b].size()) {
+                    if (in_reply && (size_t) ((uint64_t) pos - orin_reply0[b]) + 1 != orin_reply[b].size()) {
                         err = "serving reply cells arrived out of order";
                         return false;
                     }
-                    // The row this step's pick follows: this reply's cells so far - empty for the prompt's last
-                    // cell, which belongs to reading the prompt - and then the token being fed.  It is staged on
-                    // every step of a penalised run: one buffer serves the lane, so a row left over from another
-                    // lease would penalise this run with that lease's tokens.
-                    strata::kernels::penalty_rows(orin_reply[b].data(), (int64_t) orin_reply[b].size(),
+                    // Stage every penalised step: one buffer serves the lane and must not retain another lease's row.
+                    // The prompt token is already the saved tail, but on the first pick it is also `feed`.
+                    // Supply it only as the window in that case, never twice.
+                    if (!in_reply && (orin_reply[b].size() != 1 || orin_reply[b][0] != feed)) return false;
+                    strata::kernels::penalty_rows(in_reply ? orin_reply[b].data() : nullptr,
+                                                  in_reply ? (int64_t) orin_reply[b].size() : 0,
                                                   &feed, 1, penalty_rows_wide, orin_hist_stage.data());
                     const strata::core::OnDevice on_hist(primary_device);
                     if (cudaMemcpy(d_orin_hist, orin_hist_stage.data(),
@@ -18604,7 +18607,7 @@ int main(int argc, char** argv) {
                 if (!adapter.enable_sampling(orin_install)) fatal("Orin serving sampling lane refused");
                 std::fprintf(stderr, "strata: Orin serving sampling lane wired: every lease gets its own S_CFG "
                                      "parameters on its own verifier before its run, penalties with a %s history "
-                                     "(window up to %d tokens, %llu KB device, reply-only tail)\n",
+                                     "(window up to %d tokens, %llu KB device, last prompt token and reply tail)\n",
                              d_orin_hist ? "device penalty window" : "refused without one", kOrinPenaltyWindow,
                              (unsigned long long) (orin_hist_slots * sizeof(int32_t) / 1024));
             }
@@ -18716,7 +18719,7 @@ int main(int argc, char** argv) {
                     const int penalty = orin_sampling[b].penalty_last_n;
                     if (penalty > 0) {
                         if (!d_orin_hist || penalty > kOrinPenaltyWindow || pos < orin_reply0[b] ||
-                            (size_t) (pos - orin_reply0[b]) != orin_reply[b].size()) return false;
+                            (size_t) (pos - orin_reply0[b]) + 1 != orin_reply[b].size()) return false;
                         strata::kernels::penalty_rows(orin_reply[b].data(), (int64_t) orin_reply[b].size(),
                                                       m.win.data(), width, penalty, orin_hist_stage.data());
                         if (cudaMemcpy(d_orin_hist, orin_hist_stage.data(), (size_t) width * penalty * sizeof(int32_t),
