@@ -1388,7 +1388,7 @@ bool Verifier::price_serial_init(const WeightTable& wt, const ModelGeometry& g, 
                                  uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (!verify_qsa_backing_compatible(ss, err)) return false;
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || (defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) wt; (void) g; (void) ss; (void) hits; (void) head; (void) max_t;
     err = "verify: serial init pricing is unavailable on this backend";
     return false;
@@ -1400,6 +1400,7 @@ bool Verifier::price_serial_init(const WeightTable& wt, const ModelGeometry& g, 
         return false;
     }
     // A count pass carves placeholder pointers: isolate them from the caller's fresh verifier.
+    // Provider binding and device setup happen only in the non-counting init path.
     Verifier probe;
     if (cudaGetDevice(&probe.device_) != cudaSuccess) {
         err = "verify: cannot select device for serial init pricing";

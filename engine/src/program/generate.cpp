@@ -17554,6 +17554,9 @@ int main(int argc, char** argv) {
         std::array<std::vector<float>,3> ple_host;
         std::array<Prefill,4> pf;
         std::array<Verifier,4> vf;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        for (auto& verifier : vf) verifier.bind_providers(cuda_providers);
+#endif
         strata::core::VerifyHits vh;
         vh.d_res = d_res; vh.h_res = host_res.data(); vh.cache_base = thits.cache_base;
         vh.blob = thits.blob; vh.slot_off = xcache.slot_offsets(); vh.n_slots = xcache.slots();
@@ -18982,6 +18985,9 @@ int main(int argc, char** argv) {
         Prefill::disarm_default_cpu_share();
         std::array<Prefill, 2> pf;
         std::array<Verifier, 2> vf;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        for (auto& verifier : vf) verifier.bind_providers(cuda_providers);
+#endif
         std::array<two::History, 2> history;
         strata::core::VerifyHits vh;
         vh.d_res = d_res; vh.h_res = host_res.data(); vh.cache_base = thits.cache_base;
