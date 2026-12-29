@@ -336,6 +336,31 @@ target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
+  # Orin's host-only protocol, routing, checkpoint and vision contracts.
+  foreach(_orin_test IN ITEMS
+      tests/core/head_graph_state_test.cpp
+      tests/core/orin_expert_route_test.cpp
+      tests/core/sampled_mtp_batch_test.cpp
+      tests/program/orin_four_slot_probe_test.cpp
+      tests/program/orin_launch_environment_test.cpp
+      tests/program/orin_shared_mtp_batch_test.cpp
+      tests/program/orin_shared_mtp_prefill_ledger_test.cpp
+      tests/program/orin_shared_mtp_private_window_test.cpp
+      tests/program/orin_shared_mtp_refusal_test.cpp
+      tests/program/orin_shared_mtp_suffix_test.cpp
+      tests/program/orin_shared_serve_test.cpp
+      tests/program/orin_shared_vision_test.cpp)
+    get_filename_component(_orin_name "${_orin_test}" NAME_WE)
+    add_executable(${_orin_name} "${_orin_test}")
+    target_include_directories(${_orin_name} PRIVATE include)
+    target_compile_features(${_orin_name} PRIVATE cxx_std_20)
+    if(MSVC)
+      target_compile_options(${_orin_name} PRIVATE /UNDEBUG)
+    else()
+      target_compile_options(${_orin_name} PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME ${_orin_name} COMMAND ${_orin_name})
+  endforeach()
   add_executable(mtp_shared_load_price_test tests/core/mtp_shared_load_price_test.cpp)
   target_include_directories(mtp_shared_load_price_test PRIVATE include)
   target_compile_features(mtp_shared_load_price_test PRIVATE cxx_std_20)
