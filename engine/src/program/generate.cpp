@@ -39982,6 +39982,15 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         if (adapt_fetch_dma() && o.pcie_mode == "auto") o.pcie_mode = "dma";
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        // Deterministic direct MTP with a cold expert cache can list a whole
+        // unsplit window using the plan's existing alias pointers. Split windows
+        // keep their staging bound; adaptive fetch remains on its old path.
+        if (g_deterministic && use_mtp && o.expert_cache_zero && !multi_gpu && !reference_slots) {
+            const int64_t groups = strata::core::ordinary_direct_group_cap(
+                ver.expert_route_mode(), adapt_fetch() != 0, false,
+                ver.max_t(), ss.k, ver.plan_group_capacity());
+            if (groups > 0) ver.set_pcie_group_cap_unsplit(groups);
+        }
         drive.d.plan = ver.plan_sink();
         {
             const int64_t total_pairs_cli = g.n_layers * g.n_expert;

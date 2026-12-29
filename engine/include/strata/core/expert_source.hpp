@@ -463,6 +463,15 @@ struct GpuPlanSink {
 /// size, not a policy: a plan that needs fewer groups gets fewer, exactly as before.
 inline constexpr int64_t kMaxPcieGroups = 128;
 
+/// An ordinary direct window may use its already allocated group arrays without
+/// consuming staging blobs. Keep split and adaptive-fetch windows on the old bound.
+inline int64_t ordinary_direct_group_cap(int mode, bool fetch, bool split, int64_t max_t,
+                                         int64_t experts, int64_t plan_capacity) {
+    if (mode != 1 || fetch || split || max_t <= 0 || experts <= 0 || plan_capacity <= 0 ||
+        max_t > INT64_MAX / experts) return 0;
+    return std::min({max_t * experts, plan_capacity, kMaxPcieGroups});
+}
+
 /// How many expert groups this plan can hand the device for one window-layer: the mode's own capacity - the staging
 /// blobs when a group consumes one, the plan's requested bound when it does not - never more than the plan's group
 /// capacity (a group holds at least one entry) nor the dispatch's group tables.

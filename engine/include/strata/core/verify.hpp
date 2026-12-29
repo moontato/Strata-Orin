@@ -606,7 +606,8 @@ public:
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
     /// Direct alias mode may request more routed groups than staging blobs; 0 retains the default limit.
     /// Set before running; staging modes remain bounded by their available blobs.
-    void set_pcie_group_cap(int64_t groups) { pcie_group_cap_ = groups; sink_.pcie_group_cap = groups; }
+    void set_pcie_group_cap(int64_t groups) { pcie_group_cap_ = groups; sink_.pcie_group_cap = groups; pcie_cap_unsplit_ = false; }
+    void set_pcie_group_cap_unsplit(int64_t groups) { set_pcie_group_cap(groups); pcie_cap_unsplit_ = true; }
     int64_t pcie_group_cap() const { return pcie_group_cap_; }
     int64_t window_group_limit() const { return strata::core::pcie_group_limit(sink_); }
     int64_t staging_blobs() const { return sink_.staging_cap; }
@@ -1100,6 +1101,7 @@ private:
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
     int64_t pcie_group_cap_ = 0;
+    bool pcie_cap_unsplit_ = false;
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);

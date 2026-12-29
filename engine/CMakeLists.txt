@@ -339,6 +339,7 @@ if(STRATA_BUILD_TESTS)
   # Orin's host-only protocol, routing, checkpoint and vision contracts.
   foreach(_orin_test IN ITEMS
       tests/core/head_graph_state_test.cpp
+      tests/core/direct_group_cap_test.cpp
       tests/core/orin_expert_route_test.cpp
       tests/core/sampled_mtp_batch_test.cpp
       tests/program/orin_four_slot_probe_test.cpp
