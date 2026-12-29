@@ -2,6 +2,7 @@
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/linux_cpu_identity.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
@@ -150,20 +151,8 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    for (int cpu : allowed) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
-        out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
-    }
+    const auto layout = strata::platform::linux_cpu_identity::read("/sys/devices/system/cpu", allowed);
+    for (const auto& c : layout.cpus) out.push_back({c.cpu, c.identity});
 #else
     for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) out.push_back({(int) i, -1});
 #endif
@@ -254,7 +243,7 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         }
         return v;
     };
-    bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
+    bool known = topo.layout_known && (!topo.worker_cores.empty() || topo.host_core >= 0);
     auto pkg_of = [&](int cpu) {
         const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
         if (pkg < 0 || core < 0) known = false;
@@ -280,21 +269,7 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
 
 CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo = detect_cpu_topology_impl(skip_first, affinity);
-    // --host-core last: the host takes the last core, the workers the others (the first included)
-    if (skip_first && host_core_setting() == HostCore::Last && !topo.is_hybrid && topo.host_core >= 0 &&
-        !topo.worker_cores.empty()) {
-        const int last = topo.worker_cores.back();
-        topo.worker_cores.pop_back();
-        topo.worker_cores.insert(topo.worker_cores.begin(), topo.host_core);
-        topo.host_core = last;
-    }
-    // --host-core sibling: the host on its core's other hardware thread; the first logical processor stays to the
-    // interrupts and to nothing else (a worker on it would share the host's core)
-    if (skip_first && host_core_setting() == HostCore::Sibling && topo.host_sibling >= 0) {
-        topo.worker_cores.erase(std::remove(topo.worker_cores.begin(), topo.worker_cores.end(), topo.host_sibling),
-                                topo.worker_cores.end());
-        topo.host_core = topo.host_sibling;
-    }
+    apply_host_core(topo, skip_first, host_core_setting());
     fill_plan_fields(topo, skip_first);
     return topo;
 }
@@ -319,6 +294,7 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
     PoolPlanInput in;
     in.logical = topo.logical > 0 ? topo.logical : (int) std::thread::hardware_concurrency();
     in.cpu_quota = topo.cpu_quota;
+    in.legacy_worker_cap = topo.legacy_worker_cap;
     if (topo.is_hybrid) { in.p_cores = topo.p_cores; in.e_cores = topo.e_cores; }
     if (!topo.layout_known) return in;   // cores_per_package stays empty
     // the cores per package, the host package first; the host core counts in its package
@@ -535,11 +511,15 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         int cpu = -1;
         long pkg = -1;
         long core = -1;
+        long identity = -1;
         long cap = -1;
         bool is_sibling = false;
     };
     std::vector<CoreLinux> all_cpus;
-    std::vector<std::pair<long, long>> seen_phys;
+    std::vector<long> seen_phys;
+    const auto identity = strata::platform::linux_cpu_identity::read("/sys/devices/system/cpu", allowed);
+    topo.layout_known = identity.known;
+    topo.legacy_worker_cap = identity.legacy_cap;
     long max_cap = 0, min_cap = 1000000;
 
     for (int cpu : allowed) {
@@ -547,18 +527,15 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         cl.cpu = cpu;
         cl.pkg = topo_read(cpu, "physical_package_id");
         cl.core = topo_read(cpu, "core_id");
+        for (const auto& item : identity.cpus) if (item.cpu == cpu) { cl.identity = item.identity; break; }
         cl.cap = cap_read(cpu);
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);
             min_cap = (std::min)(min_cap, cl.cap);
         }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
-                cl.is_sibling = true;
-            } else {
-                seen_phys.push_back(key);
-            }
+        if (cl.identity >= 0) {
+            if (std::find(seen_phys.begin(), seen_phys.end(), cl.identity) != seen_phys.end()) cl.is_sibling = true;
+            else seen_phys.push_back(cl.identity);
         }
         all_cpus.push_back(cl);
     }
@@ -593,14 +570,8 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         topo.p_threads = (int) all_cpus.size();
     }
 
-    // the host core's SMT sibling, an allowed CPU of the same (package, core) (--host-core sibling)
-    auto sibling_of = [&](int cpu) {
-        for (const auto& h : all_cpus)
-            if (h.cpu == cpu && h.pkg >= 0 && h.core >= 0)
-                for (const auto& cl : all_cpus)
-                    if (cl.cpu != cpu && cl.pkg == h.pkg && cl.core == h.core) return cl.cpu;
-        return -1;
-    };
+    // Only a verified sibling from the allowed CPU set may be the host's sibling.
+    auto sibling_of = [&](int cpu) { return strata::platform::linux_cpu_identity::sibling(identity, cpu); };
 
     if (affinity == PoolAffinity::All || !topo.is_hybrid) {
         if (topo.is_hybrid)   // #642: the P-cores first (see the Windows branch)

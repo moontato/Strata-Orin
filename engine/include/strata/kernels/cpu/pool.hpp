@@ -101,6 +101,7 @@ struct CpuTopology {
     int host_package = -1;
     int logical = 0;
     bool layout_known = true;
+    int legacy_worker_cap = 0;  ///< temporary cap for corrected cluster-scoped no-SMT identities
     double cpu_quota = 0;
 };
 
@@ -119,6 +120,18 @@ double container_cpu_quota();
 /// core (the workers take one logical processor per core), and it applies to hybrid CPUs too.  Without an SMT sibling
 /// it is `First`.
 enum class HostCore { First, Last, Sibling };
+inline void apply_host_core(CpuTopology& topo, bool skip_first, HostCore where) {
+    if (skip_first && where == HostCore::Last && !topo.is_hybrid && topo.host_core >= 0 && !topo.worker_cores.empty()) {
+        const int last = topo.worker_cores.back();
+        topo.worker_cores.pop_back();
+        topo.worker_cores.insert(topo.worker_cores.begin(), topo.host_core);
+        topo.host_core = last;
+    }
+    if (skip_first && where == HostCore::Sibling && topo.host_sibling >= 0) {
+        topo.worker_cores.erase(std::remove(topo.worker_cores.begin(), topo.worker_cores.end(), topo.host_sibling), topo.worker_cores.end());
+        topo.host_core = topo.host_sibling;
+    }
+}
 void set_host_core(HostCore where);
 HostCore host_core_setting();
 

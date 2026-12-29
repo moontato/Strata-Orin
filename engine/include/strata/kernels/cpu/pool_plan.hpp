@@ -37,6 +37,7 @@ struct PoolPlanInput {
     /// thread's own core is counted in it.  One entry on a single-socket CPU.  Empty: the topology is not known.
     std::vector<int> cores_per_package;
     double cpu_quota = 0;               ///< CPUs a container quota allows (cgroup cpu.max); 0: no quota
+    int legacy_worker_cap = 0;          ///< temporary cluster-identity correction guard; explicit counts bypass
     /// Physical performance / efficiency cores of a hybrid CPU (both 0 on an ordinary one).  With more E-cores than
     /// P-cores the default is the P-cores but the host's plus half of the E-cores (#642: i9-14900KF 8P+16E, 15 workers
     /// 165 / 116 tok/s against 106 / 84 with all 23; Core Ultra 7 265, 8P+12E, RTX 3060 decode at 4K: 12-16 workers
@@ -107,6 +108,10 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
             p.limit = "the performance cores and half of the efficiency cores";
         }
     }
+    if (in.legacy_worker_cap > 0 && in.legacy_worker_cap < n) {
+        n = in.legacy_worker_cap;
+        p.limit = "legacy cluster worker cap pending measurement";
+    }
     if (in.cpu_quota > 0.0) {
         const int q = std::max(1, (int) in.cpu_quota - 1);
         if (q < n) {
@@ -141,6 +146,8 @@ inline std::string pool_workers_warning(int requested, const PoolPlanInput& in, 
     if (in.cpu_quota > 0.0 && (double) requested + 1 > in.cpu_quota)
         return asked + ", but a container limit allows about " + std::to_string((int) in.cpu_quota) +
                " CPUs. Threads beyond the limit are throttled together. " + rec;
+    if (in.legacy_worker_cap > 0 && requested > in.legacy_worker_cap)
+        return asked + "; the default retains the previous cluster count until this layout is measured. " + rec;
     return asked + ", more than this CPU can use well (the speed stops rising at about " +
            std::to_string(plan.workers) + " workers and the end of each layer waits for every one). " + rec;
 }

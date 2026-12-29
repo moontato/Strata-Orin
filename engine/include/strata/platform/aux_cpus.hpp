@@ -20,6 +20,7 @@
 #pragma once
 
 #include "strata/platform/thread_name.hpp"
+#include "strata/platform/linux_cpu_identity.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -357,18 +358,11 @@ inline std::vector<int> plan() {
 
 /// Reads sysfs for the cores of the process's CPUs.  `cpus` empty: every CPU `configure` saw.
 inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
-    auto read_id = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
+    const auto layout = strata::platform::linux_cpu_identity::read("/sys/devices/system/cpu", cpus);
     std::vector<LogicalCpu> out;
-    for (int c : cpus) out.push_back({c, read_id(c, "physical_package_id"), read_id(c, "core_id")});
+    // The identity is unique within this snapshot. A known sibling set can be
+    // used even when sysfs does not publish package metadata.
+    for (const auto& c : layout.cpus) out.push_back({c.cpu, c.identity >= 0 ? 0 : -1, c.identity});
     return out;
 }
 
