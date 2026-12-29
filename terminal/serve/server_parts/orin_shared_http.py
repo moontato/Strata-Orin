@@ -20,7 +20,7 @@ from serve.logit_bias import normalize as normalize_logit_bias
 
 from .core import RATE_MIN_SPAN_S, answer_speed, request_timings
 from .orin_shared_metrics import OrinMetrics
-from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, Refused
+from .orin_shared_wire import MAX_OUTPUT_TOKENS, OWNER_CELLS, SAMPLING_DEFAULTS, SAMPLED_DEFAULT_TOP_K, Refused
 from .orin_shared_reasoning import (BUDGET_FIELDS, ThinkingBudget, budget_of, in_reasoning,
                                     reasoning as resolve_reasoning, require_continuation_support)
 
@@ -518,6 +518,10 @@ def serial_sampling(body, *, lane_open):
         bad.add('seed')
     if bad:
         return None, bad
+    # Upstream GEN uses 20 when top_k is absent; explicit 0 asks for the widest shortlist.
+    # Keep the greedy-neutral frame unchanged, including when it carries penalties.
+    if sampling.get('temperature', 0) > 0:
+        sampling.setdefault('top_k', SAMPLED_DEFAULT_TOP_K)
     if seed is None or seed == -1:
         # This request is being sampled, and it did not say which draw to take.  Draw one here - the same reading an
         # unset seed gets on every other route this server answers - instead of sending the fixed 0 the frame's

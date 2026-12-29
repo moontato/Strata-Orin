@@ -385,7 +385,7 @@ def run(slot, generation):
 send('S_READY 1 4 1048576 262144')
 # A request that names temperature and a seed: the frame names them in the engine's own order, before that run.
 need('S_NEW 0'); send('S_NEW 0 1')
-need('S_CFG 0 1 7 0.7 0 1 0 1 0 1 0 0'); send('S_CFG 0 1')
+need('S_CFG 0 1 7 0.7 20 1 0 1 0 1 0 0'); send('S_CFG 0 1')
 run(0, 1)
 need('S_DROP 0 1'); send('S_DROP 0 1')
 # A request that names nothing on the same lane: the wire is byte-for-byte the greedy wire it always was, with no

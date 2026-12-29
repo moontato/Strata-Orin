@@ -26,7 +26,7 @@ def get(s):
 send('S_READY 1 4 1048576 262144')
 get('S_NEW 0'); send('S_NEW 0 1')
 if mode == 'all':
-    get('S_CFG 0 1 0 0.7 0 1 0 1 0 1 0 0'); send('S_CFG 0 1')
+    get('S_CFG 0 1 0 0.7 20 1 0 1 0 1 0 0'); send('S_CFG 0 1')
     get('S_BIAS 0 1 1:2'); send('S_BIAS 0 1')
 k = 20 if mode == 'large' else 0
 if mode != 'off':

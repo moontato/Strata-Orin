@@ -277,8 +277,11 @@ def test_sampling_clause_is_the_text_the_engine_parses():
     assert sampling_clause(dict(SAMPLING_DEFAULTS)) == sampling_clause({})
     assert tuple(SAMPLING_FIELDS) == ('seed', 'temperature', 'top_k', 'top_p', 'min_p', 'min_keep',
                                       'penalty_last_n', 'penalty_repeat', 'penalty_freq', 'penalty_present')
-    assert sampling_clause({'temperature': 0.8}) == '0 0.8 0 1 0 1 0 1 0 0'
-    assert sampling_clause({'temperature': 1, 'top_p': 0.333333333333}) == '0 1 0 0.333333333 0 1 0 1 0 0'
+    assert sampling_clause({'temperature': 0.8}) == '0 0.8 20 1 0 1 0 1 0 0'
+    assert sampling_clause({'temperature': 0.8, 'top_k': 0}) == '0 0.8 0 1 0 1 0 1 0 0'
+    assert sampling_clause({'temperature': 0.8, 'top_k': 40}) == '0 0.8 40 1 0 1 0 1 0 0'
+    assert sampling_clause({'temperature': 0, 'penalty_last_n': 64}) == '0 0 0 1 0 1 64 1 0 0'
+    assert sampling_clause({'temperature': 1, 'top_p': 0.333333333333}) == '0 1 20 0.333333333 0 1 0 1 0 0'
     assert sampling_clause({'seed': 2**64 - 1, 'penalty_freq': -100, 'penalty_present': 100}) == \
         '18446744073709551615 0 0 1 0 1 0 1 -100 100'
 
@@ -286,7 +289,7 @@ def test_sampling_clause_is_the_text_the_engine_parses():
 def test_sampling_clause_refuses_what_the_engine_would_refuse():
     bad = [{'temperature': -0.1}, {'temperature': 101}, {'temperature': '0.7'}, {'temperature': True},
            {'temperature': float('nan')}, {'temperature': float('inf')},
-           {'top_k': 65}, {'top_k': -1}, {'top_k': 4.0}, {'top_k': True},
+           {'top_k': 65}, {'top_k': -1}, {'top_k': None}, {'top_k': 4.0}, {'top_k': True},
            {'min_keep': 0}, {'min_keep': 65}, {'penalty_last_n': 4097}, {'penalty_last_n': -1},
            {'penalty_repeat': 0.009}, {'penalty_freq': 101}, {'penalty_present': -101},
            {'top_p': 1.1}, {'min_p': -0.5}, {'seed': -1}, {'seed': 2**64}, {'seed': True}, {'seed': 1.0},

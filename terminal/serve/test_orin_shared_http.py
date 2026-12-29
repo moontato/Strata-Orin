@@ -908,6 +908,8 @@ GREEDY = {'seed': 0, 'temperature': 0.0, 'top_k': 0, 'top_p': 1.0, 'min_p': 0.0,
 def greedy(**changed):
     """The ten S_CFG fields with only these changed, seed left out: an unseeded frame draws its own seed."""
     fields = {**GREEDY, **changed}
+    if changed.get('temperature', 0) > 0 and 'top_k' not in changed:
+        fields['top_k'] = 20
     fields.pop('seed')
     return fields
 
@@ -956,7 +958,7 @@ def test_open_sampling_lane_sends_what_the_request_named(serving_sampling):
     _mapped(wire, penalty_repeat=1.05, penalty_last_n=64)
     # A seed the request named is sent as it was named; a temperature-0 draw reads nothing, so it names nothing.
     assert _ask(server, temperature=0.7, seed=7)[0] == 200
-    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'seed': 7}
+    assert wire.samplings[-1] == {**GREEDY, 'temperature': 0.7, 'top_k': 20, 'seed': 7}
     assert _ask(server, seed=7)[0] == 200
     assert wire.samplings[-1] is None
     assert _ask(server, seed=-1)[0] == 200
@@ -966,6 +968,22 @@ def test_open_sampling_lane_sends_what_the_request_named(serving_sampling):
     # A request that names nothing draws greedy and receives no frame at all.
     assert _ask(server)[0] == 200
     assert wire.samplings[-1] is None
+
+
+def test_sampled_top_k_omitted_null_and_explicit_values(serving_sampling):
+    server, wire = serving_sampling
+    for fields, expected in [({'temperature': 0.7}, 20),
+                             ({'temperature': 0.7, 'top_k': None}, 20),
+                             ({'temperature': 0.7, 'top_k': 0}, 0),
+                             ({'temperature': 0.7, 'top_k': 40}, 40),
+                             ({'temperature': 0.7, 'options': {'top_k': 40}}, 40),
+                             ({'temperature': 0.7, 'top_k': None, 'options': {'top_k': 40}}, 40)]:
+        assert _ask(server, **fields)[0] == 200
+        assert wire.samplings[-1]['top_k'] == expected
+    assert _ask(server, temperature=0)[0] == 200
+    assert wire.samplings[-1] is None
+    assert _ask(server, temperature=0, repeat_penalty=1.1)[0] == 200
+    assert wire.samplings[-1]['top_k'] == 0
 
 
 def test_sampled_request_without_a_seed_draws_a_new_one_every_time(serving_sampling):

@@ -24,7 +24,7 @@ def expect(s):
 send('S_READY 1 4 1048576 262144')
 expect('S_NEW 0'); send('S_NEW 0 1')
 if mode in ('sampled', 'sampled_invalid'):
-    expect('S_CFG 0 1 0 0.7 0 1 0 1 0 1 0 0'); send('S_CFG 0 1')
+    expect('S_CFG 0 1 0 0.7 20 1 0 1 0 1 0 0'); send('S_CFG 0 1')
 if mode not in ('empty_dict', 'empty_list'):
     expect('S_BIAS 0 1 1:2.5,3:-100')
     if mode in ('stale', 'invalid_request', 'sampled_invalid'):

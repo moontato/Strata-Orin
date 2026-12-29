@@ -108,6 +108,7 @@ SAMPLING_FIELDS = ("seed", "temperature", "top_k", "top_p", "min_p", "min_keep",
 # What an absent field means on the wire.  Together these are the greedy-neutral shape: temperature 0 is the argmax
 # path (strata/kernels/sampler.hpp), penalty_last_n 0 asks for no penalty window.  The HTTP route decides its own
 # defaults before it gets here; this table only says what a field the caller left out spells on the wire.
+SAMPLED_DEFAULT_TOP_K = 20  # upstream GEN default when top_k is omitted
 SAMPLING_DEFAULTS = {"seed": 0, "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "min_keep": 1,
                      "penalty_last_n": 0, "penalty_repeat": 1.0, "penalty_freq": 0.0, "penalty_present": 0.0}
 _SAMPLING_INT = {"seed": (0, 2**64 - 1), "top_k": (0, 64), "min_keep": (1, 64), "penalty_last_n": (0, 4096)}
@@ -119,8 +120,9 @@ _SAMPLING_FLOAT = {"temperature": (0.0, 100.0), "top_p": (0.0, 1.0), "min_p": (0
 def sampling_clause(sampling):
     """The ten sampling numbers in the order the engine's S_CFG parser reads them.
 
-    `sampling` is a mapping; a field it does not name is written with SAMPLING_DEFAULTS.  Integers are written as
-    integers, floats with nine significant digits (the spelling the sampled-MTP lane writes and `parse_float` reads).
+    `sampling` is a mapping; an omitted top_k is 20 for a sampled draw and the greedy-neutral 0 otherwise.
+    Other omitted fields use SAMPLING_DEFAULTS. Integers are written as integers, floats with nine significant
+    digits (the spelling the sampled-MTP lane writes and `parse_float` reads).
     A wrong type, a bool where a number is expected, a nan or inf, or a value outside the engine's range raises
     ValueError before any frame is written.
     """
@@ -132,6 +134,8 @@ def sampling_clause(sampling):
     parts = []
     for name in SAMPLING_FIELDS:
         value = sampling[name] if name in sampling else SAMPLING_DEFAULTS[name]
+        if name == 'top_k' and name not in sampling and sampling.get('temperature', 0) > 0:
+            value = SAMPLED_DEFAULT_TOP_K
         if name in _SAMPLING_INT:
             low, high = _SAMPLING_INT[name]
             if type(value) is not int or not low <= value <= high:
