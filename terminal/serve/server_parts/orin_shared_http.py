@@ -27,7 +27,7 @@ from .orin_shared_reasoning import (BUDGET_FIELDS, ThinkingBudget, budget_of, in
 
 _ALLOWED = {'model', 'messages', 'stream', 'temperature', 'max_tokens', 'max_completion_tokens', 'strata_lease',
             'stream_options', 'user', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty',
-            'repeat_penalty', 'repetition_penalty', 'min_keep', 'penalty_last_n', 'seed', 'stop', 'n',
+            'repeat_penalty', 'repetition_penalty', 'min_keep', 'penalty_last_n', 'repeat_last_n', 'seed', 'stop', 'n',
             'reasoning_effort', 'metadata', 'options', 'chat_id',
             'session_id', 'message_id', 'tools', 'tool_choice', 'parallel_tool_calls',
             'store', 'service_tier', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier',
@@ -330,7 +330,7 @@ def _normalize_messages(messages):
 # frame is written.  `repeat_penalty` and `repetition_penalty` are the same control under the two spellings clients
 # use; `min_keep` and `penalty_last_n` are the two names the sampled-MTP batch lane already took.
 _SAMPLING = {'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repeat_penalty',
-             'repetition_penalty', 'min_keep', 'penalty_last_n'}
+             'repetition_penalty', 'min_keep', 'penalty_last_n', 'repeat_last_n'}
 _OPTION_FIELDS = _SAMPLING | {'temperature', 'seed', 'num_predict', 'stop'}
 
 
@@ -356,7 +356,7 @@ def _unsupported_chat_fields(body):
     bad = set(body) - _ALLOWED
 
     def check_controls(values, prefix=''):
-        for name in _SAMPLING | {'temperature'}:
+        for name in (_SAMPLING - {'repeat_last_n'}) | {'temperature'}:
             value = values.get(name)
             if value is None:
                 continue
@@ -479,6 +479,12 @@ def serial_sampling(body, *, lane_open):
             value = options.get(name)
         if value is not None:
             values[name] = value
+    # Upstream ignores non-positive and non-integer alias values; canonical wins when present.
+    alias = body.get('repeat_last_n')
+    if alias is None and isinstance(options, dict):
+        alias = options.get('repeat_last_n')
+    if 'penalty_last_n' not in values and type(alias) is int and alias > 0:
+        values['penalty_last_n'] = alias
     bad = set()
     if ('repeat_penalty' in values and 'repetition_penalty' in values and
             values['repeat_penalty'] != values['repetition_penalty']):
@@ -505,7 +511,7 @@ def serial_sampling(body, *, lane_open):
         return None, bad
     penalties = [name for name in ('penalty_repeat', 'penalty_freq', 'penalty_present')
                  if sampling.get(name, _NEUTRAL[name]) != _NEUTRAL[name]]
-    if penalties and 'penalty_last_n' not in sampling:
+    if penalties and not sampling.get('penalty_last_n'):
         sampling['penalty_last_n'] = 64   # the window serve's own request path gives a penalty it was not given one for
     # What the argmax path actually reads.  A run that changes none of these draws the token it always drew, so it
     # gets no frame: the greedy wire bytes and the engine's log stay exactly what they were.
@@ -522,11 +528,11 @@ def serial_sampling(body, *, lane_open):
     # Keep the greedy-neutral frame unchanged, including when it carries penalties.
     if sampling.get('temperature', 0) > 0:
         sampling.setdefault('top_k', SAMPLED_DEFAULT_TOP_K)
-    if seed is None or seed == -1:
+    if seed is None or seed == -1 or (seed == 0 and sampling.get('temperature', 0) > 0):
         # This request is being sampled, and it did not say which draw to take.  Draw one here - the same reading an
         # unset seed gets on every other route this server answers - instead of sending the fixed 0 the frame's
         # default carries, which would make every unseeded sampled request the same draw.
-        sampling['seed'] = secrets.randbits(64)
+        sampling['seed'] = secrets.randbits(64) or 1
     return {name: sampling.get(name, default) for name, default in SAMPLING_DEFAULTS.items()}, set()
 
 

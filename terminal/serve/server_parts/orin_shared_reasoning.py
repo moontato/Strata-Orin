@@ -1,17 +1,22 @@
 """Reasoning controls for the Orin shared-KV HTTP routes."""
 from serve.qwen4_dialect import EFFORT
 
-BUDGET_FIELDS = ('reasoning_budget_tokens', 'thinking_budget', 'thinking_token_budget', 'thinking_budget_tokens')
+BUDGET_FIELDS = ('reasoning_budget_tokens', 'thinking_token_budget', 'thinking_budget', 'thinking_budget_tokens')
 
 
 def budget_of(body, thinking=None):
-    """Validate every supplied budget; the first top-level alias takes precedence over thinking.budget_tokens."""
-    values = [body[name] for name in BUDGET_FIELDS if name in body]
-    if isinstance(thinking, dict) and 'budget_tokens' in thinking:
-        values.append(thinking['budget_tokens'])
-    if any(type(value) is not int or value < 0 for value in values):
-        raise ValueError('reasoning budget must be a non-negative integer')
-    return values[0] if values else None
+    """Use the first non-null alias, then the nested budget, as upstream does."""
+    values = [body.get(name) for name in BUDGET_FIELDS]
+    if isinstance(thinking, dict):
+        values.append(thinking.get('budget_tokens'))
+    value = next((v for v in values if v is not None), None)
+    if value is None:
+        return None
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is not int:
+        raise ValueError('reasoning budget must be a whole number')
+    return value if value > 0 else None
 
 
 def reasoning(effort, budget, default=False):
@@ -23,10 +28,8 @@ def reasoning(effort, budget, default=False):
         return level is not None, level
     if effort == 'default':
         return True, None
-    if budget is not None:
+    if budget is not None and budget > 0:
         # The budget steers the native effort tier and, when supported, triggers a decode-time wrap-up.
-        if budget == 0:
-            return False, None
         return True, 'low' if budget <= 2048 else 'high' if budget <= 16384 else 'xhigh'
     return bool(default), None
 

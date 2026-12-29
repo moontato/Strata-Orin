@@ -131,12 +131,14 @@ def test_explicit_effort_forwarded(serving, route, value, expected):
 def test_budget_aliases_steer_native_effort(serving, route, alias, budget, expected):
     status, _, raw = ask(serving, route, {alias: budget})
     assert status == 200, raw
+    if budget == 0 and route in ('messages', 'count'):
+        expected = (True, None)  # thinking enablement is independent of its budget
     assert serving[2][-1][:2] == expected
 
 
 @pytest.mark.parametrize('route', ['messages', 'count'])
 @pytest.mark.parametrize(('control', 'expected'), [
-    ({'type': 'enabled', 'budget_tokens': 0}, (False, None)),
+    ({'type': 'enabled', 'budget_tokens': 0}, (True, None)),
     ({'type': 'enabled', 'budget_tokens': 2048}, (True, 'low')),
     ({'type': 'enabled', 'budget_tokens': 2049}, (True, 'high')),
     ({'type': 'enabled', 'budget_tokens': 16385}, (True, 'xhigh')),
@@ -181,7 +183,7 @@ def test_explicit_effort_overrides_budget(serving, route):
 
 @pytest.mark.parametrize('route', PATHS)
 @pytest.mark.parametrize('alias', ALIASES)
-@pytest.mark.parametrize('invalid', [-1, True, '10', None])
+@pytest.mark.parametrize('invalid', [True, '10', 1.5])
 def test_invalid_top_level_budgets_are_rejected(serving, route, alias, invalid):
     before = len(serving[1].seen), len(serving[2])
     status, _, _ = ask(serving, route, {alias: invalid})
@@ -190,7 +192,7 @@ def test_invalid_top_level_budgets_are_rejected(serving, route, alias, invalid):
 
 
 @pytest.mark.parametrize('route', ['messages', 'count'])
-@pytest.mark.parametrize('invalid', [-1, True, '10', None])
+@pytest.mark.parametrize('invalid', [True, '10', 1.5])
 def test_invalid_anthropic_budget_is_rejected(serving, route, invalid):
     before = len(serving[1].seen), len(serving[2])
     status, _, _ = ask(serving, route, {'thinking': {'type': 'enabled', 'budget_tokens': invalid}})

@@ -307,7 +307,7 @@ def test_messages_image():
 
 @pytest.mark.parametrize('extra', [
     {'max_tokens': 0}, {'stream': 'true'}, {'stop_sequences': ['']},
-    {'thinking': {'type': 'enabled', 'budget_tokens': -1}}, {'top_p': .5},
+    {'thinking': {'type': 'enabled', 'budget_tokens': 1.5}}, {'top_p': .5},
 ])
 def test_messages_unsupported_or_invalid_controls(server, extra):
     listener, wire = server
