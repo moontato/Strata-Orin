@@ -97,6 +97,8 @@ class Event:
     generated: int | None = None
     occupied: int | None = None
     logprob: str | None = None
+    drafts_offered: int | None = None
+    drafts_accepted: int | None = None
 
 
 # Sampling one lease's next run draws with: the same ten numbers, in the same order and with the same ranges, as the
@@ -624,13 +626,20 @@ class Run:
                 except (ValueError, OverflowError):
                     c._fail('invalid logprobs clause')
             return Event("token", token=token, logprob=clause)
-        if kind == "S_DONE" and len(fields) == 7 and previous == "token" and (action == "finish" or (action == "next" and self._generated == self._max_new)):
-            prompt, reused, generated, occupied = [c._number(x, 0, OWNER_CELLS) for x in fields[3:]]
+        if kind == "S_DONE" and len(fields) in (7, 9) and previous == "token" and (action == "finish" or (action == "next" and self._generated == self._max_new)):
+            prompt, reused, generated, occupied = [c._number(x, 0, OWNER_CELLS) for x in fields[3:7]]
+            offered = accepted = None
+            if len(fields) == 9:
+                offered = c._number(fields[7], 0, 3 * OWNER_CELLS)
+                accepted = c._number(fields[8], 0, OWNER_CELLS)
+                if accepted > offered or accepted >= generated or offered > 3 * generated:
+                    c._fail("incoherent draft counters")
             min_polls = 2 if reused < prompt else 1
             if (prompt != self._prompt or reused > prompt or not min_polls <= self._polls <= prompt - reused + 1
                     or generated != self._generated or occupied != prompt + generated):
                 c._fail("incoherent done counters")
-            return self._end(Event("done", prompt=prompt, reused=reused, generated=generated, occupied=occupied))
+            return self._end(Event("done", prompt=prompt, reused=reused, generated=generated, occupied=occupied,
+                                   drafts_offered=offered, drafts_accepted=accepted))
         c._fail("unexpected event frame")
 
     def _end(self, event):

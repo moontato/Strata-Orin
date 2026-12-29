@@ -211,6 +211,13 @@ struct takes_logprobs<Backend, std::void_t<decltype(std::declval<Backend&>().app
 template<class Backend>
 inline constexpr bool takes_logprobs_v = takes_logprobs<Backend>::value;
 
+template<class Backend, class = void> struct takes_draft_stats : std::false_type {};
+template<class Backend>
+struct takes_draft_stats<Backend, std::void_t<decltype(std::declval<Backend&>().draft_stats(
+    std::declval<uint64_t&>(), std::declval<uint64_t&>()))>> : std::true_type {};
+template<class Backend>
+inline constexpr bool takes_draft_stats_v = takes_draft_stats<Backend>::value;
+
 // Preserve the score of the candidate about to be emitted while decode computes the following candidate.
 inline void handoff_token_logprob(std::string& next, std::string& emitted) { emitted.swap(next); }
 
@@ -459,10 +466,18 @@ Status pump(std::istream& input, std::ostream& output, Backend& backend,
         if (decode_cancelled) continue;
         if (produced == request.max_new) terminal = true;
         const uint32_t occupied = request.prompt_tokens + produced;
-        if (!terminal || !backend.finish_run(request.slot, request.generation, occupied) ||
-            !write_line(output, "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
-                        std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
-                        std::to_string(produced) + " " + std::to_string(occupied))) return Status::fatal;
+        if (!terminal || !backend.finish_run(request.slot, request.generation, occupied)) return Status::fatal;
+        std::string done = "S_DONE " + std::to_string(request.slot) + " " + std::to_string(request.generation) + " " +
+                           std::to_string(request.prompt_tokens) + " " + std::to_string(reused) + " " +
+                           std::to_string(produced) + " " + std::to_string(occupied);
+        if constexpr (takes_draft_stats_v<Backend>) {
+            uint64_t proposed = 0, accepted = 0;
+            if (backend.draft_stats(proposed, accepted)) {
+                if (accepted > proposed || accepted >= produced || proposed > uint64_t(produced) * 3) return Status::fatal;
+                done += " " + std::to_string(proposed) + " " + std::to_string(accepted);
+            }
+        }
+        if (!write_line(output, done)) return Status::fatal;
     }
 }
 

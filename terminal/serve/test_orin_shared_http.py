@@ -36,6 +36,7 @@ class FakeWire:
         self.entered = threading.Event()
         self.cancelled = threading.Event()
         self.samplings = []
+        self.draft_stats = (None, None)
 
     def new(self, timeout):
         self.next += 1
@@ -84,7 +85,9 @@ class FakeRun:
         self.wire.history[self.lease] = self.prompt + self.wire.tokens[:self.i]
         with self.wire.lock:
             self.wire.active -= 1
-        return Event('done', prompt=len(self.prompt), reused=self.reused, generated=self.i)
+        offered, accepted = self.wire.draft_stats
+        return Event('done', prompt=len(self.prompt), reused=self.reused, generated=self.i,
+                     drafts_offered=offered, drafts_accepted=accepted)
 
     def event(self, timeout):
         return Event("poll")
@@ -1175,6 +1178,25 @@ def test_answer_names_its_tokens_and_its_speed(serving):
     # The two spans are the run and nothing more: prefill ends at the first generated token, decode starts there,
     # so their sum fits inside the request the client just made instead of counting any part of it twice.
     assert timings['prompt_ms'] + timings['predicted_ms'] <= elapsed_ms + 0.2   # each figure is rounded to 0.1 ms
+
+
+@pytest.mark.parametrize('stats', [(0, 0), (3, 1), (None, None)])
+def test_draft_stats_reach_timings_and_metrics(serving, stats):
+    server, wire = serving
+    wire.draft_stats = stats
+    status, _, raw = _ask(server)
+    assert status == 200
+    body = json.loads(raw)
+    if stats[0] is None:
+        assert 'draft_n' not in body['timings'] and 'draft_n_accepted' not in body['timings']
+    else:
+        assert body['timings']['draft_n'] == stats[0]
+        assert body['timings']['draft_n_accepted'] == stats[1]
+    status, metrics = json_get(server, '/metrics')
+    assert status == 200
+    assert metrics['requests'][0]['drafts_offered'] == stats[0]
+    assert metrics['requests'][0]['drafts_accepted'] == stats[1]
+    assert metrics['totals']['drafts_offered'] >= (stats[0] or 0)
 
 
 def test_read_prompt_and_reused_cells_split_the_timings(serving):

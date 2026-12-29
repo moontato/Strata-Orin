@@ -1493,6 +1493,12 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                             delta['reasoning_content'] = ''.join(reasoning)
                         chunk(delta, logprobs=structured_lp)
                 report = first_done or event
+                # A budget wrap can split one HTTP answer into two engine runs. Count each completed leg once.
+                done_events = [report] if report is event else [report, event]
+                offered = [getattr(e, 'drafts_offered', None) for e in done_events]
+                accepted = [getattr(e, 'drafts_accepted', None) for e in done_events]
+                drafts_offered = sum(v for v in offered if v is not None) if any(v is not None for v in offered) else None
+                drafts_accepted = sum(v for v in accepted if v is not None) if any(v is not None for v in accepted) else None
                 generated = written if wrapped else event.generated
                 progress.done(generated, finish, False)
                 if (lease is not None and continuation is not None and not thinking and not tools and not stops
@@ -1528,7 +1534,8 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 timings = request_timings(report.prompt, generated, {
                     'prompt_ms': prompt_ms, 'decode_ms': decode_ms,
                     'reused': report.reused, 'prompt_read': report.prompt - (report.reused or 0),
-                    'generated': generated, 'finish': finish}) if t_first is not None else None
+                    'generated': generated, 'finish': finish, 'drafts_offered': drafts_offered,
+                    'drafts_accepted': drafts_accepted}) if t_first is not None else None
                 # This run's record: the cells the engine read and already held, the tokens it wrote, the tokens it
                 # wrote while thinking, the two spans the route's own clock measured, and what the parser had to read
                 # as text (parser.unread) or repair (parser.notes), which is what serve adds to its totals
@@ -1537,6 +1544,7 @@ def create_handler(lifecycle, *, model, render_prompt, token_bytes, eos_ids=(), 
                 metrics.finish(row, finish=finish, prompt_tokens=report.prompt, reused=report.reused,
                                generated=generated, reasoning_tokens=reasoning_tokens,
                                prompt_ms=prompt_ms, decode_ms=decode_ms,
+                               drafts_offered=drafts_offered, drafts_accepted=drafts_accepted,
                                first_engine_token_s=None if t_first is None else t_first - t_start, timings=timings,
                                unread=getattr(parser, 'unread', 0) or 0,
                                args_repaired=len(getattr(parser, 'notes', None) or ()))

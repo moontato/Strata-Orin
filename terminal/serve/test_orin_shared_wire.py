@@ -80,7 +80,9 @@ if mode == 'cancel_decode':
     send('S_POLL 0 9'); get('S_CANCEL 0 9'); send('S_CANCELLED 0 9')
     get('S_QUIT'); send('S_BYE'); sys.exit()
 send('S_T 0 9 42')
-if mode == 'finish':
+if mode.startswith('done:'):
+    get('S_FINISH 0 9'); send('S_DONE 0 9 2 2 1 3' + mode[5:])
+elif mode == 'finish':
     get('S_FINISH 0 9'); send('S_DONE 0 9 2 2 1 3')
 elif mode.startswith('cfg'):
     get('S_FINISH 0 9'); send('S_DONE 0 9 2 2 1 3')
@@ -226,6 +228,27 @@ def test_bad_event_failstop(mode):
             run.event(.2)
         with pytest.raises(RuntimeError):
             c.quit(1)
+
+
+@pytest.mark.parametrize(('suffix', 'expected'), [('', (None, None)), (' 0 0', (0, 0)), (' 3 0', (3, 0))])
+def test_done_draft_counters(suffix, expected):
+    with client('done:' + suffix) as c:
+        run = accepted(c)
+        run.event(1)
+        run.respond('next', 1)
+        event = run.respond('finish', 1)
+        assert (event.drafts_offered, event.drafts_accepted) == expected
+        quit_ok(c)
+
+
+@pytest.mark.parametrize('suffix', [' 0', ' 0 0 0', ' -1 0', ' 0 -1', ' 0 1', ' 1 1', ' 4 0'])
+def test_bad_draft_counters(suffix):
+    with client('done:' + suffix) as c:
+        run = accepted(c)
+        run.event(1)
+        run.respond('next', 1)
+        with pytest.raises(WireError):
+            run.respond('finish', 1)
 
 
 def test_bad_done_and_poll_count():

@@ -15,9 +15,8 @@ What this lane cannot measure stays null, and is named, never guessed:
     dispatch=prefill`), which the bootstrap reads out of the pipe (`forward_engine_stderr(..., on_commit=...)`) and
     hands to `prefill_commit` below.  Until the first such line for a run reaches this record, live.prompt_read,
     live.prompt_total and live.reused are null, and S_DONE's reused is the only reused figure there is;
-  * no speculative drafts on this wire - the serial lane's protocol has no draft counters, so the totals'
-    drafts_offered and drafts_accepted are 0 (this lane offers none) and each record's are null; the sampled-MTP
-    batch lane counts its drafts in its own evidence, not here;
+  * serial MTP runs report draft counters on S_DONE; non-MTP and sampled-MTP batch runs do not report them,
+    so those records retain null rather than claiming a zero-count run;
   * no engine clock and no engine prefill rate - every millisecond recorded here is this process's own, from the
     acceptance frame the wire stamped (orin_shared_wire.Run.started, carried as _Session.started_at) to the done
     frame, which is the same fallback serve uses for an engine that sends no DONE.
@@ -93,7 +92,7 @@ class OrinMetrics:
         self.history = collections.deque(maxlen=history_keep)
         self.totals = {'since': self.started_at, 'requests': 0, 'prompt_tokens': 0, 'reused': 0,
                        'output_tokens': 0, 'prompt_ms': 0.0, 'decode_ms': 0.0,
-                       'drafts_offered': 0, 'drafts_accepted': 0,      # this lane offers none
+                       'drafts_offered': 0, 'drafts_accepted': 0,
                        'cancels': 0, 'refusals': 0, 'errors': 0,
                        'tool_calls_unread': 0, 'tool_args_repaired': 0, 'tool_markup_retries': 0}
         self.last_timings = None
@@ -242,7 +241,7 @@ class OrinMetrics:
 
     def finish(self, row, *, finish, prompt_tokens=None, reused=None, generated=None, reasoning_tokens=None,
                prompt_ms=None, decode_ms=None, first_engine_token_s=None, timings=None, unread=0, args_repaired=0,
-               counted=True):
+               counted=True, drafts_offered=None, drafts_accepted=None):
         """The run is over (answered, capped, stopped at a sequence, cancelled, or lost).  Its record goes into the
         history and, when it did engine work, into the totals - a request the engine never accepted is not a run
         (abandon() covers those).
@@ -279,8 +278,7 @@ class OrinMetrics:
                   # generated token to the DONE frame, because this wire carries no engine clock.
                   'decode_tok_s': (round(out / (decode_ms / 1000), 1) if out and out >= 2 and decode_ms and
                                    decode_ms > 0 else None),
-                  # the serial lane's wire has no draft counters: null in the record, 0 in the totals
-                  'drafts_offered': None, 'drafts_accepted': None}
+                  'drafts_offered': drafts_offered, 'drafts_accepted': drafts_accepted}
         with self.lock:
             self.live.pop(id(row), None)
             if not self.live:
@@ -299,6 +297,10 @@ class OrinMetrics:
                 t['output_tokens'] += out or 0
                 t['prompt_ms'] += prompt_ms or 0.0
                 t['decode_ms'] += decode_ms or 0.0
+                if drafts_offered is not None:
+                    t['drafts_offered'] += drafts_offered
+                if drafts_accepted is not None:
+                    t['drafts_accepted'] += drafts_accepted
                 t['tool_calls_unread'] += unread or 0
                 t['tool_args_repaired'] += args_repaired or 0
             if timings:
@@ -539,7 +541,7 @@ class OrinMetrics:
             ('llamacpp:requests_processing', 'gauge', 'Requests running', int(running)),
             ('llamacpp:requests_deferred', 'gauge', 'Requests waiting their turn', queued),
             ('strata:requests_total', 'counter', 'Requests finished', totals['requests']),
-            ('strata:drafts_offered_total', 'counter', 'Speculative draft tokens offered (this lane offers none)',
+            ('strata:drafts_offered_total', 'counter', 'Speculative draft tokens offered',
              totals['drafts_offered']),
             ('strata:drafts_accepted_total', 'counter', 'Speculative draft tokens accepted', totals['drafts_accepted']),
             ('strata:tool_calls_unread_total', 'counter',

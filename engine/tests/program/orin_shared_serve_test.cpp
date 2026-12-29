@@ -1,5 +1,6 @@
 #include "strata/program/orin_shared_serve.hpp"
 #include "strata/core/logit_bias.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/program/orin_shared_serve_checkpoints.hpp"
 #include "strata/program/orin_shared_serve_window.hpp"
 #ifdef STRATA_TEST_CUDA_STANDIN
@@ -88,6 +89,44 @@ void partial_prefill_natural_ack_and_quit() {
     check(output.str() == "S_READY 1 4 1048576 262144\nS_NEW 1 1\nS_ACCEPT 1 1\nS_POLL 1 1\nS_POLL 1 1\nS_T 1 1 30\nS_T 1 1 31\nS_DONE 1 1 2 1 2 4\nS_BYE\n");
     check(fake.prefilled == 1 && fake.decoded == 2 && fake.shutdown);
     check(fake.current[1] == 1 && fake.current[0] == 0);
+}
+
+struct FakeStats : Fake {
+    bool enabled = true;
+    uint64_t proposed = 0, accepted = 0;
+    bool draft_stats(uint64_t& p, uint64_t& a) const {
+        if (!enabled) return false;
+        p = proposed; a = accepted; return true;
+    }
+};
+
+void penalty_prompt_tail_rows() {
+    using strata::kernels::penalty_rows;
+    const int32_t prompt = 91, reply[] = {17, 18, 19};
+    int32_t rows[9]{};
+    // First pick: feed the last prompt token once, not also as tail.
+    penalty_rows(nullptr, 0, &prompt, 1, 3, rows);
+    check(rows[0] == -1 && rows[1] == -1 && rows[2] == 91);
+    // A later T=1 row and a T=3 verifier window use the same saved tail.
+    const int32_t tail[] = {91};
+    penalty_rows(tail, 1, reply, 3, 3, rows);
+    check(rows[0] == -1 && rows[1] == 91 && rows[2] == 17);
+    check(rows[3] == 91 && rows[4] == 17 && rows[5] == 18);
+    check(rows[6] == 17 && rows[7] == 18 && rows[8] == 19);
+}
+
+void draft_stats_wire() {
+    for (int mode = 0; mode != 3; ++mode) {
+        FakeStats fake;
+        fake.reused = 2;
+        fake.enabled = mode != 0;
+        fake.proposed = mode == 2 ? 2 : 0;
+        std::istringstream input("S_NEW 3\nS_RUN 3 1 3 10,11\nS_NEXT 3 1\nS_FINISH 3 1\nS_QUIT\n");
+        std::ostringstream output;
+        check(pump(input, output, fake, 8, 100, 256) == Status::quit);
+        const std::string suffix = mode == 0 ? "\n" : mode == 1 ? " 0 0\n" : " 2 0\n";
+        check(output.str().find("S_DONE 3 1 2 2 1 3" + suffix) != std::string::npos);
+    }
 }
 
 void capacity_rejects_prompt_plus_requested_before_backend_work() {
@@ -746,6 +785,8 @@ int main() {
     adapter_mtp_window_case(1, false, false, false, 2); // empty residual falls back
     adapter_mtp_window_case(1, false, false, false, 3); // turn-boundary residual is saved
 #endif
+    penalty_prompt_tail_rows();
+    draft_stats_wire();
     partial_prefill_natural_ack_and_quit();
     capacity_rejects_prompt_plus_requested_before_backend_work();
     exact_reuse_and_early_finish_reports_occupancy();

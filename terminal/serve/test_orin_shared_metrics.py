@@ -98,6 +98,19 @@ def test_the_numbers_this_lane_has_no_source_for_stay_null():
     assert m.metrics()['live']['tok_s'] is None
 
 
+def test_draft_totals_only_sum_reported_runs():
+    m = record()
+    for offered, accepted in ((None, None), (0, 0), (5, 2), (3, 1)):
+        row = m.begin(prompt_tokens=2, max_new=8)
+        m.finish(row, finish='stop', prompt_tokens=2, reused=0, generated=3,
+                 drafts_offered=offered, drafts_accepted=accepted)
+    view = m.metrics()
+    assert view['totals']['drafts_offered'] == 8
+    assert view['totals']['drafts_accepted'] == 3
+    assert [(r['drafts_offered'], r['drafts_accepted']) for r in view['requests']] == [
+        (3, 1), (5, 2), (0, 0), (None, None)]
+
+
 def test_reused_is_null_while_the_run_is_on_the_wire_and_named_when_done_arrives():
     m = record()
     row = m.begin(prompt_tokens=20, max_new=10)

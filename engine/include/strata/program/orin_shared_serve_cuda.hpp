@@ -1337,6 +1337,13 @@ public:
         token = candidate;
         return true;
     }
+    // Called after finish_run commits any partially consumed window.
+    bool draft_stats(uint64_t& proposed, uint64_t& accepted) const {
+        if (!mtp_) return false;
+        proposed = mtp_proposed_;
+        accepted = mtp_accepted_;
+        return true;
+    }
     bool finish_run(uint32_t slot, uint64_t gen, uint32_t occupied) {
         if (!active(slot, gen)) return false;
         if (mtp_pending_.active()) {
