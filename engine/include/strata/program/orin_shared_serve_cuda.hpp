@@ -117,6 +117,7 @@ class Adapter {
         bool sampling_named = false;
         std::vector<float> logit_bias;
         bool next_biased = false;
+        bool next_sampled = false;
         int logprobs_k = -1;
         std::string next_lp;
         std::string emitted_lp;
@@ -353,6 +354,7 @@ class Adapter {
         owner.history.resize(run_checkpoint_.cells);
         owner.next = saved->next;
         owner.next_biased = saved->next_biased;
+        owner.next_sampled = saved->next_sampled;
         run_checkpoint_.restored = true;
         std::fprintf(stderr, "strata: Orin serving checkpoint restored slot=%u generation=%llu original_cells=%u "
                              "reused_cells=%u target_pages=%u freed_pages=%u chain_bytes=%zu targets=%zu\n",
@@ -419,6 +421,7 @@ class Adapter {
         record.cells = cells;
         record.next = owner.next;
         record.next_biased = owner.next_biased;
+        record.next_sampled = owner.next_sampled;
         record.ids.reserve(cells);
         for (const auto token : owner.history) {
             if (token < 0 || token > INT32_MAX) return false;
@@ -630,6 +633,7 @@ class Adapter {
         owner.history.push_back(token);
         owner.next = next;
         owner.next_biased = !owner.logit_bias.empty();
+        owner.next_sampled = orin_shared_serve::serving_sampling_alters_draw(owner.sampling);
         witness_(slot, owner.handle.generation, pos, pos + 1, nonidentity, pool_.allocated_pages());
         return check_memory("after serving step");
     }
@@ -990,6 +994,7 @@ public:
         owner.emitted_lp.clear();
         owner.logit_bias.clear();
         owner.next_biased = false;
+        owner.next_sampled = false;
         owner.history.clear();
         owner.next = -1;
         owner.sampling = greedy_serving_sampling();
@@ -1015,6 +1020,7 @@ public:
         owner.emitted_lp.clear();
         owner.logit_bias.clear();
         owner.next_biased = false;
+        owner.next_sampled = false;
         owner.history.clear();
         owner.next = -1;
         owner.sampling = greedy_serving_sampling();
@@ -1065,7 +1071,8 @@ public:
         ServingCheckpointSelection selected;
         const auto reuse = orin_shared_serve::select_serving_reuse(
             checkpoints_ ? &*checkpoints_ : nullptr, slot, prompt_, current, picture_ceiling,
-            exact, !owner.logit_bias.empty(), owner.next_biased, selected, owner.logprobs_k >= 0);
+            exact, !owner.logit_bias.empty(), owner.next_biased, selected, owner.logprobs_k >= 0,
+            orin_shared_serve::serving_sampling_alters_draw(owner.sampling), owner.next_sampled);
         if (reuse == orin_shared_serve::ServingReuse::refused) { error = Error::prefix; return false; }
         if (reuse == orin_shared_serve::ServingReuse::checkpoint) {
             if (!validate_checkpoint_pages(owner.handle, selected.pages))
@@ -1250,6 +1257,7 @@ public:
             token = e.token;
             owner.next = e.next;
             owner.next_biased = !owner.logit_bias.empty();
+            owner.next_sampled = orin_shared_serve::serving_sampling_alters_draw(owner.sampling);
             if (owner.logprobs_k >= 0) {
                 owner.emitted_lp = std::move(e.logprob);
                 owner.next_lp = std::move(e.next_logprob);

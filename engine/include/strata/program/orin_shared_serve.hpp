@@ -244,6 +244,12 @@ inline strata::kernels::SamplerParams greedy_serving_sampling() {
     return p;
 }
 
+inline bool serving_sampling_alters_draw(const strata::kernels::SamplerParams& p) {
+    const bool has_penalty = p.penalty_last_n > 0 &&
+        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    return !p.greedy || p.temperature > 0.0f || has_penalty;
+}
+
 inline bool valid_error(Error error) {
     return error == Error::stale || error == Error::prefix || error == Error::capacity || error == Error::invalid_request;
 }

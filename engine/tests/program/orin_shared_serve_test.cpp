@@ -388,6 +388,37 @@ void bias_reuse_guard() {
     full.next_biased = true;
     only_full.insert(0, full);
     check(choose(&only_full, 6, false, false, false) == ServingReuse::refused);
+
+    // Sampling or penalty changes must also bypass exact full-prompt reuse (cells == prompt.size()).
+    auto sp = greedy_serving_sampling();
+    check(!serving_sampling_alters_draw(sp));
+    sp.temperature = 0.7f; sp.greedy = false;
+    check(serving_sampling_alters_draw(sp));
+    sp = greedy_serving_sampling(); sp.penalty_last_n = 16; sp.penalty_repeat = 1.1f;
+    check(serving_sampling_alters_draw(sp));
+    sp = greedy_serving_sampling(); sp.penalty_last_n = 16;
+    check(!serving_sampling_alters_draw(sp));
+
+    full.next_biased = false;
+    full.next_sampled = false;
+    manager.insert(0, full);
+    check(select_serving_reuse(nullptr, 0, prompt, 4, 4, true, false, false, selected, false, true, false) == ServingReuse::refused);
+    check(select_serving_reuse(nullptr, 0, prompt, 4, 4, true, false, false, selected, false, false, true) == ServingReuse::refused);
+    check(select_serving_reuse(&manager, 0, prompt, 4, 4, true, false, false, selected, false, true, false) ==
+          ServingReuse::checkpoint && selected.cells == 3);
+    check(select_serving_reuse(&manager, 0, prompt, 4, 4, true, false, false, selected, false, false, true) ==
+          ServingReuse::checkpoint && selected.cells == 3);
+    check(select_serving_reuse(nullptr, 0, prompt, 3, 3, true, false, false, selected, false, true, true) == ServingReuse::exact);
+    check(select_serving_reuse(&manager, 0, prompt, 6, 6, false, false, false, selected, false, true, false) ==
+          ServingReuse::checkpoint && selected.cells == 3);
+    full.next_sampled = true;
+    manager.insert(0, full);
+    check(select_serving_reuse(&manager, 0, prompt, 6, 6, false, false, false, selected, false, false, false) ==
+          ServingReuse::checkpoint && selected.cells == 3);
+    ServingCheckpointManager only_full_sampled(1, ServingCheckpointConfig{true, 1, 3, 1, -1});
+    only_full_sampled.insert(0, full);
+    check(select_serving_reuse(&only_full_sampled, 0, prompt, 6, 6, false, false, false, selected, false, false, false) ==
+          ServingReuse::refused);
 }
 
 struct FakeLogprobs : FakeBias {
