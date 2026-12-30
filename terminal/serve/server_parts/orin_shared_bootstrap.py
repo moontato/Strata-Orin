@@ -499,7 +499,7 @@ def continuation_composer(tokenizer, render_text, end_ids):
 class OrinListener(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 16
-    allow_reuse_address = False
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, port, handler, host='127.0.0.1'):
         self._requests = threading.BoundedSemaphore(16)

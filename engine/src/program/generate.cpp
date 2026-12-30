@@ -18543,7 +18543,7 @@ int main(int argc, char** argv) {
                     (unsigned long long) (host / 1024 / 1024), (unsigned long long) (device / 1024 / 1024),
                     (unsigned long long) (after.ram_available / 1024 / 1024),
                     (unsigned long long) (after.device_free / 1024 / 1024),
-                    measured > checkpoint_price[b] ? " over_price=1" : "");
+                    measured > checkpoint_price[b] + (8ULL << 20) ? " over_price=1" : "");
                 checkpoint_price[b] = 0;
                 // Keep the snapshot this measurement is taken from only while it is a reading the engine trusts;
                 // the next save asks its own question anyway (checkpoint_admit reads the facts again).
@@ -18597,7 +18597,7 @@ int main(int argc, char** argv) {
                     (unsigned long long) (host / 1024 / 1024), (unsigned long long) (device / 1024 / 1024),
                     (unsigned long long) (to.ram_available / 1024 / 1024),
                     (unsigned long long) (to.device_free / 1024 / 1024),
-                    measured > price ? " over_price=1" : "");
+                    measured > price + (8ULL << 20) ? " over_price=1" : "");
                 return true;
             };
             serving_cuda::Adapter adapter(pool, owners, clear_model, serve_prefill, serve_step, headroom,
