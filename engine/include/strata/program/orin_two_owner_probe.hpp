@@ -28,6 +28,7 @@ inline bool environment_entry_allowed(std::string_view entry, bool sampled_mtp_l
     if (name == "STRATA_PREFILL_CPU_SHARE") return value == "0";
     if (name == "STRATA_MEM_RESERVE_GIB") return value == "8";
     if (name == "STRATA_MTP_WITNESS") return sampled_mtp_lane && (value == "1" || value == "0");
+    if (name == "STRATA_SAMPLER_STREAM_CHAIN") return value == "1" || value == "0";
     if (name.substr(0, 7) == "STRATA_" || name.substr(0, 7) == "CUBLAS_") return false;
     if (name.substr(0, 5) == "CUDA_") return name == "CUDA_VISIBLE_DEVICES";
     return true;

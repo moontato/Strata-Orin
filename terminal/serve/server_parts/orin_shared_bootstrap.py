@@ -136,6 +136,9 @@ def engine_environment(home: Path, library_dirs=()):
     # No implicit STRATA_*, CUDA_, allocator, loader-preload, or API key overrides.
     env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': str(home.resolve(strict=True)),
            'STRATA_MEM_ADMIT': 'strict', 'STRATA_PREFILL_CPU_SHARE': '0', 'STRATA_MEM_RESERVE_GIB': '8'}
+    sc = os.environ.get('STRATA_SAMPLER_STREAM_CHAIN')
+    if sc in ('0', '1'):
+        env['STRATA_SAMPLER_STREAM_CHAIN'] = sc
     paths = [str(p.resolve(strict=True)) for p in library_dirs]
     if any(':' in p or not Path(p).is_dir() for p in paths):
         raise ValueError('invalid engine library directory')
