@@ -438,6 +438,8 @@ class OrinMetrics:
         for i in range(SLOT_LIMIT):
             known = rows.get(i) or {}
             busy = running is not None and running_slot == i
+            reading = busy and not running.get('first_token')
+            prefill_rate = running.get('prefill_tok_s_mean') if reading else None
             out.append({'slot': i, 'group': None, 'replica': None,
                         'request_id': running.get('id') if busy else None,
                         'state': ('generating' if running.get('first_token') else 'reading') if busy else 'idle',
@@ -446,10 +448,12 @@ class OrinMetrics:
                         'prompt_tokens': int(running.get('prompt_tokens') or 0) if busy
                         else int(_num(known.get('committed_cells'), 0) or 0),
                         'prompt_read': running.get('prompt_read') if busy else None,   # what the commit lines said
+                        'prompt_total': running.get('prompt_total') if reading else None,
                         'generated': int(running.get('generated') or 0) if busy else 0,
                         'elapsed_s': round(now - running['started'], 1) if busy and running.get('started') else None,
                         'tok_s': round(self._rate_of(running, now), 1) if (busy and running.get('first_token'))
-                        else None})
+                        else None,
+                        'prefill_tok_s_mean': round(prefill_rate, 1) if prefill_rate is not None else None})
         return out
 
     def slots(self):

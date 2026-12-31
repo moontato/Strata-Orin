@@ -568,3 +568,39 @@ def test_the_answer_rate_follows_serives_rule_for_the_decode_span():
     # the counter llama.cpp's dashboard reads was 0.0 while this route mislaid the span
     assert 'llamacpp:tokens_predicted_seconds_total 1.212' in m.prometheus()
     assert m.v1_status()['last_timings']['predicted_ms'] == 1200.0
+
+
+def test_slot_rows_exposes_prefill_telemetry_only_while_reading():
+    t = [100.0]
+    m = OrinMetrics(clock=lambda: t[0])
+    row = m.begin('req-prefill', prompt_tokens=2048, max_new=64)
+    m.bind_slot(row, slot=1, generation=7)
+
+    # Reading before any prefill rate is measured: prompt_total set, prefill_tok_s_mean stays None
+    s1 = m.slot_rows()[1]
+    assert s1['state'] == 'reading'
+    assert s1['prompt_total'] == 2048
+    assert s1['prefill_tok_s_mean'] is None
+    assert m.slot_rows()[0]['prompt_total'] is None
+    assert m.slot_rows()[0]['prefill_tok_s_mean'] is None
+
+    # First commit anchors, second commit measures 512 tok/s
+    m.prefill_commit(slot=1, generation=7, old_cells=0, cells=512)
+    t[0] = 101.0
+    m.prefill_commit(slot=1, generation=7, old_cells=512, cells=1024)
+    s1 = m.slot_rows()[1]
+    assert s1['state'] == 'reading'
+    assert s1['prompt_read'] == 1024
+    assert s1['prompt_total'] == 2048
+    assert s1['prefill_tok_s_mean'] == 512.0
+
+    # Once generating, per-slot prefill fields return to None while decode tok_s works
+    t[0] = 102.0
+    m.note_token(row, 1)
+    t[0] = 103.0
+    m.note_token(row, 10)
+    s1 = m.slot_rows()[1]
+    assert s1['state'] == 'generating'
+    assert s1['prompt_total'] is None
+    assert s1['prefill_tok_s_mean'] is None
+    assert s1['tok_s'] is not None
